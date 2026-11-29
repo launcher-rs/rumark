@@ -15,9 +15,9 @@ use crate::components::{
     SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
-    PendingConfigRecovery, apply_configured_language, apply_configured_theme, clear_recent_files,
-    import_language_config_and_select, import_theme_config_and_select, open_preferences_window,
-    read_recent_files, record_recent_file, remove_recent_file,
+    ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
+    clear_recent_files, import_language_config_and_select, import_theme_config_and_select,
+    open_preferences_window, read_recent_files, record_recent_file, remove_recent_file,
 };
 use crate::editor::{Editor, read_error_detail, read_markdown_file};
 use crate::i18n::I18nManager;
@@ -98,18 +98,28 @@ pub(crate) fn open_editor_window(
 
 /// 展示启动时的配置恢复提示。
 ///
-/// 配置文件损坏时启动流程已备份原文件并重建默认配置，此处告知用户备份位置，
-/// 否则用户只会看到键位、主题与语言"没生效"，而不知原配置已被移走。
+/// 配置文件损坏或版本高于当前构建时，启动流程已备份原文件并重建默认配置，
+/// 此处告知用户备份位置，否则用户只会看到键位、主题与语言"没生效"，而不知原配置已被移走。
 fn show_pending_config_recovery(cx: &mut Context<Editor>, window: &mut Window) {
     let Some(recovery) = PendingConfigRecovery::take(cx) else {
         return;
     };
     let i18n = cx.global::<I18nManager>().snapshot();
-    let title = i18n.t("message_config_damaged_title", &[]);
+    let (title_key, message_key) = match recovery.reason {
+        ConfigRecoveryReason::Damaged => (
+            "message_config_damaged_title",
+            "message_config_damaged_message",
+        ),
+        ConfigRecoveryReason::FutureVersion => (
+            "message_config_version_title",
+            "message_config_version_message",
+        ),
+    };
+    let title = i18n.t(title_key, &[]);
     let damaged_path = recovery.damaged_path.display().to_string();
     let backup_path = recovery.backup_path.display().to_string();
     let detail = i18n.t(
-        "message_config_damaged_message",
+        message_key,
         &[("path", &damaged_path), ("backup", &backup_path)],
     );
     let ok = i18n.t("dialog_ok", &[]);

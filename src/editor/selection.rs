@@ -895,9 +895,12 @@ impl Editor {
     }
 
     /// 尝试按源码快照恢复跨块选区，成功返回真。
+    ///
+    /// `focus` 为假时只恢复视觉选区，不把焦点移到文档块。
     pub(super) fn apply_cross_block_selection_snapshot_if_possible(
         &mut self,
         snapshot: &SelectionUndoSnapshot,
+        focus: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if snapshot.range.is_empty() {
@@ -935,8 +938,11 @@ impl Editor {
         });
         self.cross_block_drag = None;
         self.sync_cross_block_selection_visuals(cx);
-        let focus = if snapshot.reversed { start } else { end };
-        self.focus_block(focus.entity_id);
+        let focus_endpoint = if snapshot.reversed { start } else { end };
+        self.active_entity_id = Some(focus_endpoint.entity_id);
+        if focus {
+            self.focus_block(focus_endpoint.entity_id);
+        }
         cx.notify();
         true
     }
@@ -1309,6 +1315,7 @@ impl Editor {
                 range: selected_source_range,
                 reversed: false,
             },
+            true,
             cx,
         );
         if let Some(marked_source_range) = marked_source_range {
@@ -1624,6 +1631,7 @@ impl Editor {
                 range: start..start,
                 reversed: false,
             },
+            true,
             cx,
         );
         self.mark_dirty(cx);

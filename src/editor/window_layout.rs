@@ -500,7 +500,7 @@ impl Editor {
             }
         }
 
-        self.apply_selection_snapshot_in_current_mode(&selection_snapshot, cx);
+        self.apply_selection_snapshot_in_current_mode(&selection_snapshot, true, cx);
         self.pending_scroll_active_block_into_view = true;
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;

@@ -32,10 +32,20 @@ const FALLBACK_LANGUAGE_ID: &str = "en-US";
 
 /// 配置文件格式版本。
 ///
-/// 缺失该字段的旧配置按版本 1 处理；高于当前版本说明配置由更新的版本写入，
-/// 此时不得回写默认值，否则新版本写入的字段会被抹掉。
+/// 缺失该字段的旧配置按版本 1 处理；高于当前版本说明配置由更新的版本写入。
+/// 此时先备份原文件再按默认配置重建，避免旧版本无法保存偏好设置；
+/// 原配置仍留在备份中，用户可自行取回新版本写入的字段。
 // v2：导出目录默认关闭，旧配置中的 `export.include_toc` 一并重置为关闭。
 const PREFERENCES_FILE_VERSION: u32 = 2;
+
+/// 配置恢复原因：解析损坏或版本不兼容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigRecoveryReason {
+    /// TOML 无法解析。
+    Damaged,
+    /// 配置版本高于当前构建支持的版本。
+    FutureVersion,
+}
 
 /// 配置损坏时的恢复信息。
 #[derive(Debug)]
@@ -44,6 +54,8 @@ pub(crate) struct PreferencesRecovery {
     pub damaged_path: PathBuf,
     /// 原文件的备份路径。
     pub backup_path: PathBuf,
+    /// 触发恢复的原因，决定提示文案。
+    pub reason: ConfigRecoveryReason,
 }
 
 /// 待展示的配置恢复提示。
@@ -839,8 +851,8 @@ where
 
 /// 用指定目录与语言列表加载或创建偏好。
 ///
-/// 配置文件损坏时先备份原文件再重建默认配置，并返回恢复信息供上层告知用户；
-/// 版本高于当前程序时不改写文件，直接报错。
+/// 配置文件损坏或版本高于当前程序时，先备份原文件再重建默认配置，
+/// 并返回恢复信息供上层告知用户；这样旧版本打开新配置也不会卡在「保存偏好设置失败」。
 fn load_or_create_app_preferences_with_dirs_and_locales<I, S>(
     dirs: &RumarkConfigDirs,
     locales: I,
@@ -860,16 +872,29 @@ where
     let mut needs_write = true;
     let (preferences, recovery) = match std::fs::read_to_string(&path) {
         Ok(text) => match toml::from_str::<toml::Value>(&text) {
-            Ok(value) => {
-                ensure_supported_version(&path, &value)?;
-                let preferences = app_preferences_from_toml_value(&value, detected_language_id);
-                // 比较 TOML 值而非文本：注释、键顺序、行尾差异不该触发写盘，
-                // 但缺字段需要补默认值、旧格式需要规范化时仍然要写。
-                let canonical = toml::Value::try_from(PreferencesFile::from(&preferences))
-                    .context("failed to serialize canonical preferences")?;
-                needs_write = canonical != value;
-                (preferences, None)
-            }
+            Ok(value) => match ensure_supported_version(&path, &value) {
+                Ok(()) => {
+                    let preferences = app_preferences_from_toml_value(&value, detected_language_id);
+                    // 比较 TOML 值而非文本：注释、键顺序、行尾差异不该触发写盘，
+                    // 但缺字段需要补默认值、旧格式需要规范化时仍然要写。
+                    let canonical = toml::Value::try_from(PreferencesFile::from(&preferences))
+                        .context("failed to serialize canonical preferences")?;
+                    needs_write = canonical != value;
+                    (preferences, None)
+                }
+                Err(_) => {
+                    // 版本高于本构建：保留备份后按默认配置重建，避免保存偏好时反复报错。
+                    let backup_path = backup_damaged_preferences(&path)?;
+                    (
+                        defaults,
+                        Some(PreferencesRecovery {
+                            damaged_path: path.clone(),
+                            backup_path,
+                            reason: ConfigRecoveryReason::FutureVersion,
+                        }),
+                    )
+                }
+            },
             Err(_) => {
                 let backup_path = backup_damaged_preferences(&path)?;
                 (
@@ -877,6 +902,7 @@ where
                     Some(PreferencesRecovery {
                         damaged_path: path.clone(),
                         backup_path,
+                        reason: ConfigRecoveryReason::Damaged,
                     }),
                 )
             }
@@ -2632,7 +2658,7 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 #[cfg(test)]
 mod tests {
     use super::{
-        AppPreferences, EditorSettings, ExportThemeMode, ImagePasteBehavior,
+        AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
         PREFERENCES_CACHE_HITS, PendingConfigRecovery, PreferencesRecovery, StartupOpenPreference,
         StatusBarButton, StatusBarPreferences, content_checksum, hotkey_keys_from_values,
         hotkey_values_from_keys, load_or_create_app_preferences_with_dirs_and_locales,
@@ -2679,6 +2705,7 @@ mod tests {
         let recovery = PreferencesRecovery {
             damaged_path: PathBuf::from("/tmp/config.toml"),
             backup_path: PathBuf::from("/tmp/config.toml.bak"),
+            reason: ConfigRecoveryReason::Damaged,
         };
         cx.update(|cx| {
             PendingConfigRecovery::set(cx, recovery);
@@ -2903,7 +2930,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_preferences_version_is_rejected_without_touching_the_file() {
+    fn newer_preferences_version_is_backed_up_and_replaced_with_defaults() {
         let root = std::env::temp_dir().join(format!(
             "rumark-preferences-future-{}",
             uuid::Uuid::new_v4()
@@ -2913,17 +2940,40 @@ mod tests {
         let future_text = "version = 99\n";
         std::fs::write(dirs.app_config_file(), future_text).expect("preferences should be written");
 
-        let err = load_or_create_app_preferences_with_dirs_and_locales(&dirs, ["zh-CN"])
-            .expect_err("newer version should be rejected");
-        assert!(
-            err.to_string().contains("version 99"),
-            "unexpected error: {err}"
-        );
-        // 不得回写：否则新版本写入的字段会被默认值抹掉。
+        // 旧版本打开新配置：备份原文件、按默认配置重建，并登记可展示的恢复提示。
+        let (preferences, recovery) =
+            load_or_create_app_preferences_with_dirs_and_locales(&dirs, ["zh-CN"])
+                .expect("future version should be recovered instead of failing");
+        let recovery = recovery.expect("future version should report recovery");
+        assert_eq!(recovery.reason, ConfigRecoveryReason::FutureVersion);
+        assert_eq!(recovery.damaged_path, dirs.app_config_file());
         assert_eq!(
-            std::fs::read_to_string(dirs.app_config_file()).expect("config should exist"),
+            std::fs::read_to_string(&recovery.backup_path).expect("backup should exist"),
             future_text
         );
+        assert_eq!(preferences.default_language_id, "zh-CN");
+        assert_eq!(
+            preferences.default_theme_id,
+            AppPreferences::default().default_theme_id
+        );
+        let text = std::fs::read_to_string(dirs.app_config_file()).expect("config should exist");
+        assert!(text.contains("version = 2"), "text: {text}");
+
+        // 重建后偏好窗口的保存路径必须可用，不能再因版本检查报错。
+        read_app_preferences_with_dirs(&dirs).expect("rebuilt config should be readable");
+        save_preferences_from_window_with_dirs(
+            StartupOpenPreference::NewFile,
+            "rumark-light",
+            ImagePasteBehavior::None,
+            false,
+            ExportThemeMode::FollowEditor,
+            std::collections::BTreeMap::new(),
+            &StatusBarPreferences::default(),
+            &[],
+            true,
+            &dirs,
+        )
+        .expect("saving preferences after recovery should succeed");
         let _ = std::fs::remove_dir_all(root);
     }
 

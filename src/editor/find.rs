@@ -233,7 +233,10 @@ impl Editor {
         true
     }
 
-    /// 重算（或复用）匹配并定位到光标处首个匹配。
+    /// 重算（或复用）匹配并预览光标处首个匹配。
+    ///
+    /// 查找栏内的重搜与导航只更新高亮，不移动焦点；焦点仍在查找输入框，
+    /// 用户才能把查询词一次输完，回车切换匹配后也能继续修改查询。
     fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
         if self.ensure_find_matches(cx) {
             self.jump_to_find_index(cx);
@@ -262,7 +265,11 @@ impl Editor {
         self.jump_to_find_index(cx);
     }
 
-    /// 跳转到当前序号匹配：选中该区间并滚动到视口。
+    /// 定位到当前序号匹配：更新高亮与滚动，但保持查找输入框的焦点。
+    ///
+    /// 回车、上/下匹配、替换后重定位都走这里。焦点不交给文档块，
+    /// 否则回车切到下一个匹配后再输入就会改文档；关闭查找栏时由
+    /// `close_find_bar` 按 `active_entity_id` 把焦点还给匹配块。
     fn jump_to_find_index(&mut self, cx: &mut Context<Self>) {
         let range = match self.find_bar.as_ref() {
             Some(bar) => bar.matches.get(bar.index).cloned(),
@@ -277,8 +284,11 @@ impl Editor {
                 range,
                 reversed: false,
             },
+            false,
             cx,
         );
+        // 清掉此前残留的文档聚焦请求，避免下一帧又从查找框抢走焦点。
+        self.pending_focus = None;
         self.request_active_block_scroll_into_view(cx);
         cx.notify();
     }
@@ -779,6 +789,162 @@ mod tests {
             editor.refresh_find_matches(cx);
             assert_eq!(editor.find_bar.as_ref().unwrap().matches, before);
         });
+
+        cx.quit();
+    }
+
+    #[rgpui::test]
+    async fn find_refresh_keeps_query_input_focused(cx: &mut TestAppContext) {
+        init(cx);
+        let handle = cx.update(|cx| {
+            cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut editor =
+                        Editor::from_markdown(cx, "alpha beta alpha".to_string(), None);
+                    let query = cx.new(|cx| {
+                        rgpui::input_ui::InputState::new(window, cx)
+                            .default_value("alpha")
+                            .submit_on_enter(true)
+                    });
+                    let replace = cx.new(|cx| rgpui::input_ui::InputState::new(window, cx));
+                    query.update(cx, |state, cx| state.focus(window, cx));
+                    editor.find_bar = Some(super::FindBarState {
+                        query,
+                        replace,
+                        match_case: false,
+                        whole_word: false,
+                        matches: Vec::new(),
+                        index: 0,
+                        debounce_task: None,
+                        search_key: None,
+                    });
+                    // 排除初始块聚焦的干扰，只检查查找重搜是否抢焦点。
+                    editor.pending_focus = None;
+                    editor
+                })
+            })
+            .expect("test window should open")
+        });
+
+        // 模拟输入 "alpha" 后的防抖重搜：命中会更新，但焦点必须留在查询框。
+        handle
+            .update(cx, |editor, _window, cx| {
+                editor.schedule_find_matches_refresh(cx);
+            })
+            .expect("test window should be updateable");
+        cx.executor().advance_clock(super::FIND_DEBOUNCE);
+        cx.run_until_parked();
+        handle
+            .update(cx, |editor, window, cx| {
+                let bar = editor.find_bar.as_ref().expect("查找栏应仍打开");
+                assert_eq!(bar.matches.len(), 2, "应命中两处 alpha");
+                assert!(
+                    bar.query.read(cx).is_focused(window),
+                    "输入重搜后焦点应仍在查找输入框"
+                );
+                assert!(
+                    editor.pending_focus.is_none(),
+                    "不应再请求文档块聚焦，否则后续输入会改成编辑文档"
+                );
+                let block = editor.document.first_root().expect("应有正文块");
+                assert_eq!(block.read(cx).selected_range, 0..5, "匹配高亮仍应更新");
+                assert_eq!(
+                    block.read(cx).editor_selection_range,
+                    Some(0..5),
+                    "焦点在查找框时仍需写入高亮字段，否则匹配不可见"
+                );
+                assert!(
+                    editor.pending_scroll_active_block_into_view,
+                    "查找定位应请求滚动到匹配块"
+                );
+            })
+            .expect("test window should be updateable");
+
+        cx.quit();
+    }
+
+    #[rgpui::test]
+    async fn find_enter_switches_match_without_stealing_focus(cx: &mut TestAppContext) {
+        init(cx);
+        let handle = cx.update(|cx| {
+            cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut editor =
+                        Editor::from_markdown(cx, "alpha beta alpha".to_string(), None);
+                    let query = cx.new(|cx| {
+                        rgpui::input_ui::InputState::new(window, cx)
+                            .default_value("alpha")
+                            .submit_on_enter(true)
+                    });
+                    let replace = cx.new(|cx| rgpui::input_ui::InputState::new(window, cx));
+                    query.update(cx, |state, cx| state.focus(window, cx));
+                    editor.find_bar = Some(super::FindBarState {
+                        query,
+                        replace,
+                        match_case: false,
+                        whole_word: false,
+                        matches: Vec::new(),
+                        index: 0,
+                        debounce_task: None,
+                        search_key: None,
+                    });
+                    editor.pending_focus = None;
+                    editor
+                })
+            })
+            .expect("test window should open")
+        });
+
+        handle
+            .update(cx, |editor, _window, cx| {
+                assert!(editor.ensure_find_matches(cx), "首次应计算命中");
+                let query = editor
+                    .find_bar
+                    .as_ref()
+                    .expect("查找栏应已打开")
+                    .query
+                    .clone();
+                editor.on_find_input_event(
+                    query.clone(),
+                    &rgpui::input_ui::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    cx,
+                );
+                let bar = editor.find_bar.as_ref().expect("查找栏应仍打开");
+                assert_eq!(bar.index, 1, "回车应切到下一个匹配");
+                let block = editor.document.first_root().expect("应有正文块");
+                assert_eq!(block.read(cx).selected_range, 11..16, "高亮应跟随匹配");
+                assert_eq!(
+                    block.read(cx).editor_selection_range,
+                    Some(11..16),
+                    "非聚焦高亮应跟随当前匹配"
+                );
+
+                // Shift+回车回到上一个匹配，同样不能把焦点交给文档。
+                editor.on_find_input_event(
+                    query,
+                    &rgpui::input_ui::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: true,
+                    },
+                    cx,
+                );
+                assert_eq!(editor.find_bar.as_ref().unwrap().index, 0);
+            })
+            .expect("test window should be updateable");
+
+        handle
+            .update(cx, |editor, window, cx| {
+                let bar = editor.find_bar.as_ref().expect("查找栏应仍打开");
+                assert!(
+                    bar.query.read(cx).is_focused(window),
+                    "回车切换匹配后焦点应仍在查找输入框"
+                );
+                assert!(editor.pending_focus.is_none(), "不应请求文档块聚焦");
+            })
+            .expect("test window should be updateable");
 
         cx.quit();
     }

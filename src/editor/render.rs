@@ -326,8 +326,15 @@ impl Editor {
     }
 
     /// 确保聚焦光标可见，必要时滚动视口，成功返回真。
+    ///
+    /// 查找栏内定位时焦点仍在输入框，没有聚焦的文档块；此时回退到
+    /// `active_entity_id`（最近一次定位的匹配块），否则滚动会被跳过。
     fn ensure_focused_caret_visible(&mut self, window: &Window, cx: &App) -> bool {
-        let Some(focused_block) = self.focused_edit_target(window, cx) else {
+        let target = self.focused_edit_target(window, cx).or_else(|| {
+            self.active_entity_id
+                .and_then(|entity_id| self.focusable_entity_by_id(entity_id))
+        });
+        let Some(focused_block) = target else {
             return false;
         };
         let Some(active_bounds) =

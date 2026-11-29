@@ -266,12 +266,47 @@ impl Editor {
         history.drain(0..remove);
     }
 
+    /// 记录快照对应的活动块；`focus` 为假时只更新视觉选区，不抢走当前焦点。
+    fn set_snapshot_active_block(&mut self, entity_id: EntityId, focus: bool) {
+        self.active_entity_id = Some(entity_id);
+        if focus {
+            self.pending_focus = Some(entity_id);
+        }
+    }
+
     /// 在当前视图模式下应用选区快照。
+    ///
+    /// 查找输入过程中的实时高亮传 `focus = false`：只更新块的选区，
+    /// 不把焦点从查找输入框移到文档块。
     pub(super) fn apply_selection_snapshot_in_current_mode(
         &mut self,
         snapshot: &SelectionUndoSnapshot,
+        focus: bool,
         cx: &mut Context<Self>,
     ) {
+        if !focus {
+            // 查找预览：清掉上一次命中残留的选区状态，避免切换匹配后
+            // 旧匹配仍高亮；跨块选区由下面的映射分支按需重建。
+            self.cross_block_selection = None;
+            let previous = self
+                .document
+                .visible_blocks()
+                .iter()
+                .map(|visible| visible.entity.clone())
+                .collect::<Vec<_>>();
+            for entity in previous {
+                entity.update(cx, |block, cx| {
+                    let mut changed = block.editor_selection_range.take().is_some();
+                    if block.cross_block_selected {
+                        block.cross_block_selected = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        }
         match self.view_mode {
             ViewMode::Source => {
                 let Some(block) = self.document.first_root().cloned() else {
@@ -287,13 +322,17 @@ impl Editor {
                     block.marked_range = None;
                     block.vertical_motion_x = None;
                     block.cursor_blink_epoch = Instant::now();
+                    // 查找预览时焦点留在输入框，块未聚焦不会画 selected_range，
+                    // 用 editor_selection_range 让命中高亮在未聚焦时依然可见。
+                    if !focus {
+                        block.editor_selection_range = Some(selected_range.clone());
+                    }
                     cx.notify();
                 });
-                self.pending_focus = Some(block.entity_id());
-                self.active_entity_id = Some(block.entity_id());
+                self.set_snapshot_active_block(block.entity_id(), focus);
             }
             ViewMode::Rendered => {
-                if self.apply_cross_block_selection_snapshot_if_possible(snapshot, cx) {
+                if self.apply_cross_block_selection_snapshot_if_possible(snapshot, focus, cx) {
                     return;
                 }
 
@@ -340,10 +379,13 @@ impl Editor {
                         block.marked_range = None;
                         block.vertical_motion_x = None;
                         block.cursor_blink_epoch = Instant::now();
+                        // 同上：单块匹配也走非聚焦高亮字段，焦点不被文档抢走。
+                        if !focus {
+                            block.editor_selection_range = Some(selected_range.clone());
+                        }
                         cx.notify();
                     });
-                    self.pending_focus = Some(mapping.entity.entity_id());
-                    self.active_entity_id = Some(mapping.entity.entity_id());
+                    self.set_snapshot_active_block(mapping.entity.entity_id(), focus);
                     return;
                 }
 
@@ -352,8 +394,11 @@ impl Editor {
                     Self::source_offset_distance(&mapping.full_source_range, caret_offset)
                 });
                 let Some(mapping) = best else {
-                    self.pending_focus = self.first_focusable_entity_id(cx);
-                    self.active_entity_id = self.pending_focus;
+                    let first = self.first_focusable_entity_id(cx);
+                    self.active_entity_id = first;
+                    if focus {
+                        self.pending_focus = first;
+                    }
                     return;
                 };
                 let local_source = if caret_offset <= mapping.full_source_range.start {
@@ -379,8 +424,7 @@ impl Editor {
                     block.cursor_blink_epoch = Instant::now();
                     cx.notify();
                 });
-                self.pending_focus = Some(mapping.entity.entity_id());
-                self.active_entity_id = Some(mapping.entity.entity_id());
+                self.set_snapshot_active_block(mapping.entity.entity_id(), focus);
             }
         }
     }
@@ -427,7 +471,7 @@ impl Editor {
             }
         }
 
-        self.apply_selection_snapshot_in_current_mode(&entry.selection, cx);
+        self.apply_selection_snapshot_in_current_mode(&entry.selection, true, cx);
         self.pending_scroll_active_block_into_view = true;
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;
@@ -449,7 +493,7 @@ impl Editor {
         self.document.replace_roots(roots, cx);
         self.rebuild_table_runtimes(cx);
         self.rebuild_image_runtimes(cx);
-        self.apply_selection_snapshot_in_current_mode(&selection_snapshot, cx);
+        self.apply_selection_snapshot_in_current_mode(&selection_snapshot, true, cx);
         self.pending_scroll_active_block_into_view = true;
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;

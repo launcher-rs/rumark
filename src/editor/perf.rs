@@ -915,7 +915,7 @@ async fn large_document_view_toggle_breakdown(cx: &mut TestAppContext) {
         cx.update(|_window, cx| {
             editor.update(cx, |editor, cx| {
                 let snapshot = editor.capture_source_selection_snapshot(cx);
-                editor.apply_selection_snapshot_in_current_mode(&snapshot, cx);
+                editor.apply_selection_snapshot_in_current_mode(&snapshot, true, cx);
             });
         });
         let selection_ms = elapsed_ms(t);

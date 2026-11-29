@@ -423,6 +423,7 @@ impl Editor {
                     range: offset..offset,
                     reversed: false,
                 },
+                true,
                 cx,
             );
             self.request_active_block_scroll_into_view(cx);
