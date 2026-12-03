@@ -6,7 +6,7 @@ resolver = "3"
 
 [package]
 name = "rumark"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 license = "Apache-2.0"
 description = "拾墨 Rumark：基于 rgpui 的块式 Markdown 编辑器"
@@ -31,6 +31,8 @@ url = "2"
 pulldown-cmark = "0.13"
 cssparser = "0.37"
 directories = "6"
+ignore = "0.4"
+notify = "8.2"
 ratex-layout = "0.1.9"
 ratex-parser = "0.1.9"
 ratex-svg = { version = "0.1.9", features = ["embed-fonts", "standalone"] }

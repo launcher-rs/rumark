@@ -80,7 +80,10 @@ impl I18nManager {
         if let Ok(dirs) = RumarkConfigDirs::from_system()
             && let Err(err) = manager.load_custom_languages_from_dirs(&dirs)
         {
-            eprintln!("failed to load custom languages: {err}");
+            crate::notifications::record(
+                crate::notifications::Level::Warn,
+                format!("加载自定义语言失败：{err}"),
+            );
         }
         let _ = manager.set_language_by_id(language_id);
         cx.set_global(manager);
@@ -188,9 +191,9 @@ impl I18nManager {
             if path.is_file() {
                 match read_json_or_jsonc(&path).and_then(custom_language_pack_from_value) {
                     Ok((id, name, strings, _)) => loaded.push((id, name, strings)),
-                    Err(err) => eprintln!(
-                        "skipping custom language config '{}': {err}",
-                        path.display()
+                    Err(err) => crate::notifications::record(
+                        crate::notifications::Level::Warn,
+                        format!("跳过自定义语言配置 '{}': {err}", path.display()),
                     ),
                 }
             }

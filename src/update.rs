@@ -79,7 +79,10 @@ where
         match job(config) {
             Ok(value) => return Ok(value),
             Err(error) => {
-                eprintln!("更新通道失败，尝试下一个：{error}");
+                crate::notifications::record(
+                    crate::notifications::Level::Warn,
+                    format!("更新通道失败，正在尝试下一个：{error}"),
+                );
                 last_error = Some(error);
             }
         }

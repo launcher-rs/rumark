@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use futures::StreamExt as _;
+use notify::Watcher as _;
+use rgpui::input_ui::{Input, InputEvent, InputState};
 use rgpui::list::ListItem;
 use rgpui::prelude::FluentBuilder as _;
-use rgpui::tabs::{Tabs, TabsItem};
 use rgpui::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use rgpui::*;
 
@@ -46,11 +49,393 @@ const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".cache",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum WorkspaceTab {
-    #[default]
-    Files,
-    Outline,
+#[derive(Clone)]
+struct WorkspaceSearchHit {
+    path: PathBuf,
+    line: usize,
+    preview: String,
+}
+
+enum WorkspaceSearchMessage {
+    Batch(Vec<WorkspaceSearchHit>),
+    Finished(std::result::Result<(), String>),
+}
+
+struct WorkspaceSearchWindow {
+    root: PathBuf,
+    query: Entity<InputState>,
+    replacement: Entity<InputState>,
+    hits: Vec<WorkspaceSearchHit>,
+    status: String,
+    search_task: Option<Task<()>>,
+    search_generation: u64,
+    searching: bool,
+    watcher: Option<notify::RecommendedWatcher>,
+    watcher_task: Option<Task<()>>,
+}
+
+impl WorkspaceSearchWindow {
+    fn open(root: PathBuf, cx: &mut App) {
+        let bounds = Bounds::centered(None, size(px(860.0), px(640.0)), cx);
+        let handle = cx
+            .open_window(
+                crate::app_menu::rumark_window_options(bounds),
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let query = cx.new(|cx| InputState::new(window, cx).submit_on_enter(true));
+                        let replacement =
+                            cx.new(|cx| InputState::new(window, cx).submit_on_enter(true));
+                        cx.subscribe(&query, Self::on_query_event).detach();
+                        let (watch_sender, mut watch_events) = futures::channel::mpsc::unbounded();
+                        let watch_root = root.clone();
+                        let watcher = match notify::recommended_watcher(
+                            move |event: notify::Result<notify::Event>| {
+                                if event.is_ok_and(|event| {
+                                    event.paths.iter().any(|path| is_markdown_file(path))
+                                }) {
+                                    let _ = watch_sender.unbounded_send(());
+                                }
+                            },
+                        ) {
+                            Ok(mut watcher) => {
+                                match watcher.watch(&watch_root, notify::RecursiveMode::Recursive) {
+                                    Ok(()) => Some(watcher),
+                                    Err(error) => {
+                                        crate::notifications::record(
+                                            crate::notifications::Level::Warn,
+                                            format!(
+                                                "无法监听工作区变化 '{}': {error}",
+                                                watch_root.display()
+                                            ),
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                crate::notifications::record(
+                                    crate::notifications::Level::Warn,
+                                    format!("无法启动工作区文件监听：{error}"),
+                                );
+                                None
+                            }
+                        };
+                        let mut view = Self {
+                            root,
+                            query,
+                            replacement,
+                            hits: Vec::new(),
+                            status: String::new(),
+                            search_task: None,
+                            search_generation: 0,
+                            searching: false,
+                            watcher,
+                            watcher_task: None,
+                        };
+                        if view.watcher.is_some() {
+                            let weak = cx.entity().downgrade();
+                            view.watcher_task = Some(cx.spawn(async move |_this, cx| {
+                                while watch_events.next().await.is_some() {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(180))
+                                        .await;
+                                    while watch_events.try_recv().is_ok() {}
+                                    let _ = weak.update(cx, |this, cx| this.search(cx));
+                                }
+                            }));
+                        }
+                        view
+                    })
+                },
+            )
+            .expect("workspace search window should open");
+        handle
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("newly opened search window should be updateable");
+    }
+
+    fn on_query_event(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.search(cx);
+        }
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.read(cx).value().trim().to_string();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_task = None;
+        self.searching = false;
+        if query.is_empty() {
+            self.hits.clear();
+            self.status.clear();
+            cx.notify();
+            return;
+        }
+        let generation = self.search_generation;
+        let root = self.root.clone();
+        let weak = cx.entity().downgrade();
+        self.hits.clear();
+        self.status = cx
+            .global::<crate::i18n::I18nManager>()
+            .snapshot()
+            .t("workspace_searching", &[]);
+        self.searching = true;
+        let (batch_sender, mut batch_receiver) = futures::channel::mpsc::unbounded();
+        let scan_task = cx.background_executor().spawn(async move {
+            let mut batch = Vec::new();
+            let mut last_batch = Instant::now();
+            let result = search_workspace(&root, &query, |hit| {
+                batch.push(hit);
+                if batch.len() >= 50 || last_batch.elapsed() >= Duration::from_millis(50) {
+                    let _ = batch_sender
+                        .unbounded_send(WorkspaceSearchMessage::Batch(std::mem::take(&mut batch)));
+                    last_batch = Instant::now();
+                }
+            })
+            .map_err(|error| error.to_string());
+            if !batch.is_empty() {
+                let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Batch(batch));
+            }
+            let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Finished(result));
+        });
+        self.search_task = Some(cx.spawn(async move |_this, cx| {
+            while let Some(message) = batch_receiver.next().await {
+                let is_finished = matches!(&message, WorkspaceSearchMessage::Finished(_));
+                let _ = weak.update(cx, |this, cx| {
+                    if this.search_generation != generation {
+                        return;
+                    }
+                    let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
+                    match message {
+                        WorkspaceSearchMessage::Batch(batch) => this.hits.extend(batch),
+                        WorkspaceSearchMessage::Finished(Ok(())) => {
+                            this.searching = false;
+                            let count = this.hits.len().to_string();
+                            this.status =
+                                i18n.t("workspace_search_matches", &[("count", count.as_str())]);
+                        }
+                        WorkspaceSearchMessage::Finished(Err(error)) => {
+                            this.searching = false;
+                            let path = this.root.display().to_string();
+                            this.status = i18n.t(
+                                "workspace_search_failed",
+                                &[("path", path.as_str()), ("error", error.as_str())],
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+                if is_finished {
+                    break;
+                }
+            }
+            scan_task.await;
+        }));
+        cx.notify();
+    }
+
+    fn replace_all(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            return;
+        }
+        let query = self.query.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.replacement.read(cx).value().to_string();
+        let paths = self
+            .hits
+            .iter()
+            .map(|hit| hit.path.clone())
+            .collect::<HashSet<_>>();
+        let mut changed = 0usize;
+        for path in paths {
+            let Ok(mut text) = crate::editor::read_markdown_file(&path) else {
+                continue;
+            };
+            if text.contains(&query) {
+                text = text.replace(&query, &replacement);
+                if crate::atomic_file::write_text(&path, &text).is_ok() {
+                    changed += 1;
+                }
+            }
+        }
+        crate::notifications::record(
+            crate::notifications::Level::Info,
+            format!("工作区搜索替换完成：已写入 {changed} 个文件"),
+        );
+        self.search(cx);
+    }
+
+    fn open_hit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match crate::editor::read_markdown_file(&path) {
+            Ok(markdown) => {
+                crate::app_menu::open_editor_window(cx, markdown, Some(path));
+            }
+            Err(error) => crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("打开搜索结果失败：{}：{error}", path.display()),
+            ),
+        }
+    }
+}
+
+impl Render for WorkspaceSearchWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _watcher_lifetime = (&self.watcher, &self.watcher_task);
+        let theme = Theme::global(cx).clone();
+        let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
+        let title = i18n.t("workspace_search_title", &[]);
+        window.set_window_title(format!("Rumark - {title}").as_str());
+        let query = self.query.clone();
+        let replacement = self.replacement.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                div()
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(self.root.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("workspace_search_query", &[])),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(Input::new(&query)))
+                    .child(
+                        Button::new("workspace-search-run")
+                            .label(i18n.t("workspace_search_run", &[]))
+                            .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("workspace_search_replacement", &[])),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(Input::new(&replacement)))
+                    .child(
+                        Button::new("workspace-search-replace-all")
+                            .label(i18n.t("workspace_search_replace_all", &[]))
+                            .on_click(cx.listener(Self::replace_all)),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(24.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(self.status.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .children(self.hits.iter().map(|hit| {
+                        let label = format!(
+                            "{}:{}  {}",
+                            hit.path
+                                .strip_prefix(&self.root)
+                                .unwrap_or(&hit.path)
+                                .display(),
+                            hit.line,
+                            hit.preview.trim()
+                        );
+                        let path = hit.path.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "workspace-search-hit-{}-{}",
+                                path.display(),
+                                hit.line
+                            )))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .hover(|this| this.bg(theme.border))
+                            .child(label)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_hit(path.clone(), cx)),
+                            )
+                    })),
+            )
+    }
+}
+
+fn search_workspace(
+    root: &Path,
+    query: &str,
+    mut on_hit: impl FnMut(WorkspaceSearchHit),
+) -> anyhow::Result<()> {
+    if !fs::metadata(root)?.is_dir() {
+        anyhow::bail!("workspace root is not a directory");
+    }
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|entry| {
+            !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !is_ignored_workspace_dir(entry.path())
+        })
+        .build();
+    let mut count = 0usize;
+    for entry in walker {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_markdown_file(path) {
+            continue;
+        }
+        let Ok(text) = crate::editor::read_markdown_file(path) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(query) {
+                on_hit(WorkspaceSearchHit {
+                    path: path.to_path_buf(),
+                    line: index + 1,
+                    preview: line.chars().take(240).collect(),
+                });
+                count += 1;
+                if count >= 500 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +463,7 @@ enum WorkspaceSelection {
 #[derive(Default)]
 pub(super) struct WorkspaceState {
     pub(super) is_open: bool,
-    active_tab: WorkspaceTab,
+    pub(super) outline_panel_open: bool,
     root: Option<PathBuf>,
     file_tree: Option<WorkspaceTreeNode>,
     file_error: Option<String>,
@@ -89,6 +474,8 @@ pub(super) struct WorkspaceState {
     outline_tree: Vec<WorkspaceTreeNode>,
     /// 大纲对应的（内容指纹, 是否源码模式），未变时跳过重建。
     outline_key: Option<(u64, bool)>,
+    /// 大纲首次打开时是否已展开所有有子项的标题。
+    outline_initialized: bool,
     expanded: HashSet<String>,
     selected: Option<WorkspaceSelection>,
     /// 用户拖拽后的侧边栏宽度（`None` 表示跟随视口自动计算）。
@@ -105,6 +492,33 @@ pub(super) struct WorkspacePanelResizeDrag {
 }
 
 impl Editor {
+    fn open_workspace_search(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.workspace.root.clone() {
+            WorkspaceSearchWindow::open(root, cx);
+        }
+    }
+
+    /// 开关固定在窗口右侧的大纲面板。
+    pub(crate) fn toggle_outline_panel(&mut self, cx: &mut Context<Self>) {
+        self.workspace.outline_panel_open = !self.workspace.outline_panel_open;
+        self.workspace.is_open = false;
+        self.pending_workspace_open = None;
+        if self.workspace.outline_panel_open {
+            self.sync_workspace_outline(cx);
+            if !self.workspace.outline_initialized && !self.workspace.outline_tree.is_empty() {
+                expand_outline_nodes(&self.workspace.outline_tree, &mut self.workspace.expanded);
+                self.workspace.outline_initialized = true;
+                self.sync_outline_tree_state(cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// 开关工作区抽屉（打开时同步文件树与大纲）。
     pub(crate) fn toggle_workspace_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.is_open {
@@ -112,6 +526,7 @@ impl Editor {
             self.pending_workspace_open = None;
         } else {
             self.dismiss_contextual_overlays(cx);
+            self.workspace.outline_panel_open = false;
             self.workspace.is_open = true;
             self.sync_workspace_models(cx);
             window.activate_window();
@@ -234,9 +649,6 @@ impl Editor {
 
     /// 文件未变时同步框架树选中（跨文件导航跟随高亮；大纲选中时清空）。
     fn sync_file_tree_selection(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.active_tab != WorkspaceTab::Files {
-            return;
-        }
         let expected = match &self.workspace.selected {
             Some(WorkspaceSelection::File(path)) => Some(file_node_id(path)),
             _ => None,
@@ -380,23 +792,19 @@ impl Editor {
         match event {
             TreeEvent::Expanded(id) => {
                 self.workspace.expanded.insert(id.to_string());
+                self.workspace.outline_panel_open = true;
+                self.workspace.is_open = false;
             }
             TreeEvent::Collapsed(id) => {
                 self.workspace.expanded.remove(id.as_str());
+                self.workspace.outline_panel_open = true;
+                self.workspace.is_open = false;
             }
             TreeEvent::Selected(id) | TreeEvent::Confirmed(id) => {
                 self.select_outline_node(id.to_string(), cx);
             }
         }
-    }
-
-    /// 切换工作区页签（文件/大纲）并同步模型。
-    fn set_workspace_tab(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
-        if self.workspace.active_tab != tab {
-            self.workspace.active_tab = tab;
-            self.sync_workspace_models(cx);
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// 选中大纲节点（同时清空两棵框架树的对方选中，保持旧“单选”语义），并跳转到对应标题。
@@ -530,7 +938,7 @@ impl Editor {
         self.reset_workspace_panel_width(cx);
     }
 
-    /// 渲染工作区面板（含页签与文件/大纲正文）。
+    /// 渲染工作区文件面板。
     pub(super) fn render_workspace_panel(
         &mut self,
         theme: &Theme,
@@ -548,35 +956,9 @@ impl Editor {
         if let Some(path) = self.pending_workspace_open.take() {
             self.open_workspace_file(path, window, cx);
         }
-        let editor = cx.entity().downgrade();
         let d = &ThemeDimensions::DEFAULT;
-
-        // 文件与大纲两静态页签由框架值驱动 `Tabs` 承载（零同步代码）。
-        let active_tab_id: SharedString = match self.workspace.active_tab {
-            WorkspaceTab::Files => "files".into(),
-            WorkspaceTab::Outline => "outline".into(),
-        };
-        let tab_editor = editor.clone();
-        let tabs = Tabs::new(vec![
-            TabsItem::new("files", i18n.t("workspace_tab_files", &[])),
-            TabsItem::new("outline", i18n.t("workspace_tab_outline", &[])),
-        ])
-        .active(Some(active_tab_id))
-        .on_change(move |id: SharedString, _, cx| {
-            let tab = match id.as_str() {
-                "outline" => WorkspaceTab::Outline,
-                _ => WorkspaceTab::Files,
-            };
-            let _ = tab_editor.update(cx, |editor, cx| {
-                editor.set_workspace_tab(tab, cx);
-            });
-        });
-
-        // 文件与大纲两 tab 均由框架树承载（含虚拟滚动与方向键导航）。
-        let body = match self.workspace.active_tab {
-            WorkspaceTab::Files => self.render_workspace_files_tree(theme, i18n),
-            WorkspaceTab::Outline => self.render_workspace_outline_tree(theme, i18n),
-        };
+        let title = i18n.t("workspace_tab_files", &[]);
+        let body = self.render_workspace_files_tree(theme, i18n);
 
         Some(
             div()
@@ -597,9 +979,65 @@ impl Editor {
                         .flex()
                         .border_b(px(d.dialog_border_width))
                         .border_color(theme.border)
-                        .child(tabs),
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_color(theme.foreground).child(title))
+                                .child(
+                                    Button::new("workspace-search-open")
+                                        .label(i18n.t("workspace_search_open", &[]))
+                                        .on_click(cx.listener(Self::open_workspace_search)),
+                                ),
+                        ),
                 )
                 .child(body)
+                .into_any_element(),
+        )
+    }
+
+    /// 渲染独立的右侧大纲面板。
+    pub(super) fn render_outline_sidebar(
+        &mut self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        panel_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.workspace.outline_panel_open {
+            return None;
+        }
+
+        self.sync_workspace_outline(cx);
+        let d = &ThemeDimensions::DEFAULT;
+        let header = div()
+            .px(px(12.0))
+            .pt(px(12.0))
+            .pb(px(8.0))
+            .flex()
+            .border_b(px(d.dialog_border_width))
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_color(theme.foreground)
+                    .child(i18n.t("workspace_tab_outline", &[])),
+            );
+
+        Some(
+            div()
+                .id("outline-sidebar")
+                .debug_selector(|| "outline-sidebar".to_string())
+                .h_full()
+                .w(px(panel_width))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .bg(theme.popover)
+                .border_l(px(d.dialog_border_width))
+                .border_color(theme.border)
+                .child(header)
+                .child(self.render_workspace_outline_tree(theme, i18n))
                 .into_any_element(),
         )
     }
@@ -1108,6 +1546,16 @@ fn collect_node_ids(nodes: &[WorkspaceTreeNode], ids: &mut HashSet<String>) {
     }
 }
 
+/// 首次打开大纲时展开所有含子标题的节点。
+fn expand_outline_nodes(nodes: &[WorkspaceTreeNode], expanded: &mut HashSet<String>) {
+    for node in nodes {
+        if !node.children.is_empty() {
+            expanded.insert(node.id.clone());
+            expand_outline_nodes(&node.children, expanded);
+        }
+    }
+}
+
 /// 判断标识是否为大纲节点标识。
 fn is_outline_node_id(id: &str) -> bool {
     id.starts_with("outline:")
@@ -1134,8 +1582,9 @@ fn build_outline_tree(markdown: &str) -> Vec<WorkspaceTreeNode> {
     let mut roots = Vec::new();
     let mut stack: Vec<(u8, Vec<usize>)> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let lines = markdown.lines().collect::<Vec<_>>();
 
-    for (line_index, line) in markdown.lines().enumerate() {
+    for (line_index, line) in lines.iter().copied().enumerate() {
         let trimmed = line.trim_start();
         if let Some((marker, len)) = fence {
             if is_closing_fence(trimmed, marker, len) {
@@ -1149,44 +1598,76 @@ fn build_outline_tree(markdown: &str) -> Vec<WorkspaceTreeNode> {
             continue;
         }
 
-        let Some((level, title)) = BlockKind::parse_heading_line(line) else {
+        if let Some((level, title)) = BlockKind::parse_heading_line(line) {
+            push_outline_heading(&mut roots, &mut stack, line_index, level, title);
             continue;
-        };
-
-        while stack
-            .last()
-            .is_some_and(|(parent_level, _)| *parent_level >= level)
-        {
-            stack.pop();
         }
 
-        let node = WorkspaceTreeNode {
-            id: format!("outline:{line_index}"),
-            label: title,
-            kind: WorkspaceTreeKind::Heading {
-                line: line_index,
+        // Setext 标题的锚点是标题文字行；下划线行本身不进入大纲。
+        if let Some(level) = BlockKind::parse_setext_rule(trimmed)
+            && let Some(title_line) = line_index
+                .checked_sub(1)
+                .and_then(|previous| lines.get(previous).copied())
+                .filter(|previous| is_setext_title_line(previous))
+        {
+            push_outline_heading(
+                &mut roots,
+                &mut stack,
+                line_index - 1,
                 level,
-            },
-            children: Vec::new(),
-            loaded: true,
-        };
-
-        let siblings = if let Some((_, parent_path)) = stack.last() {
-            children_at_path_mut(&mut roots, parent_path)
-        } else {
-            &mut roots
-        };
-        siblings.push(node);
-
-        let mut node_path = stack
-            .last()
-            .map(|(_, path)| path.clone())
-            .unwrap_or_default();
-        node_path.push(siblings.len() - 1);
-        stack.push((level, node_path));
+                title_line.trim().to_string(),
+            );
+        }
     }
 
     roots
+}
+
+/// Setext 下划线只能修饰普通段落文字，不能把标题、围栏或分隔线误作标题。
+fn is_setext_title_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty()
+        && BlockKind::parse_heading_line(line).is_none()
+        && BlockKind::parse_setext_rule(trimmed).is_none()
+        && opening_fence(trimmed).is_none()
+}
+
+/// 把标题按层级插入大纲树，并保留标题源码行号。
+fn push_outline_heading(
+    roots: &mut Vec<WorkspaceTreeNode>,
+    stack: &mut Vec<(u8, Vec<usize>)>,
+    line: usize,
+    level: u8,
+    title: String,
+) {
+    while stack
+        .last()
+        .is_some_and(|(parent_level, _)| *parent_level >= level)
+    {
+        stack.pop();
+    }
+
+    let node = WorkspaceTreeNode {
+        id: format!("outline:{line}"),
+        label: title,
+        kind: WorkspaceTreeKind::Heading { line, level },
+        children: Vec::new(),
+        loaded: true,
+    };
+
+    let siblings = if let Some((_, parent_path)) = stack.last() {
+        children_at_path_mut(roots, parent_path)
+    } else {
+        roots
+    };
+    siblings.push(node);
+
+    let mut node_path = stack
+        .last()
+        .map(|(_, path)| path.clone())
+        .unwrap_or_default();
+    node_path.push(siblings.len() - 1);
+    stack.push((level, node_path));
 }
 
 /// 按下标路径取大纲树中某节点的子节点列表。

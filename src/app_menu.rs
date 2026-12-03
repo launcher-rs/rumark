@@ -12,7 +12,7 @@ use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
     CopyMarkdown, ExportDocx, ExportHtml, ExportPdf, InstallCliTool, NewWindow, NoRecentFiles,
     OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs,
-    SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
+    SelectLanguage, SelectTheme, ShowAbout, ShowNotifications, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -141,8 +141,7 @@ pub(crate) fn open_file_in_new_window(cx: &mut App, path: &Path) -> anyhow::Resu
 
 /// 把文档读取失败提示到指定窗口。
 ///
-/// release 版 Windows 没有控制台，只 `eprintln!` 的话用户只会看到「打开后是空的」，
-/// 不知道是编码不支持还是文件被占用。
+/// 写入消息历史后再弹窗，确保 release 版 Windows 下诊断仍可回看。
 pub(crate) fn show_read_failure_prompt(
     window: Option<AnyWindowHandle>,
     path: &Path,
@@ -152,7 +151,10 @@ pub(crate) fn show_read_failure_prompt(
     let i18n = cx.global::<I18nManager>().snapshot();
     let title = i18n.t("message_open_failed", &[]);
     let detail = read_error_detail(err, path, &i18n);
-    eprintln!("{title}: {detail}");
+    crate::notifications::record(
+        crate::notifications::Level::Error,
+        format!("{title}: {detail}"),
+    );
     show_window_prompt(window, &title, &detail, cx);
 }
 
@@ -217,7 +219,10 @@ pub(crate) fn open_file_preferring_blank_window(
 /// 记录最近文件并刷新菜单与窗口。
 fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
     if let Err(err) = record_recent_file(path) {
-        eprintln!("failed to update recent file history: {err}");
+        crate::notifications::record(
+            crate::notifications::Level::Error,
+            format!("更新最近文件历史失败：{err}"),
+        );
         return;
     }
     install_menus(cx);
@@ -227,7 +232,10 @@ fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
 /// 清空最近文件历史并刷新菜单与窗口。
 fn clear_recent_files_and_refresh(cx: &mut App) {
     if let Err(err) = clear_recent_files() {
-        eprintln!("failed to clear recent file history: {err}");
+        crate::notifications::record(
+            crate::notifications::Level::Error,
+            format!("清除最近文件历史失败：{err}"),
+        );
         return;
     }
     install_menus(cx);
@@ -476,7 +484,10 @@ fn show_window_prompt_with_level(
     cx: &mut App,
 ) {
     let Some(window) = window else {
-        eprintln!("{title}: {detail}");
+        crate::notifications::record(
+            crate::notifications::Level::Error,
+            format!("{title}: {detail}"),
+        );
         return;
     };
     let ok = cx.global::<I18nManager>().snapshot().t("dialog_ok", &[]);
@@ -541,7 +552,10 @@ fn recent_files_for_menu() -> Vec<PathBuf> {
     match read_recent_files() {
         Ok(paths) => paths,
         Err(err) => {
-            eprintln!("failed to read recent file history: {err}");
+            crate::notifications::record(
+                crate::notifications::Level::Warn,
+                format!("读取最近文件历史失败：{err}"),
+            );
             Vec::new()
         }
     }
@@ -586,7 +600,10 @@ fn open_recent_file_with_error_window(
 ) {
     if !path.is_file() {
         if let Err(err) = remove_recent_file(&path) {
-            eprintln!("failed to remove missing recent file: {err}");
+            crate::notifications::record(
+                crate::notifications::Level::Warn,
+                format!("删除失效的最近文件记录失败：{err}"),
+            );
         }
         install_menus(cx);
         cx.refresh_windows();
@@ -839,6 +856,8 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         }
     } else if action.as_any().is::<ShowAbout>() {
         show_about_dialog_on_active_editor(cx);
+    } else if action.as_any().is::<ShowNotifications>() {
+        crate::notifications::open(cx);
     } else if action.as_any().is::<CheckForUpdates>() {
         check_updates_on_active_editor(cx);
     } else if action.as_any().is::<InstallCliTool>() {
@@ -925,6 +944,11 @@ fn build_menus(
                 MenuItem::action(label, OpenRecentFile { path: full_path })
             })
             .collect::<Vec<_>>();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action(
+            i18n_manager.t("menu_help_notifications", &[]),
+            ShowNotifications,
+        ));
         items.push(MenuItem::separator());
         items.push(MenuItem::action(
             i18n_manager.t("menu_file_recent_clear", &[]),
@@ -1065,6 +1089,10 @@ fn build_menus(
         MenuItem::action(
             i18n_manager.t("menu_help_check_updates", &[]),
             CheckForUpdates,
+        ),
+        MenuItem::action(
+            i18n_manager.t("menu_help_notifications", &[]),
+            ShowNotifications,
         ),
         MenuItem::action(i18n_manager.t("menu_help_about", &[]), ShowAbout),
     ];
@@ -1321,6 +1349,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ShowAbout, cx| {
         dispatch_menu_action(&ShowAbout, cx);
+    });
+    cx.on_action(|_: &ShowNotifications, cx| {
+        dispatch_menu_action(&ShowNotifications, cx);
     });
     cx.on_action(|_: &CheckForUpdates, cx| {
         dispatch_menu_action(&CheckForUpdates, cx);

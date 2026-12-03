@@ -4,6 +4,7 @@ pub(crate) mod footnote;
 pub(crate) mod highlight;
 pub(crate) mod html;
 pub(crate) mod image;
+pub(crate) mod image_dimensions;
 pub mod inline;
 pub(crate) mod link;
 pub(crate) mod paste;

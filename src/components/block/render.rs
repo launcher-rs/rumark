@@ -120,6 +120,29 @@ fn render_image_placeholder(
         .into_any_element()
 }
 
+/// 按可用宽高与图片固有比例计算加载占位的实际尺寸。
+fn fitted_image_size(
+    image_width: u32,
+    image_height: u32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<(f32, f32)> {
+    if image_width == 0
+        || image_height == 0
+        || !max_width.is_finite()
+        || !max_height.is_finite()
+        || max_width <= 0.0
+        || max_height <= 0.0
+    {
+        return None;
+    }
+
+    let scale = (max_width / image_width as f32)
+        .min(max_height / image_height as f32)
+        .min(1.0);
+    Some((image_width as f32 * scale, image_height as f32 * scale))
+}
+
 /// 渲染加载占位符。
 fn render_loading_placeholder(
     width: Length,
@@ -488,6 +511,7 @@ impl Block {
         max_width: Length,
         max_height: Pixels,
         placeholder_height: Pixels,
+        available_width: Option<f32>,
         exact_width: Option<f32>,
         exact_height: Option<f32>,
         theme: &Theme,
@@ -503,15 +527,29 @@ impl Block {
         let loading_label = loading_image_label(&runtime.alt, i18n);
 
         // 占位宽度跟随显式宽度，避免加载期撑出整行宽的占位框。
-        let placeholder_width: Length = match exact_width {
-            Some(width) => px(width).into(),
-            None => max_width,
+        let fitted_size = if exact_width.is_none() && exact_height.is_none() {
+            available_width.and_then(|width| {
+                crate::components::markdown::image_dimensions::dimensions_for_source(
+                    &runtime.resolved_source,
+                )
+                .and_then(|(image_width, image_height)| {
+                    fitted_image_size(image_width, image_height, width, f32::from(max_height))
+                })
+            })
+        } else {
+            None
         };
-        // 占位高度不高于显式尺寸，减少加载前后的布局跳动。
-        let placeholder_height = match (exact_height, exact_width) {
-            (Some(height), _) => px(height),
-            (None, Some(width)) => px(width.min(f32::from(placeholder_height))),
-            (None, None) => placeholder_height,
+        let placeholder_width: Length = exact_width
+            .map(px)
+            .or_else(|| fitted_size.map(|(width, _)| px(width)))
+            .map(Into::into)
+            .unwrap_or(max_width);
+        // 已知固有尺寸时按最终显示宽高比绘制占位框。
+        let placeholder_height = match (exact_height, exact_width, fitted_size) {
+            (Some(height), _, _) => px(height),
+            (None, Some(width), _) => px(width.min(f32::from(placeholder_height))),
+            (None, None, Some((_, height))) => px(height),
+            (None, None, None) => placeholder_height,
         };
 
         // 显式宽度用确定值，否则沿用整行相对宽度上限。
@@ -635,6 +673,7 @@ impl Block {
             max_width.into(),
             px(d.image_root_max_height),
             px(d.image_root_placeholder_height),
+            Some(f32::from(max_width)),
             None,
             None,
             theme,
@@ -1908,6 +1947,7 @@ impl Block {
             Length::Definite(relative(zoom)),
             px(ThemeDimensions::DEFAULT.image_root_max_height * zoom),
             px(ThemeDimensions::DEFAULT.image_root_placeholder_height * zoom),
+            None,
             declared_width,
             declared_height,
             theme,
@@ -2246,6 +2286,7 @@ impl Render for Block {
                         px(d.image_cell_placeholder_height),
                         None,
                         None,
+                        None,
                         &theme,
                         &i18n,
                     ))
@@ -2383,6 +2424,7 @@ impl Render for Block {
                 max_width.into(),
                 px(d.image_root_max_height),
                 px(d.image_root_placeholder_height),
+                Some(f32::from(max_width)),
                 None,
                 None,
                 &theme,

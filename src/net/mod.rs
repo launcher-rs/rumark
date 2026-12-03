@@ -32,7 +32,10 @@ const IMAGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleW
 pub(crate) fn install_http_client(cx: &mut App) {
     match HttpTransportClient::new(IMAGE_USER_AGENT) {
         Ok(client) => cx.set_http_client(Arc::new(client)),
-        Err(error) => eprintln!("failed to install HTTP client for image loading: {error}"),
+        Err(error) => crate::notifications::record(
+            crate::notifications::Level::Error,
+            format!("安装图片加载 HTTP 客户端失败：{error}"),
+        ),
     }
 }
 

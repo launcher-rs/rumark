@@ -117,6 +117,18 @@ impl Editor {
             right_items.push(StatusBarItem::new(button.label.clone()).id(button.id.clone()));
         }
 
+        let outline_editor = editor.clone();
+        right_items.push(
+            StatusBarItem::new(i18n.t("status_outline", &[]))
+                .id("outline-toggle")
+                .on_click(move |_, window, cx| {
+                    window.prevent_default();
+                    if let Some(editor) = outline_editor.upgrade() {
+                        editor.update(cx, |editor, cx| editor.toggle_outline_panel(cx));
+                    }
+                }),
+        );
+
         let mut wrapper = div().w_full().flex().flex_col();
         if let Some(fraction) = self.update_status.fraction() {
             let theme = cx.theme();

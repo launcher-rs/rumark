@@ -685,7 +685,10 @@ impl Editor {
                 .detach();
             });
         } else {
-            eprintln!("{title}: {detail}");
+            crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("{title}: {detail}"),
+            );
         }
     }
 
@@ -1263,11 +1266,80 @@ impl Editor {
     /// 滚轮滚动时点亮滚动条。
     pub(crate) fn on_editor_scroll_wheel(
         &mut self,
-        _event: &ScrollWheelEvent,
-        _window: &mut Window,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.reveal_scrollbar(cx);
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let delta = f32::from(delta);
+        if delta.abs() < 0.5 {
+            return;
+        }
+
+        window.prevent_default();
+        if delta > 0.0
+            && f32::from(self.scroll_handle.offset().y) + delta > 0.0
+            && self.scroll_anchor_row > 0
+        {
+            let old_row = self.scroll_anchor_row;
+            let old_anchor = self.row_stride_index.prefix_height(old_row);
+            let prior_row = self
+                .row_stride_index
+                .prefix_partition((old_anchor - 2_000_000.0).max(0.0), true);
+            if prior_row < old_row {
+                let shift = (old_anchor - self.row_stride_index.prefix_height(prior_row)) as f32;
+                self.scroll_anchor_row = prior_row;
+                let mut offset = self.scroll_handle.offset();
+                offset.y -= px(shift);
+                self.scroll_handle.set_offset(offset);
+                if let Some(target) = self.scroll_animation_target {
+                    self.scroll_animation_target = Some(target - px(shift));
+                }
+                cx.notify();
+            }
+        }
+        let current = f32::from(self.scroll_handle.offset().y);
+        let start = current;
+        let base_target = self
+            .scroll_animation_target
+            .map(f32::from)
+            .unwrap_or(current);
+        let max_offset = f32::from(self.scroll_handle.max_offset().y.max(px(0.0)));
+        let target = (base_target + delta).clamp(-max_offset, 0.0);
+        self.scroll_animation_target = Some(px(target));
+        self.scroll_animation_task = None;
+
+        let distance = delta.abs().clamp(120.0, 480.0);
+        let duration =
+            Duration::from_millis((480.0 - (distance - 120.0)).clamp(120.0, 480.0) as u64);
+        let began = Instant::now();
+        let weak = cx.entity().downgrade();
+        self.scroll_animation_task = Some(cx.spawn(async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let t = (began.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                let eased = t * t * (3.0 - 2.0 * t);
+                let finished = weak
+                    .update(cx, |editor, cx| {
+                        let mut offset = editor.scroll_handle.offset();
+                        offset.y = px(start + (target - start) * eased);
+                        editor.scroll_handle.set_offset(offset);
+                        editor.reveal_scrollbar(cx);
+                        if t >= 1.0 {
+                            editor.scroll_animation_target = None;
+                        }
+                        cx.notify();
+                        t >= 1.0
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        }));
     }
 
     /// 向上翻一页（视口高度）。
@@ -1299,6 +1371,8 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scroll_anchor_row = 0;
+        self.scroll_anchor_entity = None;
         self.set_vertical_scroll_offset(px(0.0), cx);
     }
 
@@ -1323,6 +1397,8 @@ impl Editor {
     /// 应用绝对纵向滚动偏移并夹取到可滚动范围。
     /// 偏移顶部为 0，底部为 `-max_offset`。
     pub(super) fn set_vertical_scroll_offset(&mut self, target_y: Pixels, cx: &mut Context<Self>) {
+        self.scroll_animation_target = None;
+        self.scroll_animation_task = None;
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         let mut offset = self.scroll_handle.offset();
         offset.y = target_y.min(px(0.0)).max(-max_offset_y);

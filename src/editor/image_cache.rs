@@ -22,14 +22,18 @@ use rgpui::{
 
 /// 缓存条目上限（成功与失败合计，按资源数计）。
 pub(crate) const MAX_CACHED_IMAGES: usize = 256;
+/// 解码后图像数据的软上限；单张超过预算的当前热图像会暂时保留。
+pub(crate) const MAX_CACHED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// 失败结果的最短保留时间：期间直接返回缓存错误，到期后重新发起加载。
-pub(crate) const FAILURE_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const FAILURE_RETRY: Duration = Duration::from_secs(30);
 
 type LoadResult = Result<Arc<RenderImage>, ImageCacheError>;
 
 /// 按资源来源索引的缓存项。
 struct CacheEntry {
     item: ImageCacheItem,
+    /// 已解码图像帧的字节数估算。
+    decoded_bytes: usize,
     /// 首次观察到加载失败的时间；`None` 表示尚未失败或正在加载。
     failed_at: Option<Instant>,
     /// 是否已安排失败到期后的重绘，避免每帧重复排队。
@@ -42,6 +46,8 @@ pub(crate) struct BoundedImageCache {
     /// 由冷到热排序的资源键；`touch` 时把命中项移到末尾。
     lru: VecDeque<u64>,
     max_entries: usize,
+    max_bytes: usize,
+    cached_bytes: usize,
 }
 
 impl BoundedImageCache {
@@ -54,6 +60,8 @@ impl BoundedImageCache {
             entries: HashMap::new(),
             lru: VecDeque::new(),
             max_entries: max_entries.max(1),
+            max_bytes: MAX_CACHED_IMAGE_BYTES,
+            cached_bytes: 0,
         }
     }
 
@@ -62,9 +70,19 @@ impl BoundedImageCache {
         self.lru.retain(|existing| *existing != key);
         self.lru.push_back(key);
         let mut evicted = Vec::new();
-        while self.lru.len() > self.max_entries {
+        while self.lru.len() > self.max_entries
+            || (self.cached_bytes > self.max_bytes && self.lru.len() > 1)
+        {
             match self.lru.pop_front() {
-                Some(oldest) => evicted.push(oldest),
+                Some(oldest) => {
+                    let decoded_bytes = self
+                        .entries
+                        .get(&oldest)
+                        .map(|entry| entry.decoded_bytes)
+                        .unwrap_or_default();
+                    self.cached_bytes = self.cached_bytes.saturating_sub(decoded_bytes);
+                    evicted.push(oldest);
+                }
                 None => break,
             }
         }
@@ -136,6 +154,7 @@ impl ImageCache for BoundedImageCache {
 
         if let Some(entry) = self.entries.get_mut(&key) {
             let result = entry.item.get();
+            let mut should_touch = true;
             match &result {
                 Some(Err(_)) => {
                     if entry.failed_at.is_none() {
@@ -143,6 +162,7 @@ impl ImageCache for BoundedImageCache {
                     }
                     if !retryable {
                         // 确定性失败：留在缓存里一直返回同一个错误，不再重试。
+                        should_touch = false;
                     } else if failure_expired(entry.failed_at, now, FAILURE_RETRY) {
                         // 重试窗口到期：后台重新发起加载，但本帧仍返回上一次的
                         // 错误结果，元素继续显示占位图；只有真正加载成功后的
@@ -156,6 +176,9 @@ impl ImageCache for BoundedImageCache {
                     } else if !entry.retry_scheduled {
                         entry.retry_scheduled = true;
                         Self::schedule_repaint(window, cx, Some(FAILURE_RETRY), None);
+                        should_touch = false;
+                    } else {
+                        should_touch = false;
                     }
                 }
                 Some(Ok(_)) => {
@@ -164,8 +187,20 @@ impl ImageCache for BoundedImageCache {
                 }
                 None => {}
             }
-            let evicted = self.touch(key);
-            self.drop_evicted(evicted, window, cx);
+            if entry.decoded_bytes == 0
+                && let Some(Ok(image)) = result.as_ref()
+            {
+                let decoded_bytes = render_image_bytes(image);
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_sub(entry.decoded_bytes)
+                    .saturating_add(decoded_bytes);
+                entry.decoded_bytes = decoded_bytes;
+            }
+            if should_touch {
+                let evicted = self.touch(key);
+                self.drop_evicted(evicted, window, cx);
+            }
             return result;
         }
 
@@ -178,6 +213,7 @@ impl ImageCache for BoundedImageCache {
             key,
             CacheEntry {
                 item: ImageCacheItem::Loading(task),
+                decoded_bytes: 0,
                 failed_at: None,
                 retry_scheduled: false,
             },
@@ -186,6 +222,13 @@ impl ImageCache for BoundedImageCache {
         self.drop_evicted(evicted, window, cx);
         None
     }
+}
+
+/// 估算缓存中解码后所有动画帧的像素字节数。
+fn render_image_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count()).fold(0usize, |total, frame| {
+        total.saturating_add(image.as_bytes(frame).map_or(0, <[u8]>::len))
+    })
 }
 
 #[cfg(test)]

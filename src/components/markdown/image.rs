@@ -79,7 +79,10 @@ pub(crate) enum ImageResolvedSource {
     Remote(SharedUri),
     /// 内嵌的 `data:` URI 图片：base64 解码与 `Image::from_bytes` 的全字节哈希
     /// 只在图片运行时重建时做一次，渲染帧直接复用同一个 `Arc<Image>`。
-    Embedded { image: Arc<Image> },
+    Embedded {
+        image: Arc<Image>,
+        dimensions: Option<(u32, u32)>,
+    },
 }
 
 /// 按 MIME 类型映射图片格式（内嵌 `data:` URI 解码与剪贴板图片复用）。
@@ -152,8 +155,10 @@ pub(crate) fn resolve_image_source(source: &str, base_dir: Option<&Path>) -> Ima
     if source.starts_with("data:")
         && let Some((format, bytes)) = parse_embedded_data_uri(source)
     {
+        let dimensions = super::image_dimensions::extract_image_dimensions(&bytes);
         return ImageResolvedSource::Embedded {
             image: Arc::new(Image::from_bytes(format, bytes)),
+            dimensions,
         };
     }
 
@@ -173,7 +178,7 @@ pub(crate) fn img_for_resolved_source(source: ImageResolvedSource) -> Img {
     match source {
         ImageResolvedSource::Local(path) => img(path),
         ImageResolvedSource::Remote(uri) => img(uri),
-        ImageResolvedSource::Embedded { image } => img(image),
+        ImageResolvedSource::Embedded { image, .. } => img(image),
     }
 }
 
@@ -1259,12 +1264,12 @@ mod tests {
         assert_eq!(format, rgpui::ImageFormat::Png);
         assert!(!bytes.is_empty());
         match resolve_image_source(uri, None) {
-            ImageResolvedSource::Embedded { image } => {
+            ImageResolvedSource::Embedded { image, .. } => {
                 assert_eq!(image.format, rgpui::ImageFormat::Png);
                 assert!(!image.bytes.is_empty());
                 // 同一来源重复解析应拿到内容一致的 Image，且 id 按内容稳定。
                 let again = resolve_image_source(uri, None);
-                let ImageResolvedSource::Embedded { image: second } = again else {
+                let ImageResolvedSource::Embedded { image: second, .. } = again else {
                     panic!("expected embedded source");
                 };
                 assert_eq!(image.id, second.id);

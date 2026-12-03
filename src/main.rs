@@ -31,6 +31,7 @@ mod export;
 mod file_url;
 mod i18n;
 mod net;
+mod notifications;
 mod text_offsets;
 mod theme;
 mod update;
@@ -198,7 +199,10 @@ fn main() {
     app.run(move |cx: &mut App| {
         let (preferences, recovery) =
             config::load_or_create_app_preferences().unwrap_or_else(|err| {
-                eprintln!("failed to initialize app preferences: {err}");
+                crate::notifications::record(
+                    crate::notifications::Level::Error,
+                    format!("初始化应用偏好失败：{err}"),
+                );
                 (Default::default(), None)
             });
         // 配置损坏时已备份原文件并重建默认配置：登记提示，由首个窗口弹窗告知用户。
@@ -275,7 +279,10 @@ fn main() {
             match editor::read_markdown_file(&absolute_path) {
                 Ok(markdown) => {
                     if let Err(err) = config::record_recent_file(&absolute_path) {
-                        eprintln!("failed to update recent file history: {err}");
+                        crate::notifications::record(
+                            crate::notifications::Level::Warn,
+                            format!("更新最近文件历史失败：{err}"),
+                        );
                     }
                     open_editor_window(cx, markdown, Some(absolute_path));
                 }

@@ -5,8 +5,8 @@ use super::*;
 /// 行足迹的 Fenwick 前缀索引，单行高度更新与视口边界查询均为对数复杂度。
 #[derive(Default)]
 pub(super) struct StrideIndex {
-    values: Vec<f32>,
-    tree: Vec<f32>,
+    values: Vec<f64>,
+    tree: Vec<f64>,
 }
 
 impl StrideIndex {
@@ -17,7 +17,7 @@ impl StrideIndex {
 
     /// 用当前行高重建索引。
     pub(super) fn rebuild(&mut self, values: Vec<f32>) {
-        self.values = values;
+        self.values = values.into_iter().map(f64::from).collect();
         self.tree = vec![0.0; self.values.len() + 1];
         for index in 1..self.tree.len() {
             self.tree[index] += self.values[index - 1].max(0.0);
@@ -33,7 +33,7 @@ impl StrideIndex {
         let Some(slot) = self.values.get_mut(index) else {
             return;
         };
-        let value = value.max(0.0);
+        let value = f64::from(value.max(0.0));
         let delta = value - *slot;
         *slot = value;
         let mut node = index + 1;
@@ -44,9 +44,9 @@ impl StrideIndex {
     }
 
     /// 前 `count` 行的高度。
-    pub(super) fn prefix_height(&self, count: usize) -> f32 {
+    pub(super) fn prefix_height(&self, count: usize) -> f64 {
         let mut index = count.min(self.values.len());
-        let mut sum = 0.0;
+        let mut sum = 0.0_f64;
         while index > 0 {
             sum += self.tree[index];
             index &= index - 1;
@@ -55,14 +55,14 @@ impl StrideIndex {
     }
 
     /// 返回满足前缀与目标关系的最大行数；严格模式只允许前缀小于目标。
-    fn prefix_partition(&self, target: f32, strict: bool) -> usize {
+    pub(super) fn prefix_partition(&self, target: f64, strict: bool) -> usize {
         let n = self.values.len();
         let mut bit = 1usize;
         while bit.saturating_mul(2) <= n {
             bit *= 2;
         }
         let mut index = 0usize;
-        let mut sum = 0.0;
+        let mut sum = 0.0_f64;
         while bit > 0 {
             let next = index + bit;
             if next <= n {
@@ -247,6 +247,7 @@ impl Editor {
         viewport_height: f32,
         overdraw: f32,
         focus_row: Option<usize>,
+        origin_y: f64,
     ) -> ViewportWindow {
         let n = strides.values.len();
         if n == 0 {
@@ -259,41 +260,41 @@ impl Editor {
             };
         }
 
-        let band_top = scroll_y - overdraw;
-        let band_bottom = scroll_y + viewport_height + overdraw;
+        let band_top = origin_y + f64::from(scroll_y - overdraw);
+        let band_bottom = origin_y + f64::from(scroll_y + viewport_height + overdraw);
         let mut run_start = strides.prefix_partition(band_top, true).min(n);
         let mut run_end = strides
             .prefix_partition(band_bottom, false)
             .saturating_add(1)
             .min(n);
-        let mut top_of_start = strides.prefix_height(run_start);
-        let mut bottom_of_end = strides.prefix_height(run_end);
-        let total = strides.prefix_height(n);
+        let mut top_of_start = strides.prefix_height(run_start) - origin_y;
+        let mut bottom_of_end = strides.prefix_height(run_end) - origin_y;
+        let total = strides.prefix_height(n) - origin_y;
 
         if run_start >= run_end {
             run_end = n;
             bottom_of_end = total;
-            let floor = (total - viewport_height - overdraw).max(0.0);
-            run_start = strides.prefix_partition(floor, false).min(n - 1);
-            top_of_start = strides.prefix_height(run_start);
+            let floor = (total - f64::from(viewport_height + overdraw)).max(0.0);
+            run_start = strides.prefix_partition(floor + origin_y, false).min(n - 1);
+            top_of_start = strides.prefix_height(run_start) - origin_y;
         }
 
         let mut top_h = top_of_start;
         let mut bottom_h = total - bottom_of_end;
         let mut focus_island = None;
         if let Some(focus_row) = focus_row.map(|row| row.min(n - 1)) {
-            let focus_top = strides.prefix_height(focus_row);
-            let focus_bottom = strides.prefix_height(focus_row + 1);
+            let focus_top = strides.prefix_height(focus_row) - origin_y;
+            let focus_bottom = strides.prefix_height(focus_row + 1) - origin_y;
             if focus_row < run_start {
                 focus_island = Some(FocusHighlight {
                     row: focus_row,
-                    lead_h: focus_top,
+                    lead_h: focus_top as f32,
                 });
                 top_h = top_of_start - focus_bottom;
             } else if focus_row >= run_end {
                 focus_island = Some(FocusHighlight {
                     row: focus_row,
-                    lead_h: focus_top - bottom_of_end,
+                    lead_h: (focus_top - bottom_of_end) as f32,
                 });
                 bottom_h = total - focus_bottom;
             }
@@ -302,8 +303,8 @@ impl Editor {
         ViewportWindow {
             run_start,
             run_end,
-            top_h: top_h.max(0.0),
-            bottom_h: bottom_h.max(0.0),
+            top_h: top_h.max(0.0) as f32,
+            bottom_h: bottom_h.max(0.0) as f32,
             focus_island: focus_island.map(|island| FocusHighlight {
                 lead_h: island.lead_h.max(0.0),
                 ..island

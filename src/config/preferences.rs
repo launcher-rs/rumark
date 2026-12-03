@@ -346,10 +346,16 @@ impl EditorSettings {
             Ok(mut preferences) => {
                 preferences.table_headers_visible = table_headers_visible;
                 if let Err(err) = save_app_preferences(&preferences) {
-                    eprintln!("failed to save table header preference: {err}");
+                    crate::notifications::record(
+                        crate::notifications::Level::Error,
+                        format!("保存表格表头偏好失败：{err}"),
+                    );
                 }
             }
-            Err(err) => eprintln!("failed to read table header preference: {err}"),
+            Err(err) => crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("读取表格表头偏好失败：{err}"),
+            ),
         }
     }
 
@@ -389,10 +395,16 @@ impl EditorSettings {
             Ok(mut preferences) => {
                 preferences.custom_mirrors = mirrors;
                 if let Err(err) = save_app_preferences(&preferences) {
-                    eprintln!("failed to save custom update mirrors: {err}");
+                    crate::notifications::record(
+                        crate::notifications::Level::Error,
+                        format!("保存自定义更新镜像失败：{err}"),
+                    );
                 }
             }
-            Err(err) => eprintln!("failed to read custom update mirrors: {err}"),
+            Err(err) => crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("读取自定义更新镜像失败：{err}"),
+            ),
         }
     }
 
@@ -2647,7 +2659,10 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
     let preferences = match read_app_preferences() {
         Ok(preferences) => preferences,
         Err(err) => {
-            eprintln!("failed to read app preferences: {err}");
+            crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("读取应用偏好失败：{err}"),
+            );
             AppPreferences::default()
         }
     };

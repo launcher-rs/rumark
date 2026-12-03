@@ -82,7 +82,7 @@ impl ImageMenuData {
                     .unwrap_or(ImageFormat::Png);
                 Ok((format, bytes))
             }
-            ImageResolvedSource::Embedded { image } => Ok((image.format, image.bytes.clone())),
+            ImageResolvedSource::Embedded { image, .. } => Ok((image.format, image.bytes.clone())),
             ImageResolvedSource::Remote(_) => {
                 anyhow::bail!("远端图片需先下载，暂不读取本地字节")
             }
@@ -669,7 +669,10 @@ impl Editor {
                 .detach();
             });
         } else {
-            eprintln!("{title}: {err}");
+            crate::notifications::record(
+                crate::notifications::Level::Error,
+                format!("{title}: {err}"),
+            );
         }
     }
 }
@@ -836,6 +839,7 @@ mod tests {
                     rgpui::ImageFormat::Png,
                     vec![1, 2, 3, 4],
                 )),
+                dimensions: None,
             },
             ..base.clone()
         };
