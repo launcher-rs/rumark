@@ -13,6 +13,8 @@ mod image;
 mod projection;
 mod table;
 
+pub(crate) use self::image::FloatingHtmlImage;
+
 use self::projection::{
     ExpandedInlineSegmentKind, InlineExpansionProjection, InlineExpansionSegment, LinkExpansionRun,
     LinkSelectionSnapshot,
@@ -24,7 +26,7 @@ use super::{
 use super::{HighlightResult, highlight_code_block};
 use super::{
     ImageReferenceDefinitions, ImageResolvedSource, ImageSyntax, LinkReferenceDefinitions,
-    parse_standalone_image, resolve_image_source,
+    parse_image_sequence, parse_standalone_image, resolve_image_source,
 };
 use crate::components::markdown::inline::{
     InlineFragment, InlineInsertionAttributes, InlineLinkHit, InlineRenderCache, InlineSpan,

@@ -1,11 +1,62 @@
 //! 渲染后独立图片运行时状态。
 
 use super::*;
+use crate::components::markdown::html::{HtmlImageAlign, parse_html_image_block};
+
+/// 独立浮动图片的布局信息。
+///
+/// `align="left"` / `align="right"` 在 GitHub 上是 CSS float：图片浮在
+/// 一侧，后继段落的文字绕排在另一侧。这里的宽度用于给浮动列定宽，
+/// 让后继段落能并排铺在剩余空间里。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingHtmlImage {
+    /// 浮动方向（只会是左或右）。
+    pub(crate) side: HtmlImageAlign,
+    /// 显示宽度（已乘 `style` 缩放）。
+    pub(crate) width: f32,
+}
 
 impl Block {
     /// 取图片运行时。
     pub(crate) fn image_runtime(&self) -> Option<&ImageRuntime> {
         self.image_runtime.as_ref()
+    }
+
+    /// 判断块是否为「独立浮动图片」：整块内容就是一张带 `align` 的 `<img>`。
+    ///
+    /// 只有整块都是这张图片时才能把后继段落并排到另一侧——块内还有其它
+    /// 内容时无法拆分，只能退回普通块渲染。缺少显式 `width` 时也无法在行
+    /// 计划阶段为浮动列定宽，同样退回块渲染。
+    pub(crate) fn floating_html_image(&self) -> Option<FloatingHtmlImage> {
+        if self.kind() != BlockKind::HtmlBlock {
+            return None;
+        }
+
+        let document = self.record.html.as_ref()?;
+        // 折叠结构性空白后必须只剩一个根节点，且该节点是 `img`。
+        let mut image_node = None;
+        for node in &document.nodes {
+            if node.tag_name == "#text" && node.raw_source.chars().all(char::is_whitespace) {
+                continue;
+            }
+            if image_node.is_some() {
+                return None;
+            }
+            image_node = Some(node);
+        }
+        let image_node = image_node?;
+        if image_node.tag_name != "img" {
+            return None;
+        }
+
+        let parsed = parse_html_image_block(&image_node.raw_source)?;
+        let side = match parsed.align {
+            HtmlImageAlign::Left | HtmlImageAlign::Right => parsed.align,
+            // 居中的图片本来就不浮动，保持整块渲染。
+            HtmlImageAlign::Center => return None,
+        };
+        let width = parsed.width? * parsed.zoom_factor();
+        (width > 1.0).then_some(FloatingHtmlImage { side, width })
     }
 
     /// 判断块能否呈现为图片。
@@ -43,6 +94,37 @@ impl Block {
     /// 按语法取图片运行时。
     pub(crate) fn image_runtime_for_syntax(&self, syntax: ImageSyntax) -> Option<ImageRuntime> {
         self.compute_image_runtime(self.image_base_dir.as_deref(), syntax)
+    }
+
+    /// 取「徽章行」里每张图片的运行时。
+    ///
+    /// README 顶部常见 `[![CI](徽章)](链接)` 这样一排徽章：它们既不是单张
+    /// 独立图片，也不该按普通文本渲染成原始 Markdown。整行都由图片组成时
+    /// 返回按顺序排好的运行时，由渲染层排成一行图片。
+    pub(crate) fn badge_row_runtimes(&self) -> Option<Vec<ImageRuntime>> {
+        if self.kind() != BlockKind::Paragraph || !self.record.title.has_image_marker() {
+            return None;
+        }
+
+        let markdown = self.record.title.serialize_markdown();
+        let images = parse_image_sequence(&markdown)?;
+        // 单张图片交给独立图片渲染路径（支持点击编辑源码），这里只处理多图。
+        if images.len() < 2 {
+            return None;
+        }
+
+        let base_dir = self.image_base_dir.as_deref();
+        let mut runtimes = Vec::with_capacity(images.len());
+        for syntax in images {
+            let resolved = syntax.resolve_target(&self.image_reference_definitions)?;
+            runtimes.push(ImageRuntime {
+                alt: syntax.alt,
+                src: resolved.src.clone(),
+                title: resolved.title,
+                resolved_source: resolve_image_source(&resolved.src, base_dir),
+            });
+        }
+        Some(runtimes)
     }
 
     /// 取图片基准目录。

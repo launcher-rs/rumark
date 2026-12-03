@@ -336,6 +336,13 @@ mod tests {
         assert!(is_remote_image_source("http://example.com/image.gif"));
         assert!(!is_remote_image_source("./image.png"));
         assert!(!is_remote_image_source("images/photo.jpg"));
+        // README 里常见的 GitHub Actions / shields.io 徽章地址。
+        assert!(is_remote_image_source(
+            "https://github.com/launcher-rs/rupix/actions/workflows/ci.yml/badge.svg"
+        ));
+        assert!(is_remote_image_source(
+            "https://img.shields.io/github/v/release/launcher-rs/rupix"
+        ));
     }
 
     #[test]

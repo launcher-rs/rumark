@@ -11,9 +11,9 @@ use super::element::{CodeLanguageBarElement, TextBlockElement};
 use super::table_axis_menu::{open_table_axis_menu, render_table_axis_menu};
 use super::{Block, BlockEvent, BlockKind, ImageRuntime};
 use crate::components::{
-    AxisMarker, ColumnLayout, Editor, HtmlCssColor, HtmlDocument, HtmlNode, HtmlNodeKind,
-    InlineScript, TableAxisHighlight, TableAxisKind, TableCellInlineImageSegment, attr_value,
-    display_math_font_size, img_for_resolved_source, inline_math_font_size,
+    AxisMarker, ColumnLayout, Editor, HtmlCssColor, HtmlDocument, HtmlImageAlign, HtmlNode,
+    HtmlNodeKind, InlineScript, TableAxisHighlight, TableAxisKind, TableCellInlineImageSegment,
+    attr_value, display_math_font_size, img_for_resolved_source, inline_math_font_size,
     parse_display_math_source, parse_html_image_block, parse_mermaid_fence_source,
     parse_table_cell_inline_images, render_display_math_svg, render_inline_math_svg,
     render_mermaid_svg_for_display, resolve_image_source, style_for_node,
@@ -477,12 +477,19 @@ impl Block {
     }
 
     /// 渲染图片内容。
+    ///
+    /// `exact_width` / `exact_height` 用于 HTML `<img>` 的显式尺寸：此时给 img
+    /// 设置确定宽高，让高度按图片宽高比自动计算，而不是被 `max_h` 撑成固定高度
+    /// （`ObjectFit::Contain` 会在固定高度内居中，留下大片空白）。
+    #[allow(clippy::too_many_arguments)]
     fn render_image_content(
         &self,
         runtime: &ImageRuntime,
         max_width: Length,
         max_height: Pixels,
         placeholder_height: Pixels,
+        exact_width: Option<f32>,
+        exact_height: Option<f32>,
         theme: &Theme,
         i18n: &I18nSnapshot,
     ) -> AnyElement {
@@ -495,13 +502,33 @@ impl Block {
         let placeholder_label = fallback_image_label(&runtime.alt, i18n);
         let loading_label = loading_image_label(&runtime.alt, i18n);
 
-        let image = img_for_resolved_source(source)
-            .max_w(max_width)
+        // 占位宽度跟随显式宽度，避免加载期撑出整行宽的占位框。
+        let placeholder_width: Length = match exact_width {
+            Some(width) => px(width).into(),
+            None => max_width,
+        };
+        // 占位高度不高于显式尺寸，减少加载前后的布局跳动。
+        let placeholder_height = match (exact_height, exact_width) {
+            (Some(height), _) => px(height),
+            (None, Some(width)) => px(width.min(f32::from(placeholder_height))),
+            (None, None) => placeholder_height,
+        };
+
+        // 显式宽度用确定值，否则沿用整行相对宽度上限。
+        let mut image = img_for_resolved_source(source);
+        image = match exact_width {
+            Some(width) => image.w(px(width)),
+            None => image.max_w(max_width),
+        };
+        if let Some(height) = exact_height {
+            image = image.h(px(height));
+        }
+        let image = image
             .max_h(max_height)
             .object_fit(ObjectFit::Contain)
             .with_fallback(move || {
                 render_image_placeholder(
-                    max_width,
+                    placeholder_width,
                     placeholder_height,
                     &placeholder_theme,
                     placeholder_label.clone(),
@@ -509,21 +536,25 @@ impl Block {
             })
             .with_loading(move || {
                 render_loading_placeholder(
-                    max_width,
+                    placeholder_width,
                     placeholder_height,
                     &loading_theme,
                     loading_label.clone(),
                 )
             });
 
-        let mut container = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(d.image_caption_gap))
-            .child(image);
+        // 有显式宽度时容器收窄到图片宽度，外层对齐容器（左/中/右）才真正生效；
+        // 否则容器整行铺满，`items_start/end` 无从区分。
+        let mut container = match exact_width {
+            Some(width) => div().w(px(width)),
+            None => div().w_full(),
+        }
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(d.image_caption_gap))
+        .child(image);
 
         if let Some(title) = runtime
             .title
@@ -604,6 +635,8 @@ impl Block {
             max_width.into(),
             px(d.image_root_max_height),
             px(d.image_root_placeholder_height),
+            None,
+            None,
             theme,
             i18n,
         );
@@ -1174,6 +1207,77 @@ impl Block {
             .justify_center()
             .child(image)
             .into_any_element()
+    }
+
+    /// 渲染徽章行：整行由若干图片（通常是 shields.io / GitHub Actions 徽章）
+    /// 组成时按一行可换行的图片排布，对齐 GitHub 的显示效果。
+    fn render_badge_row(
+        &self,
+        runtimes: &[ImageRuntime],
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+    ) -> AnyElement {
+        let d = &ThemeDimensions::DEFAULT;
+        let t = &ThemeTypography::DEFAULT;
+        let max_height = px(d.badge_image_max_height);
+        let placeholder_width = Length::Definite(px(d.badge_image_placeholder_width).into());
+
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(d.image_caption_gap));
+
+        for runtime in runtimes {
+            let placeholder_theme = theme.clone();
+            let loading_theme = theme.clone();
+            // 所需文案在闭包外解析为自有字符串，再移入回退/加载回调。
+            let placeholder_label = fallback_image_label(&runtime.alt, i18n);
+            let loading_label = loading_image_label(&runtime.alt, i18n);
+
+            // 不给确定宽高：图片按自身尺寸显示（徽章通常是几十像素宽），
+            // 只限制高度上限，避免被拉伸成整行宽的大图。
+            let image = img_for_resolved_source(runtime.resolved_source.clone())
+                .max_w(Length::Definite(relative(1.0)))
+                .max_h(max_height)
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    render_image_placeholder(
+                        placeholder_width,
+                        max_height,
+                        &placeholder_theme,
+                        placeholder_label.clone(),
+                    )
+                })
+                .with_loading(move || {
+                    render_loading_placeholder(
+                        placeholder_width,
+                        max_height,
+                        &loading_theme,
+                        loading_label.clone(),
+                    )
+                });
+
+            row = row.child(div().flex_shrink_0().child(image));
+        }
+
+        // 标题只取第一张图片的（徽章行里 title 极少出现），避免逐张堆叠。
+        if let Some(title) = runtimes
+            .iter()
+            .find_map(|runtime| runtime.title.as_ref())
+            .filter(|title| !title.trim().is_empty())
+        {
+            row = row.child(
+                div()
+                    .text_size(px(t.code_size))
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(title.clone())),
+            );
+        }
+
+        row.into_any_element()
     }
 
     /// 渲染表格单元格行内图片。
@@ -1781,25 +1885,46 @@ impl Block {
             .as_ref()
             .map(|image| image.zoom_factor())
             .unwrap_or(1.0);
+        let parsed_width = parsed_image.as_ref().and_then(|image| image.width);
+        let parsed_height = parsed_image.as_ref().and_then(|image| image.height);
+        let align = parsed_image
+            .as_ref()
+            .map(|image| image.align)
+            .unwrap_or_default();
         let runtime = ImageRuntime {
             alt,
             src: src.to_string(),
-            title: None,
+            title: parsed_image.as_ref().and_then(|image| image.title.clone()),
             resolved_source: resolve_image_source(src, self.image_base_dir()),
         };
         let i18n = cx.global::<I18nManager>().snapshot();
+
+        // 显式 width/height 直接交给图片组件：设置确定宽度后高度按宽高比
+        // 自动计算，块高度随图片收缩，不再被 420px 上限撑出空白。
+        let declared_width = parsed_width.map(|value| value * zoom);
+        let declared_height = parsed_height.map(|value| value * zoom);
         let content = self.render_image_content(
             &runtime,
             Length::Definite(relative(zoom)),
             px(ThemeDimensions::DEFAULT.image_root_max_height * zoom),
             px(ThemeDimensions::DEFAULT.image_root_placeholder_height * zoom),
+            declared_width,
+            declared_height,
             theme,
             &i18n,
         );
+
+        let mut aligned = div().w_full().flex().flex_col();
+        aligned = match align {
+            HtmlImageAlign::Left => aligned.items_start(),
+            HtmlImageAlign::Right => aligned.items_end(),
+            HtmlImageAlign::Center => aligned.items_center(),
+        };
+        aligned = aligned.child(content);
         if let Some(bg) = node_style.background {
-            div().w_full().bg(bg).child(content).into_any_element()
+            div().w_full().bg(bg).child(aligned).into_any_element()
         } else {
-            content
+            aligned.into_any_element()
         }
     }
 
@@ -2119,6 +2244,8 @@ impl Render for Block {
                         Length::Definite(relative(1.0)),
                         px(d.image_cell_max_height),
                         px(d.image_cell_placeholder_height),
+                        None,
+                        None,
                         &theme,
                         &i18n,
                     ))
@@ -2256,6 +2383,8 @@ impl Render for Block {
                 max_width.into(),
                 px(d.image_root_max_height),
                 px(d.image_root_placeholder_height),
+                None,
+                None,
                 &theme,
                 &i18n,
             );
@@ -2292,6 +2421,17 @@ impl Render for Block {
                 }
                 return focused_base.child(image).into_any_element();
             }
+        }
+
+        // 徽章行：整行只由若干图片组成（README 顶部常见），排成一行图片；
+        // 聚焦时仍回退到源码文本，便于编辑链接与图片地址。
+        if !focused
+            && !self.is_source_raw_mode()
+            && let Some(runtimes) = self.badge_row_runtimes()
+        {
+            return focused_base
+                .child(self.render_badge_row(&runtimes, &theme, &i18n))
+                .into_any_element();
         }
 
         // 分隔线等整块可选中项的空区间高亮：让「已选中」有可见反馈。

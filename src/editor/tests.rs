@@ -9,11 +9,12 @@ use rgpui::{
 
 use super::{Editor, MountedRow, ViewMode};
 use crate::components::{
-    BlockKind, CloseWindow, FocusNext, ImageReferenceDefinitions, ImageResolvedSource,
-    InlineTextTree, Newline, QuitApplication, Redo, SaveDocument, TableAlignColumnCenter,
-    TableCellInlineImageSegment, TableColumnAlignment, TableDeleteColumn, TableDeleteRow,
-    TableInsertColumnRight, TableInsertRowBelow, TableMoveColumnRight, TableMoveRowDown, Undo,
-    parse_table_cell_inline_images, superscript_ordinal, update_entity_forgiving,
+    BlockKind, CloseWindow, FocusNext, HtmlImageAlign, ImageReferenceDefinitions,
+    ImageResolvedSource, InlineTextTree, Newline, QuitApplication, Redo, SaveDocument,
+    TableAlignColumnCenter, TableCellInlineImageSegment, TableColumnAlignment, TableDeleteColumn,
+    TableDeleteRow, TableInsertColumnRight, TableInsertRowBelow, TableMoveColumnRight,
+    TableMoveRowDown, Undo, parse_table_cell_inline_images, superscript_ordinal,
+    update_entity_forgiving,
 };
 use crate::i18n::I18nManager;
 use crate::theme::ThemeDimensions;
@@ -2246,6 +2247,151 @@ async fn standalone_root_image_with_underscores_installs_runtime(cx: &mut TestAp
             )
         );
         assert_eq!(editor.document.markdown_text(cx), markdown);
+    });
+}
+
+#[rgpui::test]
+async fn badge_row_installs_one_runtime_per_image_without_becoming_standalone_image(
+    cx: &mut TestAppContext,
+) {
+    // README 顶部徽章行的真实形态：链接包裹的多张图片挤在一行。
+    let markdown = concat!(
+        "[![CI](https://example.com/ci.svg)](https://example.com/ci)\n",
+        "[![Release](https://example.com/rel.svg)](https://example.com/rel)\n",
+        "![Platform](https://example.com/platform.svg)"
+    )
+    .to_string();
+    let file_path = PathBuf::from("D:/workspace/docs/note.md");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, markdown.clone(), Some(file_path)));
+
+    editor.read_with(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root block").clone();
+        let block = block.read(cx);
+
+        // 一行多图不能被当成单张独立图片：否则会被拼成一个伪 src。
+        assert!(block.image_runtime().is_none());
+        assert!(!block.renders_as_standalone_image());
+
+        let runtimes = block.badge_row_runtimes().expect("badge row runtimes");
+        assert_eq!(runtimes.len(), 3);
+        assert_eq!(runtimes[0].alt, "CI");
+        assert_eq!(
+            runtimes[0].resolved_source,
+            ImageResolvedSource::Remote("https://example.com/ci.svg".to_string().into())
+        );
+        assert_eq!(
+            runtimes[2].resolved_source,
+            ImageResolvedSource::Remote("https://example.com/platform.svg".to_string().into())
+        );
+    });
+}
+
+#[rgpui::test]
+async fn floating_html_image_needs_align_and_declared_width(cx: &mut TestAppContext) {
+    // 只有「整块就是一张带 align 与显式宽度的 img」才参与浮动行分组：
+    // 缺宽度无法给浮动列定宽，居中图片本来就不浮动。
+    let cases = [
+        (
+            "<img src=\"assets/logo.png\" width=\"112\" align=\"right\" />",
+            Some((HtmlImageAlign::Right, 112.0)),
+        ),
+        (
+            "<img src=\"assets/logo.png\" width=\"96\" align=\"left\" />",
+            Some((HtmlImageAlign::Left, 96.0)),
+        ),
+        (
+            "<img src=\"assets/logo.png\" width=\"100\" align=\"right\" style=\"zoom:50%;\" />",
+            Some((HtmlImageAlign::Right, 50.0)),
+        ),
+        // 缺 width：无法定宽，退回整块渲染。
+        ("<img src=\"assets/logo.png\" align=\"right\" />", None),
+        // 没有 align（默认居中）：不浮动。
+        ("<img src=\"assets/logo.png\" width=\"112\" />", None),
+        // 块内不止一张图：无法拆分，退回整块渲染。
+        (
+            "<img src=\"a.png\" width=\"10\" align=\"right\" /><img src=\"b.png\" width=\"10\" align=\"right\" />",
+            None,
+        ),
+    ];
+
+    for (markdown, expected) in cases {
+        let editor = cx.new(|cx| Editor::from_markdown(cx, markdown.to_string(), None));
+        editor.read_with(cx, |editor, cx| {
+            let block = editor.document.first_root().expect("root block").clone();
+            let float = block.read(cx).floating_html_image();
+            match expected {
+                Some((side, width)) => {
+                    let float = float.unwrap_or_else(|| panic!("{markdown} should float"));
+                    assert_eq!(float.side, side, "{markdown}");
+                    assert!((float.width - width).abs() < 0.01, "{markdown}");
+                }
+                None => assert!(float.is_none(), "{markdown} should not float"),
+            }
+        });
+    }
+}
+
+/// 浮动图片行渲染回归：`align="right"` 的 `<img>` 与后继段落并排成一行，
+/// 聚焦相关块（退回堆叠）与滚动全程都要能正常绘制。
+#[rgpui::test]
+async fn floating_image_row_renders_alongside_paragraphs(cx: &mut TestAppContext) {
+    use rgpui::{point, px};
+    init_editor_test_app(cx);
+    let markdown = [
+        "# 标题",
+        "",
+        "<img src=\"assets/logo.png\" width=\"112\" alt=\"logo\" align=\"right\" />",
+        "",
+        "第一段正文，用来验证文字绕排在图片左侧而不是从图片下方开始。",
+        "",
+        "第二段正文，继续排在图片左侧的窄列里。",
+        "",
+        "## 小节",
+        "",
+        "- 列表项",
+    ]
+    .join("\n");
+
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    redraw(cx);
+
+    // 聚焦浮动图片块：行退回上下堆叠，避免窄列里放源码行。
+    cx.update(|window, cx| {
+        let block = editor.read(cx).document.visible_blocks()[1].entity.clone();
+        let handle = block.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // 聚焦并排的正文段落：同样退回堆叠。
+    cx.update(|window, cx| {
+        let block = editor.read(cx).document.visible_blocks()[2].entity.clone();
+        let handle = block.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // 滚动全程绘制：浮动行比普通行高，行足迹索引要能正确重建。
+    for step in 0..=8 {
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, _cx| {
+                let max = editor.scroll_handle.max_offset().y.as_f32().max(0.0);
+                editor
+                    .scroll_handle
+                    .set_offset(point(px(0.0), px(-max * step as f32 / 8.0)));
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    editor.read_with(cx, |editor, _cx| {
+        assert!(
+            editor.prev_mounted_run.is_some(),
+            "含浮动行的文档应挂载渲染行"
+        );
     });
 }
 

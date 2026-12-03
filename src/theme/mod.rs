@@ -305,6 +305,10 @@ pub struct ThemeDimensions {
     pub image_cell_placeholder_height: f32,
     /// 布局尺寸 `image_caption_gap`。
     pub image_caption_gap: f32,
+    /// 布局尺寸 `badge_image_max_height`：徽章行图片（shields.io / Actions 徽章）的显示高度上限。
+    pub badge_image_max_height: f32,
+    /// 布局尺寸 `badge_image_placeholder_width`：徽章图片加载中/失败占位框的宽度。
+    pub badge_image_placeholder_width: f32,
     /// 布局尺寸 `scrollbar_width`。
     pub scrollbar_width: f32,
     /// 布局尺寸 `scrollbar_right`。
@@ -411,6 +415,8 @@ impl ThemeDimensions {
         image_root_placeholder_height: 260.0,
         image_cell_placeholder_height: 120.0,
         image_caption_gap: 8.0,
+        badge_image_max_height: 20.0,
+        badge_image_placeholder_width: 84.0,
         scrollbar_width: 6.0,
         scrollbar_right: 6.0,
         centered_shrink_start: 1100.0,

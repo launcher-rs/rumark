@@ -130,27 +130,39 @@ impl ImageCache for BoundedImageCache {
     ) -> Option<LoadResult> {
         let key = resource_key(resource);
         let now = Instant::now();
-
-        // 失败缓存到期：丢弃条目，本帧按未命中重新发起加载。
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| failure_expired(entry.failed_at, now, FAILURE_RETRY))
-        {
-            self.entries.remove(&key);
-            self.lru.retain(|existing| *existing != key);
-        }
+        // 只有远端资源值得重试：本地路径读不到属于确定性失败（文件不存在、
+        // 名字非法），反复重读只会让占位图与空白来回闪，永远也读不成功。
+        let retryable = matches!(resource, Resource::Uri(_));
 
         if let Some(entry) = self.entries.get_mut(&key) {
             let result = entry.item.get();
-            if matches!(&result, Some(Err(_))) {
-                if entry.failed_at.is_none() {
-                    entry.failed_at = Some(now);
+            match &result {
+                Some(Err(_)) => {
+                    if entry.failed_at.is_none() {
+                        entry.failed_at = Some(now);
+                    }
+                    if !retryable {
+                        // 确定性失败：留在缓存里一直返回同一个错误，不再重试。
+                    } else if failure_expired(entry.failed_at, now, FAILURE_RETRY) {
+                        // 重试窗口到期：后台重新发起加载，但本帧仍返回上一次的
+                        // 错误结果，元素继续显示占位图；只有真正加载成功后的
+                        // 重绘才换成图片，因此不会每次重试都闪一下。
+                        let future = <ImgResourceLoader as Asset>::load(resource.clone(), cx);
+                        let task = cx.background_executor().spawn(future).shared();
+                        entry.item = ImageCacheItem::Loading(task.clone());
+                        entry.failed_at = None;
+                        entry.retry_scheduled = false;
+                        Self::schedule_repaint(window, cx, None, Some(task));
+                    } else if !entry.retry_scheduled {
+                        entry.retry_scheduled = true;
+                        Self::schedule_repaint(window, cx, Some(FAILURE_RETRY), None);
+                    }
                 }
-                if !entry.retry_scheduled {
-                    entry.retry_scheduled = true;
-                    Self::schedule_repaint(window, cx, Some(FAILURE_RETRY), None);
+                Some(Ok(_)) => {
+                    entry.failed_at = None;
+                    entry.retry_scheduled = false;
                 }
+                None => {}
             }
             let evicted = self.touch(key);
             self.drop_evicted(evicted, window, cx);

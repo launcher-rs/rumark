@@ -8,7 +8,9 @@ use rgpui::*;
 
 use super::{Editor, MountedRow};
 use crate::components::CalloutVariant;
-use crate::components::{Block, NoRecentFiles, update_entity_forgiving};
+use crate::components::{
+    Block, BlockKind, FloatingHtmlImage, HtmlImageAlign, NoRecentFiles, update_entity_forgiving,
+};
 use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
 use rgpui::menu::{ContextMenuExt, PopupMenu};
@@ -19,6 +21,12 @@ pub(crate) const GITHUB_URL: &str = "https://github.com/launcher-rs/rumark";
 
 /// 距视口此像素内的行保持挂载，快速滚动时提前绘制，避免露出空白边缘。
 const OVERDRAW_PX: f32 = 800.0;
+
+/// 浮动图片最多并排多少个后续段落。
+///
+/// 段落列比整行窄，并太多会把长正文挤成细长一列；留一点余量后剩余内容
+/// 回到整行宽度，与 GitHub 上浮动结束后正文恢复满宽的观感一致。
+const FLOAT_MAX_PARAGRAPHS: usize = 3;
 
 /// 加载视图文字的透明度呼吸曲线：`delta` 在一个动画周期内 0→1 循环，
 /// 本函数让透明度在 0.6~1.0 间平滑往返（两端最暗、中点最亮）。
@@ -78,6 +86,19 @@ enum RowSegment {
     FootnoteGroup { start: usize, end: usize },
 }
 
+/// 行外壳的宽度约束，由行分组决定。
+#[derive(Clone, Copy, Debug)]
+enum RowChildWidth {
+    /// 整行宽（提示框、脚注外壳内使用）。
+    Full,
+    /// 居中列宽。
+    Column(f32),
+    /// 固定像素宽（浮动图片列）。
+    Fixed(f32),
+    /// 吃掉剩余宽度（浮动行的段落列）。
+    Fill,
+}
+
 /// 一个渲染行的分组计划。先完成分组，元素只为视口内的行构建。
 enum RowPlan {
     /// 单个块独占一行。
@@ -95,6 +116,23 @@ enum RowPlan {
         variant: CalloutVariant,
         segments: Vec<RowSegment>,
     },
+    /// 浮动图片与其后继段落同行：图片占固定宽度的一列，段落文字在另一侧。
+    ///
+    /// 对应 GitHub 上 `align="left"` / `align="right"` 的 CSS float 效果，
+    /// 让正文绕排在图片旁边，而不是从图片下方才开始。
+    Float {
+        /// 浮动图片块下标。
+        image: usize,
+        /// 与图片同行的段落区间起点（`image + 1`）。
+        paragraph_start: usize,
+        /// 与图片同行的段落区间终点（不含）。
+        paragraph_end: usize,
+        /// 浮动方向。
+        side: HtmlImageAlign,
+        /// 浮动列的显示宽度（已含块左右内边距）。
+        column_width: f32,
+        top_gap: f32,
+    },
 }
 
 /// 可见块对应的行分组索引，按文档树结构修订缓存。
@@ -111,6 +149,7 @@ impl RowPlan {
     fn start(&self) -> usize {
         match self {
             RowPlan::Single { block, .. } => *block,
+            RowPlan::Float { image, .. } => *image,
             RowPlan::Footnote { start, .. } | RowPlan::Callout { start, .. } => *start,
         }
     }
@@ -119,8 +158,17 @@ impl RowPlan {
     fn top_gap(&self) -> f32 {
         match self {
             RowPlan::Single { top_gap, .. }
+            | RowPlan::Float { top_gap, .. }
             | RowPlan::Footnote { top_gap, .. }
             | RowPlan::Callout { top_gap, .. } => *top_gap,
+        }
+    }
+
+    /// 本行消费到的下一个块下标（浮动行会一次吃掉图片与并排的若干段落）。
+    fn next_block_index(&self) -> usize {
+        match self {
+            RowPlan::Float { paragraph_end, .. } => *paragraph_end,
+            other => other.start() + 1,
         }
     }
 }
@@ -726,6 +774,22 @@ impl Editor {
         centered_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let width = if full_width {
+            RowChildWidth::Full
+        } else {
+            RowChildWidth::Column(centered_width)
+        };
+        self.mounted_row_child(entity, width, gap, cx)
+    }
+
+    /// 挂载单个块行，宽度约束由调用方给出（行分组自己定宽时使用）。
+    fn mounted_row_child(
+        &self,
+        entity: &Entity<Block>,
+        width: RowChildWidth,
+        gap: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = div()
             .id(ElementId::Name(
                 format!("editor-row-{:?}", entity.entity_id()).into(),
@@ -733,10 +797,13 @@ impl Editor {
             .flex_shrink_0()
             .mt(px(gap))
             .child(entity.clone());
-        let row = if full_width {
-            row.w_full()
-        } else {
-            row.w(px(centered_width)).max_w(relative(1.0))
+        let row = match width {
+            RowChildWidth::Full => row.w_full(),
+            RowChildWidth::Column(centered) => row.w(px(centered)).max_w(relative(1.0)),
+            RowChildWidth::Fixed(extent) => row.w(px(extent)),
+            // 浮动行的段落列：吃掉剩余宽度，且必须允许收缩，否则长文本会把
+            // 图片列顶出行外（行外壳默认 `flex_shrink_0`）。
+            RowChildWidth::Fill => row.flex_grow(1.0).flex_shrink().min_w(px(0.0)),
         };
         let entity_id = entity.entity_id();
         if self.table_cell_binding(entity_id).is_some() {
@@ -783,6 +850,7 @@ impl Editor {
         centered_width: f32,
         theme: &Theme,
         d: &ThemeDimensions,
+        focus_visible_index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let blocks = self.document.visible_blocks();
@@ -800,6 +868,26 @@ impl Editor {
                 false,
                 *top_gap,
                 centered_width,
+                cx,
+            ),
+            RowPlan::Float {
+                image,
+                paragraph_start,
+                paragraph_end,
+                side,
+                column_width,
+                top_gap,
+            } => self.float_row_element(
+                *image,
+                *paragraph_start,
+                *paragraph_end,
+                *side,
+                *column_width,
+                *top_gap,
+                centered_width,
+                d,
+                focus_visible_index,
+                blocks,
                 cx,
             ),
             RowPlan::Footnote {
@@ -872,9 +960,158 @@ impl Editor {
             }
         }
     }
+
+    /// 构建「浮动图片 + 后继段落」行元素。
+    ///
+    /// 图片列按声明宽度定宽，段落列吃掉剩余宽度，顺序由浮动方向决定。以下
+    /// 情况退回上下堆叠（等价于未浮动的普通块渲染）：其中任一块正被聚焦
+    /// （编辑源码时窄列放不下源码行），或整篇处于源码视图。
+    #[allow(clippy::too_many_arguments)]
+    fn float_row_element(
+        &self,
+        image: usize,
+        paragraph_start: usize,
+        paragraph_end: usize,
+        side: HtmlImageAlign,
+        column_width: f32,
+        top_gap: f32,
+        centered_width: f32,
+        d: &ThemeDimensions,
+        focus_visible_index: Option<usize>,
+        blocks: &[super::tree::VisibleBlock],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focused_here = matches!(
+            focus_visible_index,
+            Some(index) if (paragraph_start..paragraph_end).contains(&index)
+        ) || focus_visible_index == Some(image);
+        // `is_source_raw_mode` 对 HTML 块恒为真（按类型推导），不能用来判断
+        // 「源码文档视图」；行号开关才是整篇源码视图的信号。
+        let raw_mode = blocks[image].entity.read(cx).show_source_line_numbers();
+
+        let row = div()
+            .w(px(centered_width))
+            .max_w(relative(1.0))
+            .flex_shrink_0()
+            .mt(px(top_gap))
+            .flex()
+            .gap(px(d.block_gap * 0.5));
+
+        // 与图片并排的段落（按文档顺序）。
+        let paragraph_blocks = &blocks[paragraph_start..paragraph_end];
+
+        if focused_here || raw_mode {
+            // 编辑态/源码视图：各段占满整行，避免窄列里放源码行。
+            let mut stacked = row.flex_col().child(self.mounted_row_child(
+                &blocks[image].entity,
+                RowChildWidth::Full,
+                0.0,
+                cx,
+            ));
+            for block in paragraph_blocks {
+                stacked = stacked.child(self.mounted_row_child(
+                    &block.entity,
+                    RowChildWidth::Full,
+                    0.0,
+                    cx,
+                ));
+            }
+            return stacked.into_any_element();
+        }
+
+        let image_row = self.mounted_row_child(
+            &blocks[image].entity,
+            RowChildWidth::Fixed(column_width),
+            0.0,
+            cx,
+        );
+        let mut paragraphs = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.0)
+            .flex_shrink()
+            .min_w(px(0.0));
+        for block in paragraph_blocks {
+            paragraphs = paragraphs.child(self.mounted_row_child(
+                &block.entity,
+                RowChildWidth::Fill,
+                0.0,
+                cx,
+            ));
+        }
+
+        match side {
+            // 图片靠右：段落列在前，图片列在后。
+            HtmlImageAlign::Right => row
+                .flex_row()
+                .items_start()
+                .child(paragraphs)
+                .child(image_row)
+                .into_any_element(),
+            _ => row
+                .flex_row()
+                .items_start()
+                .child(image_row)
+                .child(paragraphs)
+                .into_any_element(),
+        }
+    }
 }
 
 impl Editor {
+    /// 构造「浮动图片 + 后继段落」行计划；不满足条件时返回 `None`。
+    ///
+    /// 要求后继块是普通段落（标题、列表、表格等并排会打乱阅读顺序），且
+    /// 不落在提示框/脚注分组里、本身也不是独立图片。任何一条不满足都退回
+    /// 逐块的行渲染，行为与改动前一致。
+    ///
+    /// 最多并入 [`FLOAT_MAX_PARAGRAPHS`] 个连续段落：段落列比整行窄，并太
+    /// 多会把长正文挤成细长一列；留一点余量后剩余内容回到整行宽度，与
+    /// GitHub 上浮动结束后正文恢复满宽的观感一致。
+    fn float_row_plan(
+        &self,
+        index: usize,
+        float: FloatingHtmlImage,
+        top_gap: f32,
+        block_count: usize,
+        dimensions: &ThemeDimensions,
+        cx: &App,
+    ) -> Option<RowPlan> {
+        let paragraph_start = index + 1;
+        if paragraph_start >= block_count {
+            return None;
+        }
+
+        let mut paragraph_end = paragraph_start;
+        while paragraph_end < block_count
+            && paragraph_end - paragraph_start < FLOAT_MAX_PARAGRAPHS
+            && self.document.visible_blocks()[paragraph_end]
+                .entity
+                .read_with(cx, |block, _cx| {
+                    block.kind() == BlockKind::Paragraph
+                        && block.callout_anchor.is_none()
+                        && block.footnote_anchor.is_none()
+                        && !block.renders_as_standalone_image()
+                })
+        {
+            paragraph_end += 1;
+        }
+        // 第一段都并不到一起时退回普通块渲染。
+        if paragraph_end == paragraph_start {
+            return None;
+        }
+
+        Some(RowPlan::Float {
+            image: index,
+            paragraph_start,
+            paragraph_end,
+            side: float.side,
+            // 块外壳自带左右内边距，浮动列要把它算进去，图片才不会被压窄。
+            column_width: float.width + dimensions.block_padding_x * 2.0,
+            top_gap,
+        })
+    }
+
     /// 读取或重建文档行计划，普通滚动帧直接复用已缓存索引。
     fn cached_render_rows(
         &mut self,
@@ -955,6 +1192,21 @@ impl Editor {
                 });
                 previous_row_spacing = Some(spacing_for(group_end - 1));
                 index = group_end;
+                continue;
+            }
+
+            // 浮动图片：整块就是一张 `align="left/right"` 的 `<img>`，且下一块
+            // 是普通段落时，把两者并排成一行，让文字绕排在图片另一侧。
+            if let Some(float) = self.document.visible_blocks()[index]
+                .entity
+                .read_with(cx, |block, _cx| block.floating_html_image())
+                && let Some(plan) =
+                    self.float_row_plan(index, float, top_gap, block_count, dimensions, cx)
+            {
+                let next_index = plan.next_block_index();
+                plans.push(plan);
+                previous_row_spacing = Some(spacing_for(next_index - 1));
+                index = next_index;
                 continue;
             }
 
@@ -1079,7 +1331,7 @@ impl Render for Editor {
         let row_top_gaps = &row_cache.top_gaps;
 
         // 聚焦行恒挂载以防光标失焦，表格单元格映射到其所属表格块的行。
-        let focus_row = self
+        let focus_visible_index = self
             .focused_edit_target_entity_id(window, cx)
             .and_then(|id| {
                 self.document.visible_index_for_entity_id(id).or_else(|| {
@@ -1088,12 +1340,12 @@ impl Render for Editor {
                             .visible_index_for_entity_id(binding.table_block.entity_id())
                     })
                 })
-            })
-            .map(|visible_index| {
-                row_starts
-                    .partition_point(|&start| start <= visible_index)
-                    .saturating_sub(1)
             });
+        let focus_row = focus_visible_index.map(|visible_index| {
+            row_starts
+                .partition_point(|&start| start <= visible_index)
+                .saturating_sub(1)
+        });
 
         // 以行首块为键缓存行足迹。
         let row_first_ids = &row_cache.first_ids;
@@ -1192,7 +1444,14 @@ impl Render for Editor {
         // 元素只为窗口内的行构建，屏外行不再分配 ElementId 字符串与菜单闭包。
         let mut build_row = |rows: &mut Vec<AnyElement>, row: usize| {
             if let Some(plan) = row_plans.get(row) {
-                rows.push(self.build_row_element(plan, centered_width, &theme, d, cx));
+                rows.push(self.build_row_element(
+                    plan,
+                    centered_width,
+                    &theme,
+                    d,
+                    focus_visible_index,
+                    cx,
+                ));
             }
         };
 

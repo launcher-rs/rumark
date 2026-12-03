@@ -12,8 +12,8 @@ use rgpui::*;
 
 use super::Editor;
 use crate::components::{
-    Block, BlockKind, ImageResolvedSource, InlineTextTree, PastedImageSource,
-    image_format_for_mime, parse_html_image_block, resolve_image_source,
+    Block, BlockKind, HtmlImageAlign, HtmlImageBlock, ImageResolvedSource, InlineTextTree,
+    PastedImageSource, image_format_for_mime, parse_html_image_block, resolve_image_source,
 };
 use crate::i18n::I18nManager;
 
@@ -44,6 +44,8 @@ pub(super) struct ImageMenuData {
     pub(super) zoom: f32,
     /// 是否来自 HTML `<img>` 块（否则为 Markdown 图片）。
     pub(super) from_html: bool,
+    /// 原始 HTML `<img>` 的 width / height / align 属性片段（非 HTML 图为空）。
+    pub(super) html_size_attrs: String,
 }
 
 impl ImageMenuData {
@@ -114,6 +116,8 @@ impl ImageMenuData {
         if let Some(title) = &self.title {
             html.push_str(&format!(" title=\"{}\"", escape_html_attr(title)));
         }
+        // 保留原文的 width/height/align，避免缩放改写后丢失尺寸与对齐。
+        html.push_str(&self.html_size_attrs);
         let percent = (zoom * 100.0).round() as i64;
         html.push_str(&format!(" style=\"zoom:{percent}%;\" />"));
         html
@@ -176,6 +180,32 @@ fn is_html_img(markdown: &str) -> bool {
     markdown.trim_start().starts_with("<img")
 }
 
+/// 格式化 HTML 图片的尺寸与对齐属性，供缩放改写时原样保留。
+fn format_html_size_attrs(image: &HtmlImageBlock) -> String {
+    let mut attrs = String::new();
+    if let Some(width) = image.width {
+        attrs.push_str(&format!(" width=\"{}\"", format_css_number(width)));
+    }
+    if let Some(height) = image.height {
+        attrs.push_str(&format!(" height=\"{}\"", format_css_number(height)));
+    }
+    match image.align {
+        HtmlImageAlign::Left => attrs.push_str(" align=\"left\""),
+        HtmlImageAlign::Right => attrs.push_str(" align=\"right\""),
+        HtmlImageAlign::Center => {}
+    }
+    attrs
+}
+
+/// 把 CSS 数字格式化为不带多余零的字符串。
+fn format_css_number(value: f32) -> String {
+    let formatted = format!("{value:.3}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
 impl Editor {
     /// 判断右键目标是否为可操作的图片块，并收集快照。
     pub(super) fn describe_image_menu(
@@ -186,7 +216,7 @@ impl Editor {
         let id = block_id.or(self.active_entity_id)?;
         let block = self.focusable_entity_by_id(id)?;
         let base_dir = self.image_base_dir();
-        let (alt, title, src, resolved, zoom, from_html, source_markdown) = {
+        let (alt, title, src, resolved, zoom, from_html, source_markdown, html_size_attrs) = {
             let block_ref = block.read(cx);
             if let Some(runtime) = block_ref.image_runtime() {
                 (
@@ -197,10 +227,12 @@ impl Editor {
                     1.0,
                     false,
                     block_ref.rendered_text().to_string(),
+                    String::new(),
                 )
             } else {
                 let raw = block_ref.rendered_text();
                 let image = parse_html_image_block(raw)?;
+                let html_size_attrs = format_html_size_attrs(&image);
                 (
                     image.alt.clone(),
                     image.title.clone(),
@@ -209,6 +241,7 @@ impl Editor {
                     image.zoom,
                     true,
                     raw.to_string(),
+                    html_size_attrs,
                 )
             }
         };
@@ -221,6 +254,7 @@ impl Editor {
             resolved,
             zoom,
             from_html,
+            html_size_attrs,
         })
     }
 
@@ -767,6 +801,20 @@ mod tests {
         assert_eq!(
             data.html_form(1.0 / 3.0),
             "<img src=\"pics/b.png\" alt=\"b\" title=\"标题\" style=\"zoom:33%;\" />"
+        );
+    }
+
+    #[rgpui::test]
+    async fn html_image_zoom_keeps_dimensions_and_align(cx: &mut TestAppContext) {
+        let editor = editor_with(
+            cx,
+            "<img src=\"assets/logo.png\" width=\"112\" height=\"80px\" align=\"right\" alt=\"logo\" />",
+        );
+        let data = describe(&editor, cx).expect("html img block should describe");
+
+        assert_eq!(
+            data.html_form(0.5),
+            "<img src=\"assets/logo.png\" alt=\"logo\" width=\"112\" height=\"80\" align=\"right\" style=\"zoom:50%;\" />"
         );
     }
 

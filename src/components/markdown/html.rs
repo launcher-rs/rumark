@@ -92,6 +92,15 @@ pub(crate) struct HtmlInlineStyle {
 
 impl Eq for HtmlInlineStyle {}
 
+/// HTML 图片的水平对齐方式（对应 `align` 属性）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HtmlImageAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
 /// 从独立 HTML `<img>` 块提取的安全数据。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HtmlImageBlock {
@@ -100,6 +109,12 @@ pub(crate) struct HtmlImageBlock {
     /// 可选标题（`title` 属性）。
     pub(crate) title: Option<String>,
     pub(crate) zoom: f32,
+    /// `width` 属性解析出的像素宽度，支持纯数字与 `px` 后缀。
+    pub(crate) width: Option<f32>,
+    /// `height` 属性解析出的像素高度，支持纯数字与 `px` 后缀。
+    pub(crate) height: Option<f32>,
+    /// `align` 属性指定的水平对齐方式。
+    pub(crate) align: HtmlImageAlign,
 }
 
 impl HtmlImageBlock {
@@ -690,13 +705,41 @@ pub(crate) fn parse_html_image_block(raw_source: &str) -> Option<HtmlImageBlock>
     let zoom = attr_value_in_attrs(&token.attrs, "style")
         .and_then(parse_html_zoom)
         .unwrap_or(1.0);
+    let width = attr_value_in_attrs(&token.attrs, "width").and_then(parse_html_length);
+    let height = attr_value_in_attrs(&token.attrs, "height").and_then(parse_html_length);
+    let align = attr_value_in_attrs(&token.attrs, "align")
+        .map(parse_html_image_align)
+        .unwrap_or_default();
 
     Some(HtmlImageBlock {
         src,
         alt,
         title,
         zoom,
+        width,
+        height,
+        align,
     })
+}
+
+/// 解析 HTML 尺寸属性：接受纯数字或 `px` 后缀，忽略百分比等相对单位。
+fn parse_html_length(value: &str) -> Option<f32> {
+    let raw = value.trim();
+    let number = raw.strip_suffix("px").unwrap_or(raw);
+    if raw.ends_with('%') {
+        return None;
+    }
+    let parsed = parse_css_number(number)?;
+    (parsed > 0.0 && parsed.is_finite()).then_some(parsed)
+}
+
+/// 解析 HTML 图片 `align` 属性；未知值回退为居中。
+fn parse_html_image_align(value: &str) -> HtmlImageAlign {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" => HtmlImageAlign::Left,
+        "right" => HtmlImageAlign::Right,
+        _ => HtmlImageAlign::Center,
+    }
 }
 
 /// 在属性列表中取值。
@@ -1171,7 +1214,8 @@ fn is_allowed_attr(tag_name: &str, name: &str) -> bool {
         "href" | "target" | "rel" => tag_name == "a",
         "src" | "alt" | "width" | "height" => tag_name == "img",
         "cite" => tag_name == "blockquote",
-        "colspan" | "rowspan" | "align" | "valign" | "scope" | "headers" => {
+        "align" => matches!(tag_name, "img" | "td" | "th"),
+        "colspan" | "rowspan" | "valign" | "scope" | "headers" => {
             matches!(tag_name, "td" | "th")
         }
         "start" | "type" | "reversed" => tag_name == "ol",
@@ -1412,6 +1456,40 @@ mod tests {
         .expect("html image");
 
         assert_eq!(image.zoom, 1.2);
+    }
+
+    #[test]
+    fn parses_html_image_dimensions_and_align() {
+        let image = parse_html_image_block(
+            "<img src=\"assets/logo.png\" width=\"112\" height=\"80px\" align=\"right\" alt=\"logo\" />",
+        )
+        .expect("html image");
+
+        assert_eq!(image.width, Some(112.0));
+        assert_eq!(image.height, Some(80.0));
+        assert_eq!(image.align, HtmlImageAlign::Right);
+        assert_eq!(image.alt, "logo");
+    }
+
+    #[test]
+    fn html_image_dimensions_ignore_relative_units() {
+        let image = parse_html_image_block(
+            "<img src=\"a.png\" width=\"50%\" height=\"10em\" align=\"left\" />",
+        )
+        .expect("html image");
+
+        assert_eq!(image.width, None);
+        assert_eq!(image.height, None);
+        assert_eq!(image.align, HtmlImageAlign::Left);
+    }
+
+    #[test]
+    fn html_image_align_defaults_to_center() {
+        let image =
+            parse_html_image_block("<img src=\"a.png\" align=\"justify\" />").expect("html image");
+        assert_eq!(image.align, HtmlImageAlign::Center);
+        assert_eq!(image.width, None);
+        assert_eq!(image.height, None);
     }
 
     #[test]

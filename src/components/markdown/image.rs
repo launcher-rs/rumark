@@ -178,60 +178,76 @@ pub(crate) fn img_for_resolved_source(source: ImageResolvedSource) -> Img {
 }
 
 /// 解析独立图片语法。
+///
+/// 「独立」要求整段文本恰好就是一个图片表达式：只有解析到末尾时正好消费
+/// 完输入才算命中。否则 `![a](x) ![b](y)` 这类一行多图的写法会被贪心匹配
+/// 成「第一张图的 src 是 `x) ![b](y`」的伪来源——它既不是网址也不是存在的
+/// 文件，会退化成不存在的本地路径反复读取失败（README 徽章行即此形态）。
 pub(crate) fn parse_standalone_image(markdown: &str) -> Option<ImageSyntax> {
     if markdown.contains('\n') || markdown.contains('\r') {
         return None;
     }
     let markdown = markdown.trim();
-    if markdown.is_empty() {
-        return None;
-    }
     if !markdown.starts_with("![") {
         return None;
     }
 
+    let (_, syntax, end) = parse_inline_image_at(markdown, 0)?;
+    (end == markdown.len()).then_some(syntax)
+}
+
+/// 解析「整行只由若干图片组成」的图片序列。
+///
+/// README 顶部常见的徽章行就是这种形态：多个 `[![alt](徽章)](链接)` 或裸
+/// `![alt](徽章)` 之间只隔空白。返回按出现顺序排好的图片语法；只要行内
+/// 混入任何非图片内容（普通文字、分隔符等）就整体返回 `None`，交给常规
+/// 文本渲染，避免把正文误当成图片。
+pub(crate) fn parse_image_sequence(markdown: &str) -> Option<Vec<ImageSyntax>> {
+    if markdown.contains('\n') || markdown.contains('\r') {
+        return None;
+    }
+
     let bytes = markdown.as_bytes();
-    let mut alt_end = None;
-    for (index, &byte) in bytes.iter().enumerate().skip(2) {
-        if byte == b']' && !is_escaped(markdown, index) {
-            alt_end = Some(index);
+    let mut images = Vec::new();
+    let mut cursor = 0usize;
+
+    loop {
+        // 跳过图片之间的空白。
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
             break;
         }
-    }
-    let alt_end = alt_end?;
 
-    let alt = unescape_ascii_punctuation(&markdown[2..alt_end]);
-    match bytes.get(alt_end + 1) {
-        Some(b'(') if markdown.ends_with(')') => {
-            let inner = &markdown[alt_end + 2..markdown.len() - 1];
-            let (src, title) = parse_image_target(inner)?;
-            Some(ImageSyntax {
-                alt,
-                target: ImageTarget::Direct { src, title },
-            })
+        // 链接包裹形态 `[![alt](src)](href)`：图片从 `[` 之后开始。
+        let (image_start, link_wrapped) = if bytes[cursor] == b'['
+            && !is_escaped(markdown, cursor)
+            && markdown[cursor + 1..].starts_with("![")
+        {
+            (cursor + 1, true)
+        } else if markdown[cursor..].starts_with("![") && !is_escaped(markdown, cursor) {
+            (cursor, false)
+        } else {
+            return None;
+        };
+
+        let (_, syntax, image_end) = parse_inline_image_at(markdown, image_start)?;
+        cursor = image_end;
+
+        if link_wrapped {
+            // 图片之后必须紧跟 `](href)`，把整段链接一起跳过。
+            if bytes.get(cursor) != Some(&b']') || bytes.get(cursor + 1) != Some(&b'(') {
+                return None;
+            }
+            let close = find_image_target_close(markdown, cursor + 1)?;
+            cursor = close + 1;
         }
-        Some(b'[') if markdown.ends_with(']') => {
-            let raw_label = &markdown[alt_end + 2..markdown.len() - 1];
-            let label_source = if raw_label.is_empty() {
-                alt.as_str()
-            } else {
-                raw_label
-            };
-            let label = normalize_link_label(label_source)?;
-            Some(ImageSyntax {
-                alt,
-                target: ImageTarget::Reference { label },
-            })
-        }
-        None => {
-            let label = normalize_link_label(&alt)?;
-            Some(ImageSyntax {
-                alt,
-                target: ImageTarget::Reference { label },
-            })
-        }
-        _ => None,
+
+        images.push(syntax);
     }
+
+    (!images.is_empty()).then_some(images)
 }
 
 /// 解析表格单元格内的行内图片片段。
@@ -302,7 +318,7 @@ fn parse_inline_image_at(markdown: &str, start: usize) -> Option<(String, ImageS
 
     match next {
         Some(b'(') => {
-            let close = find_unescaped_char(markdown, alt_end + 2, b')')?;
+            let close = find_image_target_close(markdown, alt_end + 1)?;
             let inner = &markdown[alt_end + 2..close];
             let (src, title) = parse_image_target(inner)?;
             let end = close + 1;
@@ -748,6 +764,34 @@ fn unescape_ascii_punctuation(input: &str) -> String {
     output
 }
 
+/// 查找图片目标的右括号。
+///
+/// 从 `open_paren` 指向的 `(` 开始按嵌套层级计数，返回把它闭合的那个 `)`。
+/// 这样 `![a](https://example.com/wiki/Foo_(bar).png)` 里的成对括号不会被
+/// 误当成分隔符；同时 `![a](x) ![b](y)` 会在第一个 `)` 处就闭合，调用方
+/// 据此判断「是否消费完整个输入」。
+fn find_image_target_close(input: &str, open_paren: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open_paren;
+    while index < bytes.len() {
+        if !is_escaped(input, index) {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 /// 查找未转义字符。
 fn find_unescaped_char(input: &str, start: usize, target: u8) -> Option<usize> {
     let bytes = input.as_bytes();
@@ -779,10 +823,72 @@ mod tests {
     use super::{
         ImageReferenceDefinition, ImageResolvedSource, ImageSyntax, ImageTarget,
         TableCellInlineImageSegment, normalize_link_label, parse_embedded_data_uri,
-        parse_image_reference_definitions, parse_standalone_image, parse_table_cell_inline_images,
-        resolve_image_source,
+        parse_image_reference_definitions, parse_image_sequence, parse_standalone_image,
+        parse_table_cell_inline_images, resolve_image_source,
     };
     use std::path::Path;
+
+    #[test]
+    fn standalone_image_requires_consuming_the_whole_text() {
+        // 一行多图不是独立图片：否则贪心匹配会把后续内容塞进 src，
+        // 得到一个既非网址也不存在的路径（README 徽章行的真实形态）。
+        assert!(
+            parse_standalone_image(
+                "![CI](https://example.com/ci.svg) ![Release](https://example.com/rel.svg)"
+            )
+            .is_none()
+        );
+        // 图片后跟任意字符同样不是独立图片。
+        assert!(parse_standalone_image("![alt](x.png) 说明").is_none());
+        assert!(parse_standalone_image("![alt](x.png))").is_none());
+    }
+
+    #[test]
+    fn standalone_image_keeps_paired_parentheses_in_source() {
+        let parsed = parse_standalone_image("![alt](https://example.com/wiki/Foo_(bar).png)")
+            .expect("image syntax");
+        assert_eq!(
+            parsed.target,
+            ImageTarget::Direct {
+                src: "https://example.com/wiki/Foo_(bar).png".to_string(),
+                title: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_badge_row_as_image_sequence() {
+        let images = parse_image_sequence(
+            "[![CI](https://example.com/ci.svg)](https://example.com/ci) \
+             [![Release](https://example.com/rel.svg)](https://example.com/rel) \
+             ![Platform](https://example.com/plat.svg)",
+        )
+        .expect("badge row");
+
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].alt, "CI");
+        assert_eq!(
+            images[0].target,
+            ImageTarget::Direct {
+                src: "https://example.com/ci.svg".to_string(),
+                title: None,
+            }
+        );
+        assert_eq!(images[1].alt, "Release");
+        assert_eq!(images[2].alt, "Platform");
+    }
+
+    #[test]
+    fn image_sequence_rejects_mixed_text() {
+        assert!(parse_image_sequence("说明 ![alt](x.png) ![b](y.png)").is_none());
+        assert!(parse_image_sequence("![alt](x.png) 说明 ![b](y.png)").is_none());
+        assert!(parse_image_sequence("").is_none());
+        // 单张图片仍是合法序列，但由独立图片路径处理，这里只验证解析结果。
+        assert_eq!(
+            parse_image_sequence("![alt](x.png)").map(|images| images.len()),
+            Some(1)
+        );
+    }
 
     #[test]
     fn parses_standalone_image_without_title() {
