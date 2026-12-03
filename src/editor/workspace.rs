@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::StreamExt as _;
-use notify::Watcher as _;
 use rgpui::input_ui::{Input, InputEvent, InputState};
 use rgpui::list::ListItem;
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use rgpui::*;
 
-use super::{BlockKind, Editor};
+use super::{BlockKind, Editor, PendingReveal, SelectionUndoSnapshot};
 use crate::i18n::I18nSnapshot;
 use crate::theme::{ThemeDimensions, ThemeTypography};
 
@@ -25,12 +24,25 @@ const WORKSPACE_MAX_WIDTH: f32 = 360.0;
 /// 用户拖拽时允许的宽度范围（比自动档更宽，窄屏/宽屏都可用）。
 pub(super) const WORKSPACE_PANEL_RESIZE_MIN_WIDTH: f32 = 180.0;
 pub(super) const WORKSPACE_PANEL_RESIZE_MAX_WIDTH: f32 = 560.0;
+/// 左侧拖拽分隔条宽度（与渲染处的热区保持一致）。
+const WORKSPACE_RESIZE_HANDLE_WIDTH: f32 = 8.0;
+/// 左右两块面板同时打开时，正文至少要留出的宽度。
+const CONTENT_MIN_WIDTH_WITH_BOTH_PANELS: f32 = 360.0;
+/// 同上场景下每块面板的最小宽度：宁可正文略窄，也不把面板压成一条缝。
+const SIDE_PANEL_MIN_WIDTH_WITH_BOTH: f32 = 140.0;
 const WORKSPACE_ROW_HEIGHT: f32 = 28.0;
 const WORKSPACE_ROW_INDENT: f32 = 18.0;
 /// 工作区扫描的最大递归深度：深层目录不再展开，避免卡住 UI。
 const WORKSPACE_SCAN_MAX_DEPTH: usize = 12;
 /// 单个目录最多读取的条目数，超大目录只取前一批。
 const WORKSPACE_SCAN_MAX_ENTRIES: usize = 2000;
+/// 工作区搜索：连续输入时的防抖间隔，避免逐字触发全盘扫描。
+const WORKSPACE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
+/// 工作区搜索最多保留的命中数，超出时明确提示结果被截断。
+const WORKSPACE_SEARCH_MAX_HITS: usize = 500;
+/// 命中预览在匹配文本前后保留的字符数。
+const WORKSPACE_SEARCH_PREVIEW_BEFORE: usize = 32;
+const WORKSPACE_SEARCH_PREVIEW_AFTER: usize = 120;
 /// 版本控制 / 依赖 / 构建产物目录：文件树里没有 Markdown 内容价值，直接跳过。
 const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -50,355 +62,86 @@ const WORKSPACE_IGNORED_DIRS: &[&str] = &[
 ];
 
 #[derive(Clone)]
-struct WorkspaceSearchHit {
-    path: PathBuf,
-    line: usize,
-    preview: String,
+pub(super) struct WorkspaceSearchHit {
+    pub(super) path: PathBuf,
+    pub(super) line: usize,
+    /// 围绕匹配截取的上下文，避免长行使命中不可见。
+    pub(super) preview: String,
+    /// 匹配在 `preview` 中的字符位置（不是字节位置，便于按字符切片）。
+    pub(super) match_start: usize,
+    pub(super) match_len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WorkspaceSearchOptions {
+    match_case: bool,
+    whole_word: bool,
+}
+
+struct WorkspaceSearchOutcome {
+    truncated: bool,
 }
 
 enum WorkspaceSearchMessage {
     Batch(Vec<WorkspaceSearchHit>),
-    Finished(std::result::Result<(), String>),
+    Finished(std::result::Result<WorkspaceSearchOutcome, String>),
 }
 
-struct WorkspaceSearchWindow {
-    root: PathBuf,
-    query: Entity<InputState>,
-    replacement: Entity<InputState>,
+/// 工作区侧栏里的跨文件搜索结果视图。
+///
+/// 早先它是独立窗口：点开命中会新开一个编辑器窗口，既没有关闭按钮，
+/// 也无法把光标定位到匹配处。改成侧栏内视图后，命中点击复用文件树同一条
+/// 打开路径（当前窗口换文档 + 定位到匹配），不再派生窗口。
+pub(super) struct WorkspaceSearchView {
+    pub(super) query: Entity<InputState>,
     hits: Vec<WorkspaceSearchHit>,
     status: String,
-    search_task: Option<Task<()>>,
-    search_generation: u64,
+    options: WorkspaceSearchOptions,
+    truncated: bool,
     searching: bool,
-    watcher: Option<notify::RecommendedWatcher>,
-    watcher_task: Option<Task<()>>,
+    /// 搜索代数：查询变化后丢弃上一轮仍在排队的批次结果。
+    generation: u64,
+    /// 输入变化后的防抖任务；drop 即取消上一轮排队。
+    debounce_task: Option<Task<()>>,
+    search_task: Option<Task<()>>,
 }
 
-impl WorkspaceSearchWindow {
-    fn open(root: PathBuf, cx: &mut App) {
-        let bounds = Bounds::centered(None, size(px(860.0), px(640.0)), cx);
-        let handle = cx
-            .open_window(
-                crate::app_menu::rumark_window_options(bounds),
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let query = cx.new(|cx| InputState::new(window, cx).submit_on_enter(true));
-                        let replacement =
-                            cx.new(|cx| InputState::new(window, cx).submit_on_enter(true));
-                        cx.subscribe(&query, Self::on_query_event).detach();
-                        let (watch_sender, mut watch_events) = futures::channel::mpsc::unbounded();
-                        let watch_root = root.clone();
-                        let watcher = match notify::recommended_watcher(
-                            move |event: notify::Result<notify::Event>| {
-                                if event.is_ok_and(|event| {
-                                    event.paths.iter().any(|path| is_markdown_file(path))
-                                }) {
-                                    let _ = watch_sender.unbounded_send(());
-                                }
-                            },
-                        ) {
-                            Ok(mut watcher) => {
-                                match watcher.watch(&watch_root, notify::RecursiveMode::Recursive) {
-                                    Ok(()) => Some(watcher),
-                                    Err(error) => {
-                                        crate::notifications::record(
-                                            crate::notifications::Level::Warn,
-                                            format!(
-                                                "无法监听工作区变化 '{}': {error}",
-                                                watch_root.display()
-                                            ),
-                                        );
-                                        None
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                crate::notifications::record(
-                                    crate::notifications::Level::Warn,
-                                    format!("无法启动工作区文件监听：{error}"),
-                                );
-                                None
-                            }
-                        };
-                        let mut view = Self {
-                            root,
-                            query,
-                            replacement,
-                            hits: Vec::new(),
-                            status: String::new(),
-                            search_task: None,
-                            search_generation: 0,
-                            searching: false,
-                            watcher,
-                            watcher_task: None,
-                        };
-                        if view.watcher.is_some() {
-                            let weak = cx.entity().downgrade();
-                            view.watcher_task = Some(cx.spawn(async move |_this, cx| {
-                                while watch_events.next().await.is_some() {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(180))
-                                        .await;
-                                    while watch_events.try_recv().is_ok() {}
-                                    let _ = weak.update(cx, |this, cx| this.search(cx));
-                                }
-                            }));
-                        }
-                        view
-                    })
-                },
-            )
-            .expect("workspace search window should open");
-        handle
-            .update(cx, |_, window, _| window.activate_window())
-            .expect("newly opened search window should be updateable");
+/// 在源码文本中定位「最接近第 `line` 行」的查询匹配。
+///
+/// 工作区搜索按原始文件行号记录命中，而文档内源码经过规范化，行号可能小幅
+/// 漂移，因此优先取同行匹配，退化时取行号最接近的一个。返回的区间可直接交给
+/// 选区快照做高亮与滚动。
+pub(super) fn locate_source_match(
+    source: &str,
+    query: &str,
+    line: usize,
+    match_case: bool,
+    whole_word: bool,
+) -> Option<std::ops::Range<usize>> {
+    let matches = Editor::compute_find_matches(source, query, match_case, whole_word);
+    if matches.is_empty() {
+        return None;
     }
-
-    fn on_query_event(
-        &mut self,
-        _input: Entity<InputState>,
-        event: &InputEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            self.search(cx);
+    // 行首偏移表：用二分把匹配的字节偏移换算成 1 基行号。
+    let mut line_starts = vec![0usize];
+    for (index, ch) in source.char_indices() {
+        if ch == '\n' {
+            line_starts.push(index + 1);
         }
     }
-
-    fn search(&mut self, cx: &mut Context<Self>) {
-        let query = self.query.read(cx).value().trim().to_string();
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_task = None;
-        self.searching = false;
-        if query.is_empty() {
-            self.hits.clear();
-            self.status.clear();
-            cx.notify();
-            return;
-        }
-        let generation = self.search_generation;
-        let root = self.root.clone();
-        let weak = cx.entity().downgrade();
-        self.hits.clear();
-        self.status = cx
-            .global::<crate::i18n::I18nManager>()
-            .snapshot()
-            .t("workspace_searching", &[]);
-        self.searching = true;
-        let (batch_sender, mut batch_receiver) = futures::channel::mpsc::unbounded();
-        let scan_task = cx.background_executor().spawn(async move {
-            let mut batch = Vec::new();
-            let mut last_batch = Instant::now();
-            let result = search_workspace(&root, &query, |hit| {
-                batch.push(hit);
-                if batch.len() >= 50 || last_batch.elapsed() >= Duration::from_millis(50) {
-                    let _ = batch_sender
-                        .unbounded_send(WorkspaceSearchMessage::Batch(std::mem::take(&mut batch)));
-                    last_batch = Instant::now();
-                }
-            })
-            .map_err(|error| error.to_string());
-            if !batch.is_empty() {
-                let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Batch(batch));
-            }
-            let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Finished(result));
-        });
-        self.search_task = Some(cx.spawn(async move |_this, cx| {
-            while let Some(message) = batch_receiver.next().await {
-                let is_finished = matches!(&message, WorkspaceSearchMessage::Finished(_));
-                let _ = weak.update(cx, |this, cx| {
-                    if this.search_generation != generation {
-                        return;
-                    }
-                    let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
-                    match message {
-                        WorkspaceSearchMessage::Batch(batch) => this.hits.extend(batch),
-                        WorkspaceSearchMessage::Finished(Ok(())) => {
-                            this.searching = false;
-                            let count = this.hits.len().to_string();
-                            this.status =
-                                i18n.t("workspace_search_matches", &[("count", count.as_str())]);
-                        }
-                        WorkspaceSearchMessage::Finished(Err(error)) => {
-                            this.searching = false;
-                            let path = this.root.display().to_string();
-                            this.status = i18n.t(
-                                "workspace_search_failed",
-                                &[("path", path.as_str()), ("error", error.as_str())],
-                            );
-                        }
-                    }
-                    cx.notify();
-                });
-                if is_finished {
-                    break;
-                }
-            }
-            scan_task.await;
-        }));
-        cx.notify();
-    }
-
-    fn replace_all(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.searching {
-            return;
-        }
-        let query = self.query.read(cx).value().to_string();
-        if query.is_empty() {
-            return;
-        }
-        let replacement = self.replacement.read(cx).value().to_string();
-        let paths = self
-            .hits
-            .iter()
-            .map(|hit| hit.path.clone())
-            .collect::<HashSet<_>>();
-        let mut changed = 0usize;
-        for path in paths {
-            let Ok(mut text) = crate::editor::read_markdown_file(&path) else {
-                continue;
-            };
-            if text.contains(&query) {
-                text = text.replace(&query, &replacement);
-                if crate::atomic_file::write_text(&path, &text).is_ok() {
-                    changed += 1;
-                }
-            }
-        }
-        crate::notifications::record(
-            crate::notifications::Level::Info,
-            format!("工作区搜索替换完成：已写入 {changed} 个文件"),
-        );
-        self.search(cx);
-    }
-
-    fn open_hit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match crate::editor::read_markdown_file(&path) {
-            Ok(markdown) => {
-                crate::app_menu::open_editor_window(cx, markdown, Some(path));
-            }
-            Err(error) => crate::notifications::record(
-                crate::notifications::Level::Error,
-                format!("打开搜索结果失败：{}：{error}", path.display()),
-            ),
-        }
-    }
-}
-
-impl Render for WorkspaceSearchWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _watcher_lifetime = (&self.watcher, &self.watcher_task);
-        let theme = Theme::global(cx).clone();
-        let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
-        let title = i18n.t("workspace_search_title", &[]);
-        window.set_window_title(format!("Rumark - {title}").as_str());
-        let query = self.query.clone();
-        let replacement = self.replacement.clone();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(14.0))
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                div()
-                    .text_size(px(17.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(self.root.display().to_string()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(i18n.t("workspace_search_query", &[])),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(Input::new(&query)))
-                    .child(
-                        Button::new("workspace-search-run")
-                            .label(i18n.t("workspace_search_run", &[]))
-                            .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(i18n.t("workspace_search_replacement", &[])),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(Input::new(&replacement)))
-                    .child(
-                        Button::new("workspace-search-replace-all")
-                            .label(i18n.t("workspace_search_replace_all", &[]))
-                            .on_click(cx.listener(Self::replace_all)),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(24.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(self.status.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .children(self.hits.iter().map(|hit| {
-                        let label = format!(
-                            "{}:{}  {}",
-                            hit.path
-                                .strip_prefix(&self.root)
-                                .unwrap_or(&hit.path)
-                                .display(),
-                            hit.line,
-                            hit.preview.trim()
-                        );
-                        let path = hit.path.clone();
-                        div()
-                            .id(SharedString::from(format!(
-                                "workspace-search-hit-{}-{}",
-                                path.display(),
-                                hit.line
-                            )))
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .hover(|this| this.bg(theme.border))
-                            .child(label)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_hit(path.clone(), cx)),
-                            )
-                    })),
-            )
-    }
+    let line_of = |offset: usize| line_starts.partition_point(|start| *start <= offset);
+    let target = line.max(1);
+    matches
+        .into_iter()
+        .min_by_key(|range| line_of(range.start).abs_diff(target))
 }
 
 fn search_workspace(
     root: &Path,
     query: &str,
+    options: WorkspaceSearchOptions,
     mut on_hit: impl FnMut(WorkspaceSearchHit),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<WorkspaceSearchOutcome> {
     if !fs::metadata(root)?.is_dir() {
         anyhow::bail!("workspace root is not a directory");
     }
@@ -422,20 +165,33 @@ fn search_workspace(
             continue;
         };
         for (index, line) in text.lines().enumerate() {
-            if line.contains(query) {
-                on_hit(WorkspaceSearchHit {
-                    path: path.to_path_buf(),
-                    line: index + 1,
-                    preview: line.chars().take(240).collect(),
-                });
-                count += 1;
-                if count >= 500 {
-                    return Ok(());
-                }
+            // 与查找栏共用匹配逻辑，支持不区分大小写与全词匹配；每行记一次命中。
+            let Some(range) =
+                Editor::compute_find_matches(line, query, options.match_case, options.whole_word)
+                    .into_iter()
+                    .next()
+            else {
+                continue;
+            };
+            let chars: Vec<char> = line.chars().collect();
+            let match_char = line[..range.start].chars().count();
+            let match_len = line[range.start..range.end].chars().count();
+            let start = match_char.saturating_sub(WORKSPACE_SEARCH_PREVIEW_BEFORE);
+            let end = (match_char + match_len + WORKSPACE_SEARCH_PREVIEW_AFTER).min(chars.len());
+            on_hit(WorkspaceSearchHit {
+                path: path.to_path_buf(),
+                line: index + 1,
+                preview: chars[start..end].iter().collect(),
+                match_start: match_char - start,
+                match_len,
+            });
+            count += 1;
+            if count >= WORKSPACE_SEARCH_MAX_HITS {
+                return Ok(WorkspaceSearchOutcome { truncated: true });
             }
         }
     }
-    Ok(())
+    Ok(WorkspaceSearchOutcome { truncated: false })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -478,6 +234,10 @@ pub(super) struct WorkspaceState {
     outline_initialized: bool,
     expanded: HashSet<String>,
     selected: Option<WorkspaceSelection>,
+    /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
+    pub(super) search: Option<WorkspaceSearchView>,
+    /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
+    search_query_memory: String,
     /// 用户拖拽后的侧边栏宽度（`None` 表示跟随视口自动计算）。
     pub(super) panel_width: Option<f32>,
     /// 侧边栏拖拽会话（按下时的指针横坐标与起始宽度）。
@@ -492,21 +252,310 @@ pub(super) struct WorkspacePanelResizeDrag {
 }
 
 impl Editor {
-    fn open_workspace_search(
+    /// 打开侧栏搜索视图：输入即搜，命中点击在当前窗口打开并定位。
+    pub(super) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.search.is_some() {
+            // 已经打开：只把焦点送回搜索框，别重建视图丢掉现有结果。
+            if let Some(view) = self.workspace.search.as_ref() {
+                let query = view.query.clone();
+                query.update(cx, |state, cx| {
+                    let len = state.value().len();
+                    state.set_selected_range(0..len, cx);
+                    state.focus(window, cx);
+                });
+            }
+            return;
+        }
+        // 根目录由文件树同步维护；没有根目录（未关联文件）时搜索无从谈起。
+        let Some(_root) = self.workspace.root.clone() else {
+            return;
+        };
+        let remembered = self.workspace.search_query_memory.clone();
+        let query = cx.new(|cx| {
+            let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .default_value(remembered.as_str())
+                .placeholder(i18n.t("workspace_search_query_placeholder", &[]))
+        });
+        cx.subscribe(&query, Self::on_workspace_search_input)
+            .detach();
+        self.workspace.search = Some(WorkspaceSearchView {
+            query: query.clone(),
+            hits: Vec::new(),
+            status: String::new(),
+            options: WorkspaceSearchOptions::default(),
+            truncated: false,
+            searching: false,
+            generation: 0,
+            debounce_task: None,
+            search_task: None,
+        });
+        query.update(cx, |state, cx| {
+            let len = state.value().len();
+            state.set_selected_range(0..len, cx);
+            state.focus(window, cx);
+        });
+        // 回填了上次的词就立刻重搜，省掉一次回车。
+        if !remembered.trim().is_empty() {
+            self.run_workspace_search(cx);
+        }
+        cx.notify();
+    }
+
+    /// 关闭侧栏搜索视图，回到文件树（记住本次查询词供下次回填）。
+    pub(super) fn close_workspace_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.workspace.search.take() {
+            self.workspace.search_query_memory = view.query.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    /// 搜索输入框事件：回车立即搜，输入变化走防抖。
+    fn on_workspace_search_input(
         &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
+        _input: Entity<InputState>,
+        event: &InputEvent,
         cx: &mut Context<Self>,
     ) {
-        if let Some(root) = self.workspace.root.clone() {
-            WorkspaceSearchWindow::open(root, cx);
+        match event {
+            InputEvent::PressEnter { .. } => {
+                if let Some(view) = self.workspace.search.as_mut() {
+                    view.debounce_task = None;
+                }
+                self.run_workspace_search(cx);
+            }
+            InputEvent::Change => self.schedule_workspace_search(cx),
+            _ => {}
         }
+    }
+
+    /// 输入变化后延迟重搜：连续逐字输入只在停手后扫一次工作区。
+    fn schedule_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.workspace.search.as_mut() else {
+            return;
+        };
+        // drop 上一个 Task 即取消，保证只有最后一次输入会触发搜索。
+        view.debounce_task = None;
+        let weak = cx.entity().downgrade();
+        view.debounce_task = Some(cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(WORKSPACE_SEARCH_DEBOUNCE)
+                .await;
+            let _ = weak.update(cx, |this, cx| this.run_workspace_search(cx));
+        }));
+    }
+
+    /// 切换大小写 / 全词选项后立即重搜。
+    fn toggle_workspace_search_option(
+        &mut self,
+        whole_word: bool,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.workspace.search.as_mut() {
+            if whole_word {
+                view.options.whole_word = !view.options.whole_word;
+            } else {
+                view.options.match_case = !view.options.match_case;
+            }
+        }
+        self.run_workspace_search(cx);
+    }
+
+    /// 扫描工作区并把命中分批灌入侧栏结果列表。
+    fn run_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let Some(view) = self.workspace.search.as_mut() else {
+            return;
+        };
+        // 手动搜索、防抖到期与选项切换都会走到这里，收掉排队中的任务。
+        view.debounce_task = None;
+        view.search_task = None;
+        view.searching = false;
+        view.truncated = false;
+        view.generation = view.generation.wrapping_add(1);
+        let generation = view.generation;
+        let query = view.query.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            view.hits.clear();
+            view.status.clear();
+            cx.notify();
+            return;
+        }
+        let options = view.options;
+        view.hits.clear();
+        view.status = cx
+            .global::<crate::i18n::I18nManager>()
+            .snapshot()
+            .t("workspace_searching", &[]);
+        view.searching = true;
+        let (batch_sender, mut batch_receiver) = futures::channel::mpsc::unbounded();
+        let scan_task = cx.background_executor().spawn(async move {
+            let mut batch = Vec::new();
+            let mut last_batch = Instant::now();
+            let result = search_workspace(&root, &query, options, |hit| {
+                batch.push(hit);
+                if batch.len() >= 50 || last_batch.elapsed() >= Duration::from_millis(50) {
+                    let _ = batch_sender
+                        .unbounded_send(WorkspaceSearchMessage::Batch(std::mem::take(&mut batch)));
+                    last_batch = Instant::now();
+                }
+            })
+            .map_err(|error| error.to_string());
+            if !batch.is_empty() {
+                let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Batch(batch));
+            }
+            let _ = batch_sender.unbounded_send(WorkspaceSearchMessage::Finished(result));
+        });
+        let weak = cx.entity().downgrade();
+        view.search_task = Some(cx.spawn(async move |_this, cx| {
+            while let Some(message) = batch_receiver.next().await {
+                let is_finished = matches!(&message, WorkspaceSearchMessage::Finished(_));
+                let _ = weak.update(cx, |this, cx| {
+                    let Some(view) = this.workspace.search.as_mut() else {
+                        return;
+                    };
+                    // 查询已经换了：丢弃上一轮的批次，避免结果串台。
+                    if view.generation != generation {
+                        return;
+                    }
+                    let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
+                    match message {
+                        WorkspaceSearchMessage::Batch(batch) => view.hits.extend(batch),
+                        WorkspaceSearchMessage::Finished(Ok(outcome)) => {
+                            view.searching = false;
+                            view.truncated = outcome.truncated;
+                            let count = view.hits.len().to_string();
+                            let mut status =
+                                i18n.t("workspace_search_matches", &[("count", count.as_str())]);
+                            if view.truncated {
+                                status.push(' ');
+                                status.push_str(&i18n.t("workspace_search_truncated", &[]));
+                            }
+                            view.status = status;
+                        }
+                        WorkspaceSearchMessage::Finished(Err(error)) => {
+                            view.searching = false;
+                            view.truncated = false;
+                            let path = this
+                                .workspace
+                                .root
+                                .as_ref()
+                                .map(|root| root.display().to_string())
+                                .unwrap_or_default();
+                            view.status = i18n.t(
+                                "workspace_search_failed",
+                                &[("path", path.as_str()), ("error", error.as_str())],
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+                if is_finished {
+                    break;
+                }
+            }
+            scan_task.await;
+        }));
+        cx.notify();
+    }
+
+    /// 点击一条命中：在当前窗口打开该文档并定位到匹配（不再新开窗口）。
+    pub(super) fn open_workspace_search_hit(
+        &mut self,
+        hit: WorkspaceSearchHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((query, options)) = self
+            .workspace
+            .search
+            .as_ref()
+            .map(|view| (view.query.read(cx).value().trim().to_string(), view.options))
+        else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let reveal = PendingReveal {
+            query,
+            line: hit.line,
+            match_case: options.match_case,
+            whole_word: options.whole_word,
+        };
+        // 命中就是当前文档时不要重读磁盘：那会丢掉内存里未保存的修改。
+        let same_file = self
+            .file_path
+            .as_deref()
+            .is_some_and(|path| path == hit.path);
+        // 保留搜索结果：用户通常要顺着列表点下一条命中，收起列表等于每次重搜。
+        // 想回文件树点侧栏头部的「关闭搜索」即可。
+        self.workspace.search_query_memory = reveal.query.clone();
+        self.pending_reveal = Some(reveal);
+        if same_file {
+            self.apply_pending_reveal(cx);
+        } else {
+            self.open_workspace_file(hit.path, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 文档就绪后把待定位的匹配选中并滚动到视口（大文档载入中则等下一帧）。
+    pub(super) fn apply_pending_reveal(&mut self, cx: &mut Context<Self>) {
+        if self.document_loading || self.pending_document_load.is_some() {
+            return;
+        }
+        let Some(target) = self.pending_reveal.take() else {
+            return;
+        };
+        let source = self.serialized_document_text(cx);
+        let Some(range) = locate_source_match(
+            &source,
+            &target.query,
+            target.line,
+            target.match_case,
+            target.whole_word,
+        ) else {
+            return;
+        };
+        self.apply_selection_snapshot_in_current_mode(
+            &SelectionUndoSnapshot {
+                range,
+                reversed: false,
+            },
+            false,
+            cx,
+        );
+        // 焦点留在侧栏之外即可：选区高亮不依赖聚焦，滚动由下面的请求统一处理。
+        self.pending_focus = None;
+        self.request_active_block_scroll_into_view(cx);
+        cx.notify();
+    }
+
+    /// 统一写入两块侧栏面板的可见性。
+    ///
+    /// 面板可见性只由用户显式的开关动作决定（左侧工作区抽屉 / 右侧大纲面板）；
+    /// 树展开折叠等派生事件绝不能反向改写，否则会出现「折叠大纲却把工作区拉出来」
+    /// 「开着工作区又被大纲事件顶掉」这类互相打架的现象。
+    ///
+    /// 两块面板分居窗口左右，互不遮挡，因此允许同时打开；早先二者共用左侧同一块
+    /// 区域，才需要互斥，位置拆开后这条约束已无依据。
+    fn set_side_panels(&mut self, workspace_open: bool, outline_open: bool) {
+        self.workspace.is_open = workspace_open;
+        self.workspace.outline_panel_open = outline_open;
     }
 
     /// 开关固定在窗口右侧的大纲面板。
     pub(crate) fn toggle_outline_panel(&mut self, cx: &mut Context<Self>) {
-        self.workspace.outline_panel_open = !self.workspace.outline_panel_open;
-        self.workspace.is_open = false;
+        // 只翻转大纲自身：左侧工作区独立开关，不受影响。
+        let open = !self.workspace.outline_panel_open;
+        let workspace_open = self.workspace.is_open;
+        self.set_side_panels(workspace_open, open);
         self.pending_workspace_open = None;
         if self.workspace.outline_panel_open {
             self.sync_workspace_outline(cx);
@@ -521,13 +570,14 @@ impl Editor {
 
     /// 开关工作区抽屉（打开时同步文件树与大纲）。
     pub(crate) fn toggle_workspace_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outline_open = self.workspace.outline_panel_open;
         if self.workspace.is_open {
-            self.workspace.is_open = false;
+            self.set_side_panels(false, outline_open);
             self.pending_workspace_open = None;
         } else {
             self.dismiss_contextual_overlays(cx);
-            self.workspace.outline_panel_open = false;
-            self.workspace.is_open = true;
+            // 只开工作区：右侧大纲面板是独立开关，保持它原有的开关状态。
+            self.set_side_panels(true, outline_open);
             self.sync_workspace_models(cx);
             window.activate_window();
         }
@@ -783,6 +833,11 @@ impl Editor {
     }
 
     /// 框架大纲树事件：展开/折叠回写 `expanded`，点击/回车确认标题选中并跳转到正文。
+    ///
+    /// 这里只维护「展开集合」与「选中」这类派生状态，**不碰面板可见性**：
+    /// 可见性由状态栏按钮 / 快捷键显式控制（见 `set_side_panels`）。
+    /// 早先在折叠分支里顺手写 `outline_panel_open = true; is_open = false`，
+    /// 会让一次折叠把工作区抽屉顶掉、或让延迟送达的树事件在面板关闭后把它重新拉开。
     pub(super) fn on_outline_tree_event(
         &mut self,
         _state: Entity<TreeState>,
@@ -792,13 +847,9 @@ impl Editor {
         match event {
             TreeEvent::Expanded(id) => {
                 self.workspace.expanded.insert(id.to_string());
-                self.workspace.outline_panel_open = true;
-                self.workspace.is_open = false;
             }
             TreeEvent::Collapsed(id) => {
                 self.workspace.expanded.remove(id.as_str());
-                self.workspace.outline_panel_open = true;
-                self.workspace.is_open = false;
             }
             TreeEvent::Selected(id) | TreeEvent::Confirmed(id) => {
                 self.select_outline_node(id.to_string(), cx);
@@ -847,9 +898,16 @@ impl Editor {
 
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
     pub(super) fn workspace_effective_panel_width(&self, viewport_width: f32) -> f32 {
-        match self.workspace.panel_width {
+        let base = match self.workspace.panel_width {
             Some(width) => clamp_workspace_panel_resize_width(width),
             None => workspace_panel_width_for_viewport(viewport_width),
+        };
+        // 两块面板同屏时各自最多占一半可用宽度：用户把左侧侧栏拖到最宽后
+        // 再打开大纲，正文会被挤到零宽，必须在这里兜底。
+        if self.workspace.outline_panel_open {
+            clamp_side_panel_width_with_both(viewport_width, base)
+        } else {
+            base
         }
     }
 
@@ -957,8 +1015,28 @@ impl Editor {
             self.open_workspace_file(path, window, cx);
         }
         let d = &ThemeDimensions::DEFAULT;
-        let title = i18n.t("workspace_tab_files", &[]);
-        let body = self.render_workspace_files_tree(theme, i18n);
+        let search_open = self.workspace.search.is_some();
+        let title = if search_open {
+            i18n.t("workspace_search_open", &[])
+        } else {
+            i18n.t("workspace_tab_files", &[])
+        };
+        let body = if search_open {
+            self.render_workspace_search_view(theme, i18n, cx)
+        } else {
+            self.render_workspace_files_tree(theme, i18n)
+        };
+        // 搜索视图打开时按钮变成「关闭搜索」：侧栏内视图没有窗口标题栏，
+        // 必须给出显式的退出方式。
+        let action_button = if search_open {
+            Button::new("workspace-search-close")
+                .label(i18n.t("workspace_search_close", &[]))
+                .on_click(cx.listener(|this, _, _, cx| this.close_workspace_search(cx)))
+        } else {
+            Button::new("workspace-search-open")
+                .label(i18n.t("workspace_search_open", &[]))
+                .on_click(cx.listener(|this, _, window, cx| this.open_workspace_search(window, cx)))
+        };
 
         Some(
             div()
@@ -985,16 +1063,176 @@ impl Editor {
                                 .items_center()
                                 .justify_between()
                                 .child(div().text_color(theme.foreground).child(title))
-                                .child(
-                                    Button::new("workspace-search-open")
-                                        .label(i18n.t("workspace_search_open", &[]))
-                                        .on_click(cx.listener(Self::open_workspace_search)),
-                                ),
+                                .child(action_button),
                         ),
                 )
                 .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// 渲染侧栏搜索视图：查询框 + 选项 + 状态 + 结果列表。
+    fn render_workspace_search_view(
+        &self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(view) = self.workspace.search.as_ref() else {
+            return div().into_any_element();
+        };
+        let query = view.query.clone();
+        let case_button = if view.options.match_case {
+            Button::new("workspace-search-case")
+                .label(i18n.t("find_match_case", &[]))
+                .primary()
+        } else {
+            Button::new("workspace-search-case")
+                .label(i18n.t("find_match_case", &[]))
+                .secondary()
+        }
+        .compact()
+        .on_click(cx.listener(|this, event, window, cx| {
+            this.toggle_workspace_search_option(false, event, window, cx)
+        }));
+        let word_button = if view.options.whole_word {
+            Button::new("workspace-search-word")
+                .label(i18n.t("find_whole_word", &[]))
+                .primary()
+        } else {
+            Button::new("workspace-search-word")
+                .label(i18n.t("find_whole_word", &[]))
+                .secondary()
+        }
+        .compact()
+        .on_click(cx.listener(|this, event, window, cx| {
+            this.toggle_workspace_search_option(true, event, window, cx)
+        }));
+
+        let results: Vec<AnyElement> = if view.hits.is_empty() {
+            vec![
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("workspace_search_hint", &[]))
+                    .into_any_element(),
+            ]
+        } else {
+            view.hits
+                .iter()
+                .map(|hit| {
+                    let relative = hit
+                        .path
+                        .strip_prefix(self.workspace.root.as_deref().unwrap_or(hit.path.as_path()))
+                        .unwrap_or(&hit.path)
+                        .display()
+                        .to_string();
+                    // 长行只显示匹配附近上下文，并把命中片段单独高亮。
+                    let chars: Vec<char> = hit.preview.chars().collect();
+                    let start = hit.match_start.min(chars.len());
+                    let end = (start + hit.match_len).min(chars.len());
+                    let head: String = chars[..start].iter().collect();
+                    let matched: String = chars[start..end].iter().collect();
+                    let tail: String = chars[end..].iter().collect();
+                    let hit = hit.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "workspace-search-hit-{}-{}",
+                            hit.path.display(),
+                            hit.line
+                        )))
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .text_color(theme.accent)
+                                        .truncate()
+                                        .child(relative),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("L{}", hit.line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .child(div().text_size(px(12.0)).child(head))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_foreground)
+                                        .rounded(px(2.0))
+                                        .child(matched),
+                                )
+                                .child(div().text_size(px(12.0)).child(tail)),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_workspace_search_hit(hit.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        div()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(8.0))
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(div().flex_1().min_w(px(0.0)).child(Input::new(&query)))
+                    .child(case_button)
+                    .child(word_button),
+            )
+            .child(
+                div()
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .child(view.status.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(results),
+            )
+            .into_any_element()
     }
 
     /// 渲染独立的右侧大纲面板。
@@ -1514,6 +1752,16 @@ pub(super) fn workspace_panel_width_for_viewport(viewport_width: f32) -> f32 {
     target.clamp(WORKSPACE_MIN_WIDTH, WORKSPACE_MAX_WIDTH)
 }
 
+/// 左右两块面板同屏时的单块宽度：给正文留够 `CONTENT_MIN_WIDTH_WITH_BOTH_PANELS`，
+/// 两块面板平分剩余空间，但不低于 `SIDE_PANEL_MIN_WIDTH_WITH_BOTH`。
+pub(super) fn clamp_side_panel_width_with_both(viewport_width: f32, base: f32) -> f32 {
+    let available =
+        (viewport_width - CONTENT_MIN_WIDTH_WITH_BOTH_PANELS - WORKSPACE_RESIZE_HANDLE_WIDTH)
+            .max(0.0);
+    base.min(available / 2.0)
+        .max(SIDE_PANEL_MIN_WIDTH_WITH_BOTH)
+}
+
 /// 把用户拖拽宽度夹取到允许的手动范围内。
 pub(super) fn clamp_workspace_panel_resize_width(width: f32) -> f32 {
     width.clamp(
@@ -1701,12 +1949,14 @@ fn is_closing_fence(trimmed: &str, marker: char, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        WORKSPACE_PANEL_RESIZE_MAX_WIDTH, WORKSPACE_PANEL_RESIZE_MIN_WIDTH,
-        WORKSPACE_SCAN_MAX_DEPTH, WORKSPACE_SCAN_MAX_ENTRIES, WorkspaceSelection, WorkspaceState,
-        WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree,
+        SIDE_PANEL_MIN_WIDTH_WITH_BOTH, WORKSPACE_PANEL_RESIZE_MAX_WIDTH,
+        WORKSPACE_PANEL_RESIZE_MIN_WIDTH, WORKSPACE_SCAN_MAX_DEPTH, WORKSPACE_SCAN_MAX_ENTRIES,
+        WORKSPACE_SEARCH_MAX_HITS, WorkspaceSearchOptions, WorkspaceSelection, WorkspaceState,
+        WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
         clamp_workspace_panel_resize_width, collect_file_kinds, file_tree_item, find_outline_line,
-        load_workspace_directory, outline_tree_item, prune_outline_state, scan_workspace_dir,
-        scan_workspace_dir_at, workspace_panel_width_for_viewport,
+        load_workspace_directory, locate_source_match, outline_tree_item, prune_outline_state,
+        scan_workspace_dir, scan_workspace_dir_at, search_workspace,
+        workspace_panel_width_for_viewport,
     };
     use std::collections::{BTreeMap, HashSet};
     use std::fs;
@@ -1905,6 +2155,20 @@ mod tests {
         assert_eq!(workspace_panel_width_for_viewport(1000.0), 240.0);
         assert_eq!(workspace_panel_width_for_viewport(2000.0), 300.0);
         assert_eq!(workspace_panel_width_for_viewport(4000.0), 360.0);
+    }
+
+    /// 双面板同屏：宽窗口拖宽侧栏后不能再按原宽渲染，否则正文会被挤成零宽。
+    #[test]
+    fn side_panel_width_shrinks_when_both_panels_are_open() {
+        // 1280 宽、左侧拖到 560：单块上限 = (1280 - 360 - 8) / 2 = 456。
+        assert_eq!(clamp_side_panel_width_with_both(1280.0, 560.0), 456.0);
+        // 窗口够宽时保持用户拖出来的宽度。
+        assert_eq!(clamp_side_panel_width_with_both(2000.0, 300.0), 300.0);
+        // 极窄窗口不让面板归零，保底 140。
+        assert_eq!(
+            clamp_side_panel_width_with_both(320.0, 240.0),
+            SIDE_PANEL_MIN_WIDTH_WITH_BOTH
+        );
     }
 
     #[test]
@@ -2126,5 +2390,93 @@ mod tests {
         });
         let _ = fs::remove_dir_all(&root);
         cx.quit();
+    }
+
+    #[test]
+    fn workspace_search_highlights_match_and_respects_options() {
+        let root = std::env::temp_dir().join(format!("rumark-search-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create search root");
+        fs::write(root.join("a.md"), "# Alpha\n\nkeep ALPHA and alpha123\n")
+            .expect("write markdown");
+
+        let mut hits = Vec::new();
+        let outcome = search_workspace(&root, "alpha", WorkspaceSearchOptions::default(), |hit| {
+            hits.push(hit)
+        })
+        .expect("search workspace");
+        assert!(!outcome.truncated);
+        assert_eq!(hits.len(), 2, "每行只记一次命中");
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(hits[0].preview, "# Alpha");
+        assert_eq!(hits[0].match_start, 2);
+        assert_eq!(hits[0].match_len, 5);
+
+        let mut case_hits = Vec::new();
+        search_workspace(
+            &root,
+            "alpha",
+            WorkspaceSearchOptions {
+                match_case: true,
+                whole_word: false,
+            },
+            |hit| case_hits.push(hit),
+        )
+        .expect("case-sensitive search");
+        assert_eq!(case_hits.len(), 1, "区分大小写时只剩 alpha123");
+
+        let mut word_hits = Vec::new();
+        search_workspace(
+            &root,
+            "alpha",
+            WorkspaceSearchOptions {
+                match_case: true,
+                whole_word: true,
+            },
+            |hit| word_hits.push(hit),
+        )
+        .expect("whole-word search");
+        assert!(word_hits.is_empty(), "alpha123 不应算作全词命中");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_search_reports_truncation() {
+        let root =
+            std::env::temp_dir().join(format!("rumark-search-trunc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create search root");
+        let text = "alpha\n".repeat(WORKSPACE_SEARCH_MAX_HITS + 1);
+        fs::write(root.join("many.md"), text).expect("write markdown");
+
+        let mut count = 0usize;
+        let outcome = search_workspace(&root, "alpha", WorkspaceSearchOptions::default(), |_| {
+            count += 1
+        })
+        .expect("search workspace");
+        assert!(outcome.truncated);
+        assert_eq!(count, WORKSPACE_SEARCH_MAX_HITS);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 命中定位优先取目标行，行号漂移时退化到最近的匹配，绝不越界。
+    #[test]
+    fn locate_source_match_prefers_target_line() {
+        let source = "alpha\n\nbeta alpha\n\nwrapped\ngamma alpha tail\n";
+        let range = locate_source_match(source, "alpha", 3, false, false).expect("找到匹配");
+        assert_eq!(&source[range.clone()], "alpha");
+        assert!(
+            range.start > source.find('\n').expect("首行换行"),
+            "应落在第 3 行而不是第 1 行"
+        );
+
+        // 行号远超实际行数：取最近的匹配（末行），不 panic。
+        let last = locate_source_match(source, "alpha", 999, false, false).expect("末尾匹配");
+        assert_eq!(&source[last.clone()], "alpha");
+        assert!(last.start > range.start);
+
+        assert!(locate_source_match(source, "missing", 1, false, false).is_none());
+        assert!(locate_source_match(source, "", 1, false, false).is_none());
     }
 }

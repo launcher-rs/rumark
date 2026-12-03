@@ -1278,6 +1278,8 @@ impl Render for Editor {
     /// 渲染编辑器窗口（含菜单栏、文档列、对话框与延迟同步）。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.install_close_guard(cx, window);
+        // 工作区搜索命中打开的文档：载入完成后定位到匹配（大文档要等分批载入结束）。
+        self.apply_pending_reveal(cx);
         self.apply_pending_focus(window, cx);
         self.apply_pending_scroll_into_view(window, cx);
         if self.should_defer_large_document_refresh() {

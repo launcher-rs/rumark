@@ -329,6 +329,8 @@ impl Editor {
     pub(crate) fn cancel_drop_replace_dialog(&mut self, cx: &mut Context<Self>) {
         let restore_focus = self.drop_replace_restore_focus.take();
         self.clear_pending_drop_replace_state(cx);
+        // 用户放弃替换：搜索命中的定位目标一并作废，否则会残留到下次换文档时误跳。
+        self.pending_reveal = None;
         if let Some(focus_id) = restore_focus {
             self.pending_focus = Some(focus_id);
             self.pending_scroll_active_block_into_view = true;
@@ -593,6 +595,8 @@ impl Editor {
         self.pending_drop_replace_after_save = false;
         self.show_drop_replace_dialog = false;
         self.pending_drop_replace_path = None;
+        // 替换没有发生，搜索命中的定位目标同样作废。
+        self.pending_reveal = None;
         let restore_focus = self.drop_replace_restore_focus.take();
         if let Some(focus_id) = restore_focus {
             self.pending_focus = Some(focus_id);

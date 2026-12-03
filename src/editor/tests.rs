@@ -3724,6 +3724,217 @@ async fn workspace_status_bar_button_toggles_drawer(cx: &mut TestAppContext) {
 }
 
 #[rgpui::test]
+async fn outline_status_button_toggles_panel_independently_of_workspace(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, "# Root\n\n## Child\n\n# Next".to_string(), None)
+    });
+    redraw(cx);
+
+    // 点击状态栏最右侧的「大纲」按钮：只打开右侧大纲面板，不打开左侧工作区。
+    let outline_button = status_bar_outline_button(cx);
+    cx.simulate_click(outline_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.workspace.outline_panel_open,
+            "点击大纲按钮应打开大纲面板"
+        );
+        assert!(!editor.workspace.is_open, "打开大纲面板不应同时打开工作区");
+    });
+    assert!(
+        cx.debug_bounds("ws-tree-row-1").is_some(),
+        "首次打开应展开含子项的标题"
+    );
+
+    // 再次点击同一个「大纲」按钮（用户说的「折叠大纲」）：只关大纲，工作区必须保持关闭。
+    cx.simulate_click(outline_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.workspace.outline_panel_open,
+            "再次点击大纲按钮应关闭大纲面板"
+        );
+        assert!(!editor.workspace.is_open, "关闭大纲面板不应同时展开工作区");
+    });
+
+    // 大纲开着时点「工作区」：两块面板分居左右，可以同时打开。
+    cx.simulate_click(outline_button, rgpui::Modifiers::none());
+    redraw(cx);
+    let workspace_button = status_bar_workspace_button(cx);
+    cx.simulate_click(workspace_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.workspace.is_open, "点击工作区按钮应打开工作区");
+        assert!(
+            editor.workspace.outline_panel_open,
+            "工作区与大纲在窗口左右两侧，应能同时打开"
+        );
+    });
+    assert!(
+        cx.debug_bounds("workspace-panel").is_some()
+            && cx.debug_bounds("outline-sidebar").is_some(),
+        "双开时两块面板都应渲染"
+    );
+
+    // 关掉任一侧，另一侧保持原状。
+    cx.simulate_click(outline_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(!editor.workspace.outline_panel_open, "点大纲应只关大纲");
+        assert!(editor.workspace.is_open, "关大纲不应收起工作区");
+    });
+    cx.simulate_click(workspace_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(!editor.workspace.is_open, "点工作区应只关工作区");
+        assert!(!editor.workspace.outline_panel_open);
+    });
+}
+
+/// 大纲树的展开/折叠事件只回写折叠状态，绝不能改动面板可见性。
+#[rgpui::test]
+async fn outline_tree_events_do_not_touch_panel_visibility(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, "# Root\n\n## Child\n\n# Next".to_string(), None)
+    });
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| editor.toggle_outline_panel(cx));
+    redraw(cx);
+
+    // 折叠首个标题：面板必须继续开着，工作区必须保持关闭。
+    editor.update(cx, |editor, cx| {
+        editor.outline_tree_state.update(cx, |_state, cx| {
+            cx.emit(rgpui::tree::TreeEvent::Collapsed("outline:0".into()));
+        });
+    });
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.workspace.outline_panel_open,
+            "折叠标题不应关闭大纲面板"
+        );
+        assert!(!editor.workspace.is_open, "折叠标题不应展开工作区");
+    });
+
+    // 反过来：工作区开着时收到大纲展开事件，也不能把工作区顶掉。
+    editor.update(cx, |editor, cx| editor.toggle_outline_panel(cx));
+    redraw(cx);
+    let workspace_button = status_bar_workspace_button(cx);
+    cx.simulate_click(workspace_button, rgpui::Modifiers::none());
+    redraw(cx);
+    editor.update(cx, |editor, cx| {
+        editor.outline_tree_state.update(cx, |_state, cx| {
+            cx.emit(rgpui::tree::TreeEvent::Expanded("outline:0".into()));
+        });
+    });
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.workspace.is_open, "大纲事件不应收起工作区");
+        assert!(
+            !editor.workspace.outline_panel_open,
+            "大纲事件不应重新拉开大纲面板"
+        );
+    });
+}
+
+/// 工作区搜索改为侧栏内视图：开关不派生窗口，命中也只在当前窗口换文档。
+#[rgpui::test]
+async fn workspace_search_opens_inline_and_reveals_hit_in_place(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let dir = std::env::temp_dir().join(format!("rumark-search-inline-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let current = dir.join("current.md");
+    let target = dir.join("target.md");
+    fs::write(&current, "# Current\n\nbody\n").expect("write current");
+    fs::write(&target, "# Target\n\nneedle here\n").expect("write target");
+
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, "# Current\n\nbody\n".to_string(), Some(current.clone()))
+    });
+    redraw(cx);
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.toggle_workspace_drawer(window, cx);
+        editor.open_workspace_search(window, cx);
+        assert!(editor.workspace.search.is_some(), "应打开侧栏搜索视图");
+        let query = editor
+            .workspace
+            .search
+            .as_ref()
+            .expect("search view")
+            .query
+            .clone();
+        query.update(cx, |state, cx| state.set_value("needle", window, cx));
+        editor.open_workspace_search_hit(
+            super::workspace::WorkspaceSearchHit {
+                path: target.clone(),
+                line: 3,
+                preview: "needle here".to_string(),
+                match_start: 0,
+                match_len: 6,
+            },
+            window,
+            cx,
+        );
+    });
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            editor.workspace.search.is_some(),
+            "命中打开后应保留搜索结果，方便接着点下一条"
+        );
+        assert_eq!(
+            editor.file_path.as_deref(),
+            Some(target.as_path()),
+            "命中应在当前窗口换文档，而不是新开窗口"
+        );
+        assert!(
+            editor.pending_reveal.is_none(),
+            "定位请求应在文档就绪后被消费"
+        );
+        let revealed = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .any(|visible| visible.entity.read(cx).editor_selection_range.is_some());
+        assert!(revealed, "匹配块应带上高亮选区");
+    });
+
+    // 再开一次搜索并关闭：侧栏应回到文件树，不残留视图。
+    editor.update_in(cx, |editor, window, cx| {
+        editor.open_workspace_search(window, cx);
+        assert!(editor.workspace.search.is_some());
+        editor.close_workspace_search(cx);
+        assert!(editor.workspace.search.is_none(), "关闭后应回到文件树");
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 状态栏最右侧「大纲」按钮的点击坐标（右侧条目组的最末项）。
+fn status_bar_outline_button(cx: &mut rgpui::VisualTestContext) -> rgpui::Point<rgpui::Pixels> {
+    cx.update(|window, _cx| {
+        rgpui::point(
+            window.viewport_size().width - rgpui::px(24.0),
+            window.viewport_size().height - rgpui::px(12.0),
+        )
+    })
+}
+
+/// 状态栏左侧「工作区」按钮的点击坐标。
+fn status_bar_workspace_button(cx: &mut rgpui::VisualTestContext) -> rgpui::Point<rgpui::Pixels> {
+    cx.update(|window, _cx| {
+        rgpui::point(
+            rgpui::px(30.0),
+            window.viewport_size().height - rgpui::px(12.0),
+        )
+    })
+}
+
+#[rgpui::test]
 async fn workspace_shortcut_toggles_in_both_editor_modes(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
     let (editor, cx) =

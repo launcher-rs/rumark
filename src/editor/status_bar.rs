@@ -12,7 +12,39 @@ use super::Editor;
 use crate::config::preferences::StatusBarPreferences;
 use crate::i18n::I18nSnapshot;
 
+/// 状态栏条带高度（与框架 `StatusBar` 的固定高度一致）。
+const STATUS_BAR_HEIGHT: f32 = 28.0;
+/// 判定点击是否落在条带内时允许的向上余量（吸收圆角与像素取整）。
+const STATUS_BAR_CLICK_SLOP: f32 = 6.0;
+
 impl Editor {
+    /// 状态栏条目是否应该响应该次点击。
+    ///
+    /// 框架的命中框 id 每帧从 0 重新计数（`Window` 的 `next_hitbox_id`），只保证
+    /// 帧内唯一；而 `on_click` 回调捕获的命中框可能来自另一帧。展开/收起面板会
+    /// 改变绘制顺序与命中框数量，同一个 id 就可能落到别的元素上——实测点在大纲
+    /// 面板里 (930, 102)/(930, 110) 会分别触发「大纲」「工作区」条目，进而出现
+    /// 「收起大纲却打开了工作区」。状态栏是窗口最底部的一条固定区域，这里用点击
+    /// 位置做兜底校验：不在条带内的点击一律忽略。
+    fn status_bar_click_in_bounds(event: &ClickEvent, window: &Window) -> bool {
+        let height = window.viewport_size().height;
+        match event {
+            ClickEvent::Mouse(click) => {
+                Self::pointer_within_status_bar(click.up.position.y, height)
+            }
+            ClickEvent::Keyboard(click) => {
+                Self::pointer_within_status_bar(click.bounds.center().y, height)
+            }
+            // 触摸事件不带窗口坐标，保持原有行为。
+            ClickEvent::Touch(_) => true,
+        }
+    }
+
+    /// 判定某个纵向坐标是否落在状态栏条带内（纯函数，便于单测）。
+    fn pointer_within_status_bar(y: Pixels, viewport_height: Pixels) -> bool {
+        y >= viewport_height - px(STATUS_BAR_HEIGHT + STATUS_BAR_CLICK_SLOP)
+    }
+
     /// 状态栏是否启用（偏好门控）。
     pub(super) fn status_bar_enabled(&self, cx: &App) -> bool {
         self.status_bar_preferences(cx).enabled
@@ -44,7 +76,12 @@ impl Editor {
             left_items.push(
                 StatusBarItem::new(i18n.t("status_files", &[]))
                     .id("sidebar-toggle")
-                    .on_click(move |_, window, cx| {
+                    // 高亮当前确实是哪块面板在显示，避免用户分不清点的是「工作区」还是「大纲」。
+                    .active(self.workspace.is_open)
+                    .on_click(move |event, window, cx| {
+                        if !Self::status_bar_click_in_bounds(event, window) {
+                            return;
+                        }
                         if let Some(editor) = editor.upgrade() {
                             editor.update(cx, |editor, cx| {
                                 editor.toggle_workspace_drawer(window, cx);
@@ -121,8 +158,11 @@ impl Editor {
         right_items.push(
             StatusBarItem::new(i18n.t("status_outline", &[]))
                 .id("outline-toggle")
-                .on_click(move |_, window, cx| {
-                    window.prevent_default();
+                .active(self.workspace.outline_panel_open)
+                .on_click(move |event, window, cx| {
+                    if !Self::status_bar_click_in_bounds(event, window) {
+                        return;
+                    }
                     if let Some(editor) = outline_editor.upgrade() {
                         editor.update(cx, |editor, cx| editor.toggle_outline_panel(cx));
                     }
@@ -516,5 +556,21 @@ mod tests {
             assert_eq!(take_total_word_count_runs(), 0, "选区变化不应重算全文字数");
         });
         cx.quit();
+    }
+
+    /// 状态栏条目只接受落在底部条带内的点击。
+    ///
+    /// 回归背景：框架命中框 id 每帧从 0 重排，面板开关改变绘制顺序后，点在大纲面板
+    /// 区域 (930, 102)/(930, 110) 会被误派发到状态栏条目，导致「收起大纲却打开工作区」。
+    #[test]
+    fn status_bar_strip_rejects_clicks_outside_it() {
+        let height = rgpui::px(720.0);
+        // 条带内：状态栏中心、条带上边缘。
+        assert!(Editor::pointer_within_status_bar(rgpui::px(706.0), height));
+        assert!(Editor::pointer_within_status_bar(rgpui::px(688.0), height));
+        // 条带外：大纲面板与正文区域的点击必须被忽略。
+        assert!(!Editor::pointer_within_status_bar(rgpui::px(102.0), height));
+        assert!(!Editor::pointer_within_status_bar(rgpui::px(110.0), height));
+        assert!(!Editor::pointer_within_status_bar(rgpui::px(660.0), height));
     }
 }

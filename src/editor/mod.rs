@@ -164,6 +164,8 @@ pub struct Editor {
     outline_tree_state: Entity<TreeState>,
     /// 框架文件树点击文件的延迟打开（事件无 `Window`，在渲染侧消费）。
     pending_workspace_open: Option<PathBuf>,
+    /// 从工作区搜索结果打开文档后要定位到的匹配（文档就绪后在渲染侧消费）。
+    pending_reveal: Option<PendingReveal>,
     context_menu: Option<ContextMenuState>,
     /// 标题栏当前展开的菜单下标（同一时刻只允许一个）。
     titlebar_menu_open: Option<usize>,
@@ -219,6 +221,19 @@ pub struct Editor {
     status_stats_cache: RefCell<Option<status_bar::StatusStats>>,
     /// 本窗口的图片缓存：成功结果按 LRU 限量，失败结果到期后自动重试。
     image_cache: Entity<image_cache::BoundedImageCache>,
+}
+
+/// 从工作区搜索结果打开文档后要定位的匹配。
+///
+/// 只记录查询词与命中行号，等文档真正就绪后再按当前源码重算匹配区间：
+/// 原始文件与规范化后的文档行号可能有微小差异，重算比直接搬运字节偏移可靠。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingReveal {
+    query: String,
+    /// 原始文件中的 1 基行号。
+    line: usize,
+    match_case: bool,
+    whole_word: bool,
 }
 
 /// 表格块与某个单元格编辑器之间的运行时绑定。
@@ -429,6 +444,7 @@ impl Editor {
             file_tree_state: file_tree_state.clone(),
             outline_tree_state: outline_tree_state.clone(),
             pending_workspace_open: None,
+            pending_reveal: None,
             context_menu: None,
             titlebar_menu_open: None,
             titlebar_menu_popup: None,

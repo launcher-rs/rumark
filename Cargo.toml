@@ -32,7 +32,6 @@ pulldown-cmark = "0.13"
 cssparser = "0.37"
 directories = "6"
 ignore = "0.4"
-notify = "8.2"
 ratex-layout = "0.1.9"
 ratex-parser = "0.1.9"
 ratex-svg = { version = "0.1.9", features = ["embed-fonts", "standalone"] }

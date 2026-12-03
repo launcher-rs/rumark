@@ -946,11 +946,6 @@ fn build_menus(
             .collect::<Vec<_>>();
         items.push(MenuItem::separator());
         items.push(MenuItem::action(
-            i18n_manager.t("menu_help_notifications", &[]),
-            ShowNotifications,
-        ));
-        items.push(MenuItem::separator());
-        items.push(MenuItem::action(
             i18n_manager.t("menu_file_recent_clear", &[]),
             ClearRecentFiles,
         ));
@@ -1375,7 +1370,7 @@ mod tests {
     use super::{applescript_string_literal, build_menus, shorten_recent_menu_label};
     use crate::components::{
         AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, NoRecentFiles,
-        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout,
+        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout, ShowNotifications,
     };
     use crate::i18n::I18nManager;
     use crate::theme::{THEME_ID_DARK, THEME_ID_LIGHT};
@@ -1830,7 +1825,7 @@ mod tests {
         );
         let help_items = &menus[HELP_MENU_INDEX].items;
 
-        assert_eq!(help_items.len(), 2);
+        assert_eq!(help_items.len(), 3);
         match &help_items[0] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<CheckForUpdates>());
@@ -1838,6 +1833,12 @@ mod tests {
             _ => panic!("expected check updates action item"),
         }
         match &help_items[1] {
+            MenuItem::Action { action, .. } => {
+                assert!(action.as_any().is::<ShowNotifications>());
+            }
+            _ => panic!("expected notifications action item"),
+        }
+        match &help_items[2] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ShowAbout>());
             }
