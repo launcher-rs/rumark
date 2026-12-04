@@ -222,6 +222,7 @@
   "message_history_copy": "复制全部",
   "message_history_clear": "清空",
   "message_history_empty": "暂无消息",
+  "message_history_save_failed": "历史记录未能写入磁盘，本次消息在退出后可能丢失",
   "dialog_open_link_title": "打开链接？",
   "dialog_open_link_open": "打开",
   "dialog_open_link_cancel": "取消",

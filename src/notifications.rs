@@ -1,6 +1,7 @@
 //! 应用级诊断消息记录与只读历史窗口。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,9 @@ use crate::i18n::I18nManager;
 use crate::theme::ThemeDimensions;
 
 const MAX_ENTRIES: usize = 1000;
+
+/// 历史写盘是否失败过；写盘成功后清除，历史窗口据此提示用户。
+static PERSIST_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,12 +73,50 @@ fn load_history(store: &mut HistoryStore) {
 
 fn persist_history(store: &HistoryStore) {
     let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
+        PERSIST_FAILED.store(true, Ordering::Relaxed);
         return;
     };
     let Ok(contents) = serde_json::to_string(&store.entries) else {
+        PERSIST_FAILED.store(true, Ordering::Relaxed);
         return;
     };
-    let _ = crate::atomic_file::write_text(&dirs.notifications_file(), &contents);
+    match crate::atomic_file::write_text(&dirs.notifications_file(), &contents) {
+        Ok(()) => PERSIST_FAILED.store(false, Ordering::Relaxed),
+        Err(_) => PERSIST_FAILED.store(true, Ordering::Relaxed),
+    }
+}
+
+/// 把 Unix 秒格式化成完整 UTC 日期时间，避免隔天回看时分不清消息属于哪天。
+fn format_utc_timestamp(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    // 以 1970-01-01 为第 0 天换算公历日期（Howard Hinnant 的 civil_from_days）。
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        seconds / 3_600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// 列表只展示月日与时分秒；旧记录本身只有时分秒，原样返回以保持兼容。
+fn display_timestamp(timestamp: &str) -> &str {
+    if timestamp.len() >= 19 && timestamp.as_bytes().get(4) == Some(&b'-') {
+        timestamp.get(5..).unwrap_or(timestamp)
+    } else {
+        timestamp
+    }
 }
 
 /// 记录带时间戳的应用诊断消息，并保留有限数量的最近记录。
@@ -83,12 +125,7 @@ pub(crate) fn record(level: Level, message: impl Into<String>) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let timestamp = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
-    );
+    let timestamp = format_utc_timestamp(seconds);
     let mut store = history_store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -219,6 +256,16 @@ impl Render for NotificationsWindow {
                             ),
                     ),
             )
+            .when(PERSIST_FAILED.load(Ordering::Relaxed), |this| {
+                this.child(
+                    div()
+                        .px(px(ThemeDimensions::DEFAULT.dialog_padding))
+                        .pt(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.warning)
+                        .child(i18n.t("message_history_save_failed", &[])),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -244,7 +291,7 @@ impl Render for NotificationsWindow {
                                 div()
                                     .flex_shrink_0()
                                     .text_color(theme.muted_foreground)
-                                    .child(entry.timestamp),
+                                    .child(display_timestamp(&entry.timestamp).to_owned()),
                             )
                             .child(
                                 div()
@@ -274,4 +321,22 @@ impl Render for NotificationsWindow {
 
 fn entries_is_empty() -> bool {
     snapshot().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    // 显式导入：父模块的 `use rgpui::*` 会把 rgpui 的 `test` 宏带进来遮蔽内置 `#[test]`。
+    use super::{display_timestamp, format_utc_timestamp};
+
+    #[test]
+    fn formats_full_utc_timestamp() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc_timestamp(1_000_000_000), "2001-09-09 01:46:40");
+    }
+
+    #[test]
+    fn display_timestamp_keeps_legacy_time_only() {
+        assert_eq!(display_timestamp("12:34:56"), "12:34:56");
+        assert_eq!(display_timestamp("2026-12-04 12:34:56"), "12-04 12:34:56");
+    }
 }

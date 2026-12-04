@@ -5927,7 +5927,7 @@ dependencies = [
 
 [[package]]
 name = "rumark"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "adot-tree-sitter-toml",
  "anyhow",

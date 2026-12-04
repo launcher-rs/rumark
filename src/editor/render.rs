@@ -1412,39 +1412,12 @@ impl Render for Editor {
             self.row_stride_cache.retain(|id, _| live.contains(id));
         }
 
-        if structural_change {
-            self.scroll_anchor_row = self
-                .scroll_anchor_entity
-                .and_then(|anchor| row_first_ids.iter().position(|id| *id == anchor))
-                .unwrap_or(0);
-        }
-        let anchor_row = self.scroll_anchor_row.min(self.row_stride_index.len());
-        self.scroll_anchor_entity = row_first_ids.get(anchor_row).copied();
-        let mut anchor_y = self.row_stride_index.prefix_height(anchor_row);
-        let local_scroll_y = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-        if local_scroll_y > 8_000_000.0 {
-            let target_y = anchor_y + f64::from(local_scroll_y - 2_000_000.0);
-            let next_anchor = self.row_stride_index.prefix_partition(target_y, true);
-            if next_anchor > anchor_row {
-                let next_y = self.row_stride_index.prefix_height(next_anchor);
-                let shift = (next_y - anchor_y) as f32;
-                let mut offset = self.scroll_handle.offset();
-                offset.y += px(shift);
-                self.scroll_handle.set_offset(offset);
-                self.scroll_anchor_row = next_anchor;
-                self.scroll_anchor_entity = row_first_ids.get(next_anchor).copied();
-                anchor_y = next_y;
-                cx.notify();
-            }
-        }
-        let local_scroll_y = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
         let render_window = Self::rendered_window_indexed(
             &self.row_stride_index,
-            local_scroll_y,
+            current_scroll_y,
             viewport_height,
             OVERDRAW_PX,
             focus_row,
-            anchor_y,
         );
 
         let island = render_window.focus_island;

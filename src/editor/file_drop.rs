@@ -587,7 +587,12 @@ impl Editor {
         };
 
         self.clear_pending_drop_replace_state(cx);
-        self.replace_document_from_path(&drop_path, cx)
+        let result = self.replace_document_from_path(&drop_path, cx);
+        if result.is_err() {
+            // 替换失败意味着目标文档没有换过去，作废搜索命中定位请求。
+            self.pending_reveal = None;
+        }
+        result
     }
 
     /// 中止保存后替换流程并恢复焦点。
@@ -619,13 +624,15 @@ impl Editor {
         }
     }
 
-    /// 弹出拖放文件打开失败的提示框。
+    /// 弹出拖放文件打开失败的提示框，并作废可能残留的搜索定位请求。
     fn show_drop_open_failed_prompt(
-        &self,
+        &mut self,
         detail: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 打开失败意味着目标文档没有换过去，之前的搜索命中定位必须作废。
+        self.pending_reveal = None;
         let i18n = cx.global::<I18nManager>().snapshot();
         let ok = i18n.t("dialog_ok", &[]);
         let title = i18n.t("message_open_failed", &[]);

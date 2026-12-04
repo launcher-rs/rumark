@@ -3951,6 +3951,54 @@ async fn workspace_search_opens_inline_and_reveals_hit_in_place(cx: &mut TestApp
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 回归：目标文档尚未打开时，不能拿旧查询在当前文档上误定位。
+#[rgpui::test]
+async fn workspace_reveal_waits_for_target_document(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let dir = std::env::temp_dir().join(format!("rumark-reveal-path-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let current = dir.join("current.md");
+    let target = dir.join("target.md");
+    fs::write(&current, "# Current\n\nneedle here\n").expect("write current");
+    fs::write(&target, "# Target\n\nneedle here\n").expect("write target");
+
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(
+            cx,
+            "# Current\n\nneedle here\n".to_string(),
+            Some(current.clone()),
+        )
+    });
+    redraw(cx);
+
+    editor.update_in(cx, |editor, _, cx| {
+        editor.pending_reveal = Some(super::PendingReveal {
+            path: target,
+            query: "needle".to_string(),
+            line: 3,
+            match_case: false,
+            whole_word: false,
+        });
+        cx.notify();
+    });
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            editor.pending_reveal.is_some(),
+            "目标文档未打开时应保留定位请求，等它就绪"
+        );
+        let revealed = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .any(|visible| visible.entity.read(cx).editor_selection_range.is_some());
+        assert!(!revealed, "目标未打开时不应在当前文档误定位");
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// 回归：文件树行必须可点，点击后在当前窗口换成目标文档。
 #[rgpui::test]
 async fn workspace_file_tree_click_switches_document(cx: &mut TestAppContext) {

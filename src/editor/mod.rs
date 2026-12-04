@@ -134,9 +134,6 @@ pub struct Editor {
     row_stride_cache: HashMap<EntityId, f32>,
     /// 行高前缀索引，滚动帧只更新新测量行并对数查询窗口边界。
     row_stride_index: window_layout::StrideIndex,
-    /// 长文档滚动内容的逻辑锚点行，避免滚动句柄偏移长期处于大数值区间。
-    scroll_anchor_row: usize,
-    scroll_anchor_entity: Option<EntityId>,
     /// 可复用的渲染行计划；滚动帧不再逐块读取元数据重新分组。
     render_rows_cache: Option<Arc<render::RenderRowsCache>>,
     /// 缓存占用高度时的内容列宽。行在列宽变化时会重排，因此丢弃异宽条目。
@@ -186,9 +183,6 @@ pub struct Editor {
     scrollbar_hovered: bool,
     scrollbar_visible_until: Instant,
     scrollbar_fade_task: Option<Task<()>>,
-    /// 当前平滑滚动动画；新的滚轮输入会重定向目标并重启插值。
-    scroll_animation_task: Option<Task<()>>,
-    scroll_animation_target: Option<Pixels>,
     /// 挂起的滚动进入视口重试完成后短暂强制重绘（目标块尚无实测
     /// 边界时），让滚动在下一帧落定，而不必等光标闪烁。
     scroll_recheck_task: Option<Task<()>>,
@@ -224,8 +218,11 @@ pub struct Editor {
 ///
 /// 只记录查询词与命中行号，等文档真正就绪后再按当前源码重算匹配区间：
 /// 原始文件与规范化后的文档行号可能有微小差异，重算比直接搬运字节偏移可靠。
+/// 命中路径用于确认当前文档就是目标，打开失败时不能拿旧查询在别的文档上误定位。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingReveal {
+    /// 命中所在的文档路径。
+    path: PathBuf,
     query: String,
     /// 原始文件中的 1 基行号。
     line: usize,
@@ -421,8 +418,6 @@ impl Editor {
             prev_render_tree_revision: None,
             row_stride_cache: HashMap::new(),
             row_stride_index: window_layout::StrideIndex::default(),
-            scroll_anchor_row: 0,
-            scroll_anchor_entity: None,
             render_rows_cache: None,
             row_stride_width: None,
             prev_mounted_run: None,
@@ -456,8 +451,6 @@ impl Editor {
             scrollbar_hovered: false,
             scrollbar_visible_until: Instant::now(),
             scrollbar_fade_task: None,
-            scroll_animation_task: None,
-            scroll_animation_target: None,
             scroll_recheck_task: None,
             scrollbar_drag: None,
             undo_history: Vec::new(),

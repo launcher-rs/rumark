@@ -238,6 +238,7 @@
   "message_history_copy": "Copy All",
   "message_history_clear": "Clear",
   "message_history_empty": "No messages",
+  "message_history_save_failed": "Could not save history to disk; recent messages may be lost on exit",
   "dialog_open_link_title": "Open link?",
   "dialog_open_link_open": "Open",
   "dialog_open_link_cancel": "Cancel",

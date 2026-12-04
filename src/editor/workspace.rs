@@ -492,6 +492,7 @@ impl Editor {
             return;
         }
         let reveal = PendingReveal {
+            path: hit.path.clone(),
             query,
             line: hit.line,
             match_case: options.match_case,
@@ -517,6 +518,15 @@ impl Editor {
     /// 文档就绪后把待定位的匹配选中并滚动到视口（大文档载入中则等下一帧）。
     pub(super) fn apply_pending_reveal(&mut self, cx: &mut Context<Self>) {
         if self.document_loading || self.pending_document_load.is_some() {
+            return;
+        }
+        // 目标文档尚未就绪（替换确认框还开着、异步载入未完成）：保留请求等下一帧，
+        // 否则会拿旧查询在当前文档上误定位。
+        if self
+            .pending_reveal
+            .as_ref()
+            .is_some_and(|target| self.file_path.as_deref() != Some(target.path.as_path()))
+        {
             return;
         }
         let Some(target) = self.pending_reveal.take() else {
