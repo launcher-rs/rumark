@@ -342,20 +342,9 @@ impl EditorSettings {
             &custom_mirrors,
             use_mirrors,
         );
-        match read_app_preferences() {
-            Ok(mut preferences) => {
-                preferences.table_headers_visible = table_headers_visible;
-                if let Err(err) = save_app_preferences(&preferences) {
-                    crate::notifications::record(
-                        crate::notifications::Level::Error,
-                        format!("保存表格表头偏好失败：{err}"),
-                    );
-                }
-            }
-            Err(err) => crate::notifications::record(
-                crate::notifications::Level::Error,
-                format!("读取表格表头偏好失败：{err}"),
-            ),
+        if let Ok(mut preferences) = read_app_preferences() {
+            preferences.table_headers_visible = table_headers_visible;
+            let _ = save_app_preferences(&preferences);
         }
     }
 
@@ -391,20 +380,9 @@ impl EditorSettings {
             &mirrors,
             Self::use_mirrors(cx),
         );
-        match read_app_preferences() {
-            Ok(mut preferences) => {
-                preferences.custom_mirrors = mirrors;
-                if let Err(err) = save_app_preferences(&preferences) {
-                    crate::notifications::record(
-                        crate::notifications::Level::Error,
-                        format!("保存自定义更新镜像失败：{err}"),
-                    );
-                }
-            }
-            Err(err) => crate::notifications::record(
-                crate::notifications::Level::Error,
-                format!("读取自定义更新镜像失败：{err}"),
-            ),
+        if let Ok(mut preferences) = read_app_preferences() {
+            preferences.custom_mirrors = mirrors;
+            let _ = save_app_preferences(&preferences);
         }
     }
 
@@ -2656,16 +2634,7 @@ fn open_preferences_window_with_state(
 
 /// 打开偏好设置窗口。
 pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesWindow> {
-    let preferences = match read_app_preferences() {
-        Ok(preferences) => preferences,
-        Err(err) => {
-            crate::notifications::record(
-                crate::notifications::Level::Error,
-                format!("读取应用偏好失败：{err}"),
-            );
-            AppPreferences::default()
-        }
-    };
+    let preferences = read_app_preferences().unwrap_or_default();
     let theme_options = crate::theme::available_theme_catalog(cx);
     open_preferences_window_with_state(cx, preferences, theme_options)
 }

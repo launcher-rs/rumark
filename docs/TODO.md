@@ -21,9 +21,9 @@
 - **已修复** 工作区文件树「点开一个文件后再也点不动」：真因在 rgpui —— `HitboxId` 每帧从 0 递增、只保证帧内唯一，而 `reuse_prepaint` 把上一帧子树原样搬进新帧时既不重新分配、也不推进计数器，新元素于是重新发出复用行占用的旧编号；`hit_test` 只按编号认人，表现为「树看得见、鼠标是文本光标、点击无反应」。框架侧已修（编号改为元素 id 路径哈希 + 同路径出现序号，见 rgpui dev `fix: 命中框编号改由元素 id 路径派生`），全量 967 项单测通过。rumark 侧文件树仍保留自渲染（`flatten_file_tree` + `render_workspace_file_row`）：少一层子视图复用、行为更可控，改动不回退。
 - **坑位知识** rgpui 1.8.5 的命中框 id 是帧内编号（绘制顺序一变即错位），任何「点了别处却触发了这里」的怪现象优先怀疑跨帧 id 错配。**1.8.6 起已根治**（含 crates.io 版本）：`HitboxId` 改由元素 id 路径哈希派生，跨帧/跨复用稳定；本仓已升级到 1.8.6，仍在 1.8.5 的分支/环境排查时先确认依赖来源。
 - **已修复** 工作区文件搜索体验：输入即搜（200ms 防抖、回车立即搜），大小写 / 全词选项可切换，命中片段高亮、文件与行号分列、长行截取上下文、500 条截断提示；单测覆盖匹配选项、预览定位与截断。
-- **已新增** 帮助菜单消息历史窗口（分级、时间戳、复制、清空、跨启动保留）、工作区跨文件搜索（ignore 遍历、50ms/50 条批量刷新）；滚轮缓动与超长文档锚点局部坐标按反馈回退，滚轮恢复即时滚动。
+- **已新增** 工作区跨文件搜索（ignore 遍历、50ms/50 条批量刷新）；滚轮缓动与超长文档锚点局部坐标按反馈回退，滚轮恢复即时滚动。
 - **已修复** 工作区搜索命中打开失败后残留的定位请求：待定位状态带上目标路径并在消费前校验，打开失败统一清理，不再拿旧查询在别的文档上误定位；单测覆盖目标未就绪时保留请求且不误高亮。
-- **已修复** 消息历史只存时分秒、隔天回看分不清日期：改存完整 UTC 日期时间，列表显示月日与时分秒、复制保留完整值；写盘失败改为在历史窗口提示而非静默吞错，补格式化与旧格式兼容单测。
+- **已移除** 帮助菜单「消息历史」窗口及其诊断记录、落盘与 i18n 入口：运行错误仍直接弹窗提示，不再写本机 `messages.json`；菜单/动作/单测同步清理，相关 2 项单测随之删除。
 - **决定不做** 导出首行缩进：Markdown 正文无首行缩进，导出与预览保持一致。
 - **保持现状** 远程图片仍尝试下载并内嵌，失败回退替代文本；样张里 `example.com` 的测试图不可达，显示占位属预期。
 
@@ -49,7 +49,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1084 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1082 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 git diff --check -- 'src/*.rs' 'AGENTS.md'    # 期望无输出
 ```
@@ -82,4 +82,4 @@ git diff --check -- 'src/*.rs' 'AGENTS.md'    # 期望无输出
 
 - `AGENTS.md`：项目约定、构建/验证顺序、结构与平台注意事项。
 - `docs/render-sample.md`：手动渲染回归样本。
-- 本轮改动涉及的核心文件：`src/editor/events.rs`、`src/editor/mod.rs`、`src/editor/render.rs`、`src/editor/window_layout.rs`、`src/editor/workspace.rs`、`src/editor/file_drop.rs`、`src/notifications.rs`、`src/i18n/zh-CN.json`、`src/i18n/en-US.json`。
+- 本轮改动涉及的核心文件：`src/app_menu.rs`、`src/components/actions.rs`、`src/config/mod.rs`、`src/config/preferences.rs`、`src/editor/events.rs`、`src/editor/image_menu.rs`、`src/i18n/mod.rs`、`src/i18n/zh-CN.json`、`src/i18n/en-US.json`、`src/main.rs`、`src/net/mod.rs`、`src/theme/mod.rs`、`src/update.rs`；删除 `src/notifications.rs`。

@@ -70,11 +70,6 @@ impl RumarkConfigDirs {
         self.root.join(".history")
     }
 
-    /// 返回诊断消息历史文件路径。
-    pub(crate) fn notifications_file(&self) -> PathBuf {
-        self.root.join("messages.json")
-    }
-
     /// 返回应用配置文件路径。
     pub(crate) fn app_config_file(&self) -> PathBuf {
         self.root.join("config.toml")

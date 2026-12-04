@@ -30,12 +30,8 @@ const IMAGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleW
 
 /// 安装全局 HTTP 客户端供图片加载使用。
 pub(crate) fn install_http_client(cx: &mut App) {
-    match HttpTransportClient::new(IMAGE_USER_AGENT) {
-        Ok(client) => cx.set_http_client(Arc::new(client)),
-        Err(error) => crate::notifications::record(
-            crate::notifications::Level::Error,
-            format!("安装图片加载 HTTP 客户端失败：{error}"),
-        ),
+    if let Ok(client) = HttpTransportClient::new(IMAGE_USER_AGENT) {
+        cx.set_http_client(Arc::new(client));
     }
 }
 

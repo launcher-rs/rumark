@@ -63,7 +63,6 @@ actions!(
         QuitApplication,
         CloseWindow,
         ShowAbout,
-        ShowNotifications,
         CheckForUpdates,
         InstallCliTool,
         UninstallCliTool,

@@ -12,7 +12,7 @@ use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
     CopyMarkdown, ExportDocx, ExportHtml, ExportPdf, InstallCliTool, NewWindow, NoRecentFiles,
     OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs,
-    SelectLanguage, SelectTheme, ShowAbout, ShowNotifications, ToggleWorkspace, UninstallCliTool,
+    SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -140,8 +140,6 @@ pub(crate) fn open_file_in_new_window(cx: &mut App, path: &Path) -> anyhow::Resu
 }
 
 /// 把文档读取失败提示到指定窗口。
-///
-/// 写入消息历史后再弹窗，确保 release 版 Windows 下诊断仍可回看。
 pub(crate) fn show_read_failure_prompt(
     window: Option<AnyWindowHandle>,
     path: &Path,
@@ -151,10 +149,6 @@ pub(crate) fn show_read_failure_prompt(
     let i18n = cx.global::<I18nManager>().snapshot();
     let title = i18n.t("message_open_failed", &[]);
     let detail = read_error_detail(err, path, &i18n);
-    crate::notifications::record(
-        crate::notifications::Level::Error,
-        format!("{title}: {detail}"),
-    );
     show_window_prompt(window, &title, &detail, cx);
 }
 
@@ -218,11 +212,7 @@ pub(crate) fn open_file_preferring_blank_window(
 
 /// 记录最近文件并刷新菜单与窗口。
 fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
-    if let Err(err) = record_recent_file(path) {
-        crate::notifications::record(
-            crate::notifications::Level::Error,
-            format!("更新最近文件历史失败：{err}"),
-        );
+    if record_recent_file(path).is_err() {
         return;
     }
     install_menus(cx);
@@ -231,11 +221,7 @@ fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
 
 /// 清空最近文件历史并刷新菜单与窗口。
 fn clear_recent_files_and_refresh(cx: &mut App) {
-    if let Err(err) = clear_recent_files() {
-        crate::notifications::record(
-            crate::notifications::Level::Error,
-            format!("清除最近文件历史失败：{err}"),
-        );
+    if clear_recent_files().is_err() {
         return;
     }
     install_menus(cx);
@@ -484,10 +470,6 @@ fn show_window_prompt_with_level(
     cx: &mut App,
 ) {
     let Some(window) = window else {
-        crate::notifications::record(
-            crate::notifications::Level::Error,
-            format!("{title}: {detail}"),
-        );
         return;
     };
     let ok = cx.global::<I18nManager>().snapshot().t("dialog_ok", &[]);
@@ -549,16 +531,7 @@ fn check_updates_on_active_editor(cx: &mut App) {
 
 /// 读取供菜单展示的最近文件列表。
 fn recent_files_for_menu() -> Vec<PathBuf> {
-    match read_recent_files() {
-        Ok(paths) => paths,
-        Err(err) => {
-            crate::notifications::record(
-                crate::notifications::Level::Warn,
-                format!("读取最近文件历史失败：{err}"),
-            );
-            Vec::new()
-        }
-    }
+    read_recent_files().unwrap_or_default()
 }
 
 /// 最近文件菜单项的最大标签字符数（按 Unicode 标量计）；超长路径的中间部分用省略号代替。
@@ -599,12 +572,7 @@ fn open_recent_file_with_error_window(
     error_window: Option<AnyWindowHandle>,
 ) {
     if !path.is_file() {
-        if let Err(err) = remove_recent_file(&path) {
-            crate::notifications::record(
-                crate::notifications::Level::Warn,
-                format!("删除失效的最近文件记录失败：{err}"),
-            );
-        }
+        let _ = remove_recent_file(&path);
         install_menus(cx);
         cx.refresh_windows();
         let detail = cx.global::<I18nManager>().snapshot().t(
@@ -856,8 +824,6 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         }
     } else if action.as_any().is::<ShowAbout>() {
         show_about_dialog_on_active_editor(cx);
-    } else if action.as_any().is::<ShowNotifications>() {
-        crate::notifications::open(cx);
     } else if action.as_any().is::<CheckForUpdates>() {
         check_updates_on_active_editor(cx);
     } else if action.as_any().is::<InstallCliTool>() {
@@ -1084,10 +1050,6 @@ fn build_menus(
         MenuItem::action(
             i18n_manager.t("menu_help_check_updates", &[]),
             CheckForUpdates,
-        ),
-        MenuItem::action(
-            i18n_manager.t("menu_help_notifications", &[]),
-            ShowNotifications,
         ),
         MenuItem::action(i18n_manager.t("menu_help_about", &[]), ShowAbout),
     ];
@@ -1345,9 +1307,6 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAbout, cx| {
         dispatch_menu_action(&ShowAbout, cx);
     });
-    cx.on_action(|_: &ShowNotifications, cx| {
-        dispatch_menu_action(&ShowNotifications, cx);
-    });
     cx.on_action(|_: &CheckForUpdates, cx| {
         dispatch_menu_action(&CheckForUpdates, cx);
     });
@@ -1370,7 +1329,7 @@ mod tests {
     use super::{applescript_string_literal, build_menus, shorten_recent_menu_label};
     use crate::components::{
         AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, NoRecentFiles,
-        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout, ShowNotifications,
+        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout,
     };
     use crate::i18n::I18nManager;
     use crate::theme::{THEME_ID_DARK, THEME_ID_LIGHT};
@@ -1825,7 +1784,7 @@ mod tests {
         );
         let help_items = &menus[HELP_MENU_INDEX].items;
 
-        assert_eq!(help_items.len(), 3);
+        assert_eq!(help_items.len(), 2);
         match &help_items[0] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<CheckForUpdates>());
@@ -1833,12 +1792,6 @@ mod tests {
             _ => panic!("expected check updates action item"),
         }
         match &help_items[1] {
-            MenuItem::Action { action, .. } => {
-                assert!(action.as_any().is::<ShowNotifications>());
-            }
-            _ => panic!("expected notifications action item"),
-        }
-        match &help_items[2] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ShowAbout>());
             }

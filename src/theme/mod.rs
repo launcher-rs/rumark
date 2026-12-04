@@ -133,22 +133,10 @@ fn load_persisted_theme_configs_from_dirs(cx: &mut App, dirs: &RumarkConfigDirs)
         .collect();
     files.sort();
     for path in files {
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(err) => {
-                crate::notifications::record(
-                    crate::notifications::Level::Warn,
-                    format!("跳过自定义主题配置 '{}': {err}", path.display()),
-                );
-                continue;
-            }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
         };
-        if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(&content) {
-            crate::notifications::record(
-                crate::notifications::Level::Warn,
-                format!("跳过自定义主题配置 '{}': {err}", path.display()),
-            );
-        }
+        let _ = ThemeRegistry::global_mut(cx).load_themes_from_str(&content);
     }
 }
 

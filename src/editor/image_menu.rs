@@ -668,11 +668,6 @@ impl Editor {
                 })
                 .detach();
             });
-        } else {
-            crate::notifications::record(
-                crate::notifications::Level::Error,
-                format!("{title}: {err}"),
-            );
         }
     }
 }

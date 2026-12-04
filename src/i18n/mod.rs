@@ -77,13 +77,8 @@ impl I18nManager {
     /// 把指定界面语言安装到全局状态。
     pub fn init_with_language_id(cx: &mut App, language_id: &str) {
         let mut manager = Self::new_with_language_id(LANG_EN_US_ID);
-        if let Ok(dirs) = RumarkConfigDirs::from_system()
-            && let Err(err) = manager.load_custom_languages_from_dirs(&dirs)
-        {
-            crate::notifications::record(
-                crate::notifications::Level::Warn,
-                format!("加载自定义语言失败：{err}"),
-            );
+        if let Ok(dirs) = RumarkConfigDirs::from_system() {
+            let _ = manager.load_custom_languages_from_dirs(&dirs);
         }
         let _ = manager.set_language_by_id(language_id);
         cx.set_global(manager);
@@ -188,14 +183,11 @@ impl I18nManager {
         let mut loaded = Vec::new();
         for entry in std::fs::read_dir(&languages_dir)? {
             let path = entry?.path();
-            if path.is_file() {
-                match read_json_or_jsonc(&path).and_then(custom_language_pack_from_value) {
-                    Ok((id, name, strings, _)) => loaded.push((id, name, strings)),
-                    Err(err) => crate::notifications::record(
-                        crate::notifications::Level::Warn,
-                        format!("跳过自定义语言配置 '{}': {err}", path.display()),
-                    ),
-                }
+            if path.is_file()
+                && let Ok((id, name, strings, _)) =
+                    read_json_or_jsonc(&path).and_then(custom_language_pack_from_value)
+            {
+                loaded.push((id, name, strings));
             }
         }
         loaded.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));

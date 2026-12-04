@@ -78,13 +78,7 @@ where
     for config in &configs {
         match job(config) {
             Ok(value) => return Ok(value),
-            Err(error) => {
-                crate::notifications::record(
-                    crate::notifications::Level::Warn,
-                    format!("更新通道失败，正在尝试下一个：{error}"),
-                );
-                last_error = Some(error);
-            }
+            Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow!("没有可用的更新通道")))
