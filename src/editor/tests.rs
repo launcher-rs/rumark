@@ -3840,6 +3840,43 @@ async fn outline_tree_events_do_not_touch_panel_visibility(cx: &mut TestAppConte
     });
 }
 
+/// 回归：大纲用框架 Tree 承载。点完一行后文档会重绘、树既可能被 retained 复用，
+/// 也可能与新元素同帧插入；若命中框编号在两者之间撞号，第二次点击就会落到别的
+/// 元素上，选中项不再变化。这个用例覆盖「同屏 + 连续点击」这一真实路径。
+#[rgpui::test]
+async fn outline_rows_stay_clickable_after_rerender(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, "# Root\n\n## Child\n\n# Next".to_string(), None)
+    });
+    redraw(cx);
+    editor.update(cx, |editor, cx| editor.toggle_outline_panel(cx));
+    redraw(cx);
+
+    // 行 0 = Root（首次打开自动展开），行 1 = Child，行 2 = Next。
+    let child = cx.debug_bounds("ws-outline-row-1").expect("Child 行应可见");
+    cx.simulate_click(child.center(), rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(
+            editor.workspace.selected_outline_id(),
+            Some("outline:2"),
+            "点击大纲行应选中对应标题"
+        );
+    });
+
+    let next = cx.debug_bounds("ws-outline-row-2").expect("Next 行应可见");
+    cx.simulate_click(next.center(), rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(
+            editor.workspace.selected_outline_id(),
+            Some("outline:4"),
+            "重绘后第二次点击大纲行仍应生效"
+        );
+    });
+}
+
 /// 工作区搜索改为侧栏内视图：开关不派生窗口，命中也只在当前窗口换文档。
 #[rgpui::test]
 async fn workspace_search_opens_inline_and_reveals_hit_in_place(cx: &mut TestAppContext) {

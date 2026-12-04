@@ -242,6 +242,17 @@ pub(super) struct WorkspaceState {
     pub(super) resize_drag: Option<WorkspacePanelResizeDrag>,
 }
 
+#[cfg(test)]
+impl WorkspaceState {
+    /// 当前选中的大纲节点标识（形如 `outline:12`），供回归测试断言。
+    pub(super) fn selected_outline_id(&self) -> Option<&str> {
+        match self.selected.as_ref() {
+            Some(WorkspaceSelection::Outline(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// 侧边栏宽度拖拽会话。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct WorkspacePanelResizeDrag {
