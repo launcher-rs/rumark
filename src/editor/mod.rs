@@ -158,12 +158,9 @@ pub struct Editor {
     pending_drop_replace_after_save: bool,
     drop_replace_restore_focus: Option<EntityId>,
     workspace: WorkspaceState,
-    /// 工作区文件树 tab 的框架树状态（文件列表渲染与交互由此承载）。
-    file_tree_state: Entity<TreeState>,
     /// 工作区大纲 tab 的框架树状态（标题树渲染与交互由此承载）。
+    /// 文件树不用框架树（命中框 id 帧内唯一会导致点击错位），改为自己摊平渲染。
     outline_tree_state: Entity<TreeState>,
-    /// 框架文件树点击文件的延迟打开（事件无 `Window`，在渲染侧消费）。
-    pending_workspace_open: Option<PathBuf>,
     /// 从工作区搜索结果打开文档后要定位到的匹配（文档就绪后在渲染侧消费）。
     pending_reveal: Option<PendingReveal>,
     context_menu: Option<ContextMenuState>,
@@ -397,7 +394,6 @@ impl Editor {
             roots.push(Self::new_block(cx, BlockRecord::paragraph(String::new())));
         }
 
-        let file_tree_state = cx.new(|cx| TreeState::new(cx));
         let outline_tree_state = cx.new(|cx| TreeState::new(cx));
         let image_cache = cx.new(|_cx| image_cache::BoundedImageCache::new());
 
@@ -441,9 +437,7 @@ impl Editor {
             pending_drop_replace_after_save: false,
             drop_replace_restore_focus: None,
             workspace: WorkspaceState::default(),
-            file_tree_state: file_tree_state.clone(),
             outline_tree_state: outline_tree_state.clone(),
-            pending_workspace_open: None,
             pending_reveal: None,
             context_menu: None,
             titlebar_menu_open: None,
@@ -486,8 +480,6 @@ impl Editor {
         };
         editor.rebuild_table_runtimes(cx);
         editor.rebuild_image_runtimes(cx);
-        cx.subscribe(&file_tree_state, Self::on_workspace_tree_event)
-            .detach();
         cx.subscribe(&outline_tree_state, Self::on_outline_tree_event)
             .detach();
         // 文档以 Mermaid 图开头时先展示图表预览，避免启动后自动进入源码编辑态。

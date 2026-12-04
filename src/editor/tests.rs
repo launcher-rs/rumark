@@ -3743,7 +3743,7 @@ async fn outline_status_button_toggles_panel_independently_of_workspace(cx: &mut
         assert!(!editor.workspace.is_open, "打开大纲面板不应同时打开工作区");
     });
     assert!(
-        cx.debug_bounds("ws-tree-row-1").is_some(),
+        cx.debug_bounds("ws-outline-row-1").is_some(),
         "首次打开应展开含子项的标题"
     );
 
@@ -3910,6 +3910,56 @@ async fn workspace_search_opens_inline_and_reveals_hit_in_place(cx: &mut TestApp
         assert!(editor.workspace.search.is_some());
         editor.close_workspace_search(cx);
         assert!(editor.workspace.search.is_none(), "关闭后应回到文件树");
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 回归：文件树行必须可点，点击后在当前窗口换成目标文档。
+#[rgpui::test]
+async fn workspace_file_tree_click_switches_document(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let dir = std::env::temp_dir().join(format!("rumark-tree-click-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let first = dir.join("a.md");
+    let second = dir.join("b.md");
+    fs::write(&first, "# A\n").expect("write a");
+    fs::write(&second, "# B\n").expect("write b");
+
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, "# A\n".to_string(), Some(first.clone()))
+    });
+    redraw(cx);
+    editor.update_in(cx, |editor, window, cx| {
+        editor.toggle_workspace_drawer(window, cx)
+    });
+    redraw(cx);
+
+    // 两块面板同屏时（两棵树同时渲染）也必须能点：这是用户实际遇到的场景。
+    editor.update_in(cx, |editor, _, cx| editor.toggle_outline_panel(cx));
+    redraw(cx);
+
+    // 行 0 是根目录，行 1、行 2 依次是 a.md、b.md。
+    let row = cx.debug_bounds("ws-tree-row-2").expect("b.md 行应可见");
+    cx.simulate_click(row.center(), rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(
+            editor.file_path.as_deref(),
+            Some(second.as_path()),
+            "点击文件树应在当前窗口打开该文件"
+        );
+    });
+
+    // 再点回 a.md：确认同屏状态下连续点击都生效（回归用例的核心）。
+    let row = cx.debug_bounds("ws-tree-row-1").expect("a.md 行应可见");
+    cx.simulate_click(row.center(), rgpui::Modifiers::none());
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(
+            editor.file_path.as_deref(),
+            Some(first.as_path()),
+            "连续点击文件树都应切换文档"
+        );
     });
     let _ = fs::remove_dir_all(&dir);
 }

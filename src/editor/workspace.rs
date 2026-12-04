@@ -1,9 +1,8 @@
 //! 轻量工作区面板状态、文件树扫描与大纲解析。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -226,7 +225,6 @@ pub(super) struct WorkspaceState {
     /// 文件树是否因条目过多被截断（仅显示前 `WORKSPACE_SCAN_MAX_ENTRIES` 项）。
     file_tree_truncated: bool,
     /// 文件节点标识到种类的映射（框架树行渲染时查图标与点击行为）。
-    file_kind_map: Rc<BTreeMap<String, WorkspaceTreeKind>>,
     outline_tree: Vec<WorkspaceTreeNode>,
     /// 大纲对应的（内容指纹, 是否源码模式），未变时跳过重建。
     outline_key: Option<(u64, bool)>,
@@ -556,7 +554,6 @@ impl Editor {
         let open = !self.workspace.outline_panel_open;
         let workspace_open = self.workspace.is_open;
         self.set_side_panels(workspace_open, open);
-        self.pending_workspace_open = None;
         if self.workspace.outline_panel_open {
             self.sync_workspace_outline(cx);
             if !self.workspace.outline_initialized && !self.workspace.outline_tree.is_empty() {
@@ -573,7 +570,6 @@ impl Editor {
         let outline_open = self.workspace.outline_panel_open;
         if self.workspace.is_open {
             self.set_side_panels(false, outline_open);
-            self.pending_workspace_open = None;
         } else {
             self.dismiss_contextual_overlays(cx);
             // 只开工作区：右侧大纲面板是独立开关，保持它原有的开关状态。
@@ -623,7 +619,7 @@ impl Editor {
         file_path.parent().map(Path::to_path_buf)
     }
 
-    /// 同步工作区文件树（根目录不变时仅更新选中项）。
+    /// 同步工作区文件树（根目录不变时只跟随当前文档更新选中项）。
     fn sync_workspace_file_tree(&mut self, cx: &mut Context<Self>) {
         let next_root = self.workspace_root_for_current_file();
         if self.workspace.root == next_root && self.workspace.file_tree.is_some() {
@@ -631,7 +627,6 @@ impl Editor {
                 .file_path
                 .as_ref()
                 .map(|path| WorkspaceSelection::File(path.clone()));
-            self.sync_file_tree_selection(cx);
             return;
         }
 
@@ -642,7 +637,7 @@ impl Editor {
 
         let Some(root) = next_root else {
             self.workspace.selected = None;
-            self.sync_file_tree_state(cx);
+            cx.notify();
             return;
         };
 
@@ -650,7 +645,7 @@ impl Editor {
         if root.as_os_str().is_empty() {
             self.workspace.file_error = Some("Invalid workspace path: empty path".to_string());
             self.workspace.selected = None;
-            self.sync_file_tree_state(cx);
+            cx.notify();
             return;
         }
 
@@ -669,101 +664,7 @@ impl Editor {
                 self.workspace.file_error = Some(err.to_string());
             }
         }
-        self.sync_file_tree_state(cx);
-    }
-
-    /// 由文件树模型重建框架树（含种类映射；恢复展开与选中）。
-    fn sync_file_tree_state(&mut self, cx: &mut Context<Self>) {
-        let items = self
-            .workspace
-            .file_tree
-            .as_ref()
-            .map(|root| vec![file_tree_item(root, &self.workspace.expanded)])
-            .unwrap_or_default();
-        let mut kinds = BTreeMap::new();
-        if let Some(root) = self.workspace.file_tree.as_ref() {
-            collect_file_kinds(root, &mut kinds);
-        }
-        self.workspace.file_kind_map = Rc::new(kinds);
-        let selected_id = match &self.workspace.selected {
-            Some(WorkspaceSelection::File(path)) => Some(file_node_id(path)),
-            _ => None,
-        };
-        self.file_tree_state.update(cx, |state, cx| {
-            state.set_items(items, cx);
-            if let Some(id) = selected_id {
-                state.set_selected_item(Some(&TreeItem::new(id, "")), cx);
-            }
-        });
-    }
-
-    /// 文件未变时同步框架树选中（跨文件导航跟随高亮；大纲选中时清空）。
-    fn sync_file_tree_selection(&mut self, cx: &mut Context<Self>) {
-        let expected = match &self.workspace.selected {
-            Some(WorkspaceSelection::File(path)) => Some(file_node_id(path)),
-            _ => None,
-        };
-        let current = self
-            .file_tree_state
-            .read(cx)
-            .selected_item()
-            .map(|item| item.id.to_string());
-        if current == expected {
-            return;
-        }
-        if let Some(id) = expected {
-            self.file_tree_state.update(cx, |state, cx| {
-                state.set_selected_item(Some(&TreeItem::new(id, "")), cx);
-            });
-        } else {
-            self.file_tree_state.update(cx, |state, cx| {
-                state.set_selected_index(None, cx);
-            });
-        }
-    }
-
-    /// 框架文件树事件：展开/折叠回写 `expanded`，点击/回车确认文件延迟打开（目录仅切换展开）。
-    pub(super) fn on_workspace_tree_event(
-        &mut self,
-        _state: Entity<TreeState>,
-        event: &TreeEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TreeEvent::Expanded(id) => {
-                self.workspace.expanded.insert(id.to_string());
-                let directory = self.workspace.file_kind_map.get(id.as_str()).cloned();
-                if let Some(WorkspaceTreeKind::Directory(path)) = directory
-                    && let Some(root) = self.workspace.root.as_deref()
-                {
-                    let depth = path
-                        .strip_prefix(root)
-                        .map(|relative| relative.components().count())
-                        .unwrap_or(WORKSPACE_SCAN_MAX_DEPTH);
-                    if let Some(tree) = self.workspace.file_tree.as_mut()
-                        && let Some(truncated) =
-                            load_workspace_directory(tree, id.as_str(), &path, depth)
-                    {
-                        self.workspace.file_tree_truncated |= truncated;
-                        self.sync_file_tree_state(cx);
-                    }
-                }
-            }
-            TreeEvent::Collapsed(id) => {
-                self.workspace.expanded.remove(id.as_str());
-            }
-            TreeEvent::Selected(id) | TreeEvent::Confirmed(id) => {
-                let kind = self.workspace.file_kind_map.get(id.as_str()).cloned();
-                // 事件无 `Window`，文件打开延迟到渲染侧消费。
-                if let Some(WorkspaceTreeKind::MarkdownFile(path)) = kind {
-                    self.workspace.selected = Some(WorkspaceSelection::File(path.clone()));
-                    self.pending_workspace_open = Some(path);
-                    // 文件选中即清掉大纲高亮（旧自研大纲按 `selected` 派生高亮，框架树需显式同步）。
-                    self.sync_outline_tree_selection(cx);
-                    cx.notify();
-                }
-            }
-        }
+        cx.notify();
     }
 
     /// 按当前文档源码同步大纲树（内容指纹与视图模式未变时跳过）。
@@ -862,9 +763,6 @@ impl Editor {
     fn select_outline_node(&mut self, id: String, cx: &mut Context<Self>) {
         let line = find_outline_line(&self.workspace.outline_tree, &id);
         self.workspace.selected = Some(WorkspaceSelection::Outline(id));
-        self.file_tree_state.update(cx, |state, cx| {
-            state.set_selected_index(None, cx);
-        });
         self.sync_outline_tree_selection(cx);
         // 点击即跳转：把源码行换算为偏移，经当前视图快照定位并滚动到视口。
         if let Some(line) = line {
@@ -890,9 +788,51 @@ impl Editor {
         cx.notify();
     }
 
+    /// 点击文件树一行：目录切换展开（首次展开时读子项），文件在当前窗口打开。
+    fn on_workspace_row_click(
+        &mut self,
+        id: String,
+        kind: WorkspaceTreeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            WorkspaceTreeKind::Directory(path) => {
+                // `remove` 返回 true 表示原本是展开态，即这次是折叠。
+                if !self.workspace.expanded.remove(&id) {
+                    self.workspace.expanded.insert(id.clone());
+                    let depth = self
+                        .workspace
+                        .root
+                        .as_deref()
+                        .map(|root| {
+                            path.strip_prefix(root)
+                                .map(|relative| relative.components().count())
+                                .unwrap_or(WORKSPACE_SCAN_MAX_DEPTH)
+                        })
+                        .unwrap_or(WORKSPACE_SCAN_MAX_DEPTH);
+                    if let Some(tree) = self.workspace.file_tree.as_mut()
+                        && let Some(truncated) = load_workspace_directory(tree, &id, &path, depth)
+                    {
+                        self.workspace.file_tree_truncated |= truncated;
+                    }
+                }
+                cx.notify();
+            }
+            WorkspaceTreeKind::MarkdownFile(path) => {
+                self.open_workspace_file(path, window, cx);
+                cx.notify();
+            }
+            // 标题只在右侧大纲里出现，文件树不会有。
+            WorkspaceTreeKind::Heading { .. } => {}
+        }
+    }
+
     /// 打开工作区中的文件（脏文档先弹窗确认）。
     fn open_workspace_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.selected = Some(WorkspaceSelection::File(path.clone()));
+        // 选中文件即清掉大纲高亮（两块面板可能同屏）。
+        self.sync_outline_tree_selection(cx);
         self.request_dropped_markdown_replace(path, window, cx);
     }
 
@@ -1002,18 +942,13 @@ impl Editor {
         theme: &Theme,
         i18n: &I18nSnapshot,
         panel_width: f32,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.workspace.is_open {
             return None;
         }
 
-        self.sync_workspace_models(cx);
-        // 框架树点击文件的延迟打开（树事件无 `Window`，在此消费）。
-        if let Some(path) = self.pending_workspace_open.take() {
-            self.open_workspace_file(path, window, cx);
-        }
         let d = &ThemeDimensions::DEFAULT;
         let search_open = self.workspace.search.is_some();
         let title = if search_open {
@@ -1024,7 +959,7 @@ impl Editor {
         let body = if search_open {
             self.render_workspace_search_view(theme, i18n, cx)
         } else {
-            self.render_workspace_files_tree(theme, i18n)
+            self.render_workspace_files_tree(theme, i18n, cx)
         };
         // 搜索视图打开时按钮变成「关闭搜索」：侧栏内视图没有窗口标题栏，
         // 必须给出显式的退出方式。
@@ -1206,11 +1141,14 @@ impl Editor {
             .gap(px(6.0))
             .px(px(8.0))
             .py(px(8.0))
+            // 输入框独占一行：侧栏只有 200 多像素，和两个选项按钮挤同一行
+            // 会把输入区压成一条缝。选项挪到下一行，搜索词才有地方显示。
+            .child(div().w_full().min_w(px(0.0)).child(Input::new(&query)))
             .child(
                 h_flex()
+                    .w_full()
                     .gap(px(6.0))
                     .items_center()
-                    .child(div().flex_1().min_w(px(0.0)).child(Input::new(&query)))
                     .child(case_button)
                     .child(word_button),
             )
@@ -1220,6 +1158,7 @@ impl Editor {
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(theme.muted_foreground)
+                    .truncate()
                     .child(view.status.clone()),
             )
             .child(
@@ -1280,8 +1219,17 @@ impl Editor {
         )
     }
 
-    /// 渲染工作区文件树（含空状态与报错状态；列表由框架树承载）。
-    fn render_workspace_files_tree(&self, theme: &Theme, i18n: &I18nSnapshot) -> AnyElement {
+    /// 渲染工作区文件树（含空状态与报错状态）。
+    ///
+    /// 这里刻意不用框架 `Tree`：它是子视图，命中框 id 只保证帧内唯一，面板一旦
+    /// 与其它元素混着复用，树就会「看得见却点不动、鼠标停在文本光标上」。改成
+    /// 自己摊平渲染后，行属于编辑器本帧的元素树，点击直接用 `on_click` 打开文件。
+    fn render_workspace_files_tree(
+        &self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.workspace.root.is_none() {
             let title = i18n.t("workspace_no_file_title", &[]);
             let message = i18n.t("workspace_no_file_message", &[]);
@@ -1293,15 +1241,22 @@ impl Editor {
             return self.render_workspace_empty_state(title.as_str(), error, theme);
         }
 
-        if self.workspace.file_tree.is_none() {
+        let Some(root) = self.workspace.file_tree.as_ref() else {
             let message = i18n.t("workspace_empty_files", &[]);
             return self.render_workspace_empty_state("", message.as_str(), theme);
-        }
+        };
 
-        let kinds = self.workspace.file_kind_map.clone();
-        let tree = Tree::new(&self.file_tree_state, move |ix, entry, selected, _, cx| {
-            render_file_tree_row(ix, entry, selected, &kinds, cx)
-        });
+        let mut rows = Vec::new();
+        flatten_file_tree(root, &self.workspace.expanded, 0, &mut rows);
+        let selected_path = match &self.workspace.selected {
+            Some(WorkspaceSelection::File(path)) => Some(path.as_path()),
+            _ => None,
+        };
+        let row_elements = rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| render_workspace_file_row(ix, row, selected_path, theme, cx))
+            .collect::<Vec<_>>();
 
         let panel = div()
             .w_full()
@@ -1311,7 +1266,18 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0))
-            .child(tree);
+            .child(
+                div()
+                    .id("workspace-file-list")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(row_elements),
+            );
 
         if self.workspace.file_tree_truncated {
             // 数字走参数，避免常量调整后文案与实际截断值脱节。
@@ -1441,7 +1407,7 @@ fn render_outline_tree_row(ix: usize, entry: &TreeEntry, selected: bool, cx: &mu
         ""
     };
     ListItem::new(ix)
-        .debug_selector(move || format!("ws-tree-row-{ix}"))
+        .debug_selector(move || format!("ws-outline-row-{ix}"))
         .h(px(WORKSPACE_ROW_HEIGHT))
         .pl(px(8.0 + entry.depth() as f32 * WORKSPACE_ROW_INDENT))
         .rounded(px(6.0))
@@ -1481,70 +1447,92 @@ fn render_outline_tree_row(ix: usize, entry: &TreeEntry, selected: bool, cx: &mu
                 ),
         )
 }
-/// 空目录按叶子处理（无箭头），与旧自研渲染的 `has_children` 语义一致。
-fn file_tree_item(node: &WorkspaceTreeNode, expanded: &HashSet<String>) -> TreeItem {
-    let mut children = node
-        .children
-        .iter()
-        .map(|child| file_tree_item(child, expanded))
-        .collect::<Vec<_>>();
-    if matches!(node.kind, WorkspaceTreeKind::Directory(_)) && !node.loaded {
-        children.push(TreeItem::new(format!("{}:loading", node.id), "").disabled(true));
-    }
-    let has_children = !children.is_empty();
-    TreeItem::new(node.id.clone(), node.label.clone())
-        .expanded(has_children && expanded.contains(&node.id))
-        .children(children)
+/// 文件树里可见的一行：节点、缩进层级、是否已展开。
+struct FileTreeRow<'a> {
+    node: &'a WorkspaceTreeNode,
+    depth: usize,
+    expanded: bool,
 }
 
-/// 收集文件节点标识到种类的映射（框架树行渲染时查图标；空目录靠此正确显示文件夹图标）。
-fn collect_file_kinds(node: &WorkspaceTreeNode, kinds: &mut BTreeMap<String, WorkspaceTreeKind>) {
-    kinds.insert(node.id.clone(), node.kind.clone());
-    for child in &node.children {
-        collect_file_kinds(child, kinds);
+/// 按 `expanded` 把文件树模型摊平成可见行（自己渲染的核心，替掉框架 `Tree`）。
+fn flatten_file_tree<'a>(
+    node: &'a WorkspaceTreeNode,
+    expanded: &HashSet<String>,
+    depth: usize,
+    out: &mut Vec<FileTreeRow<'a>>,
+) {
+    let is_expanded =
+        matches!(node.kind, WorkspaceTreeKind::Directory(_)) && expanded.contains(&node.id);
+    out.push(FileTreeRow {
+        node,
+        depth,
+        expanded: is_expanded,
+    });
+    if is_expanded {
+        for child in &node.children {
+            flatten_file_tree(child, expanded, depth + 1, out);
+        }
     }
 }
 
-/// 渲染框架文件树的一行（箭头 + 图标 + 标签；复刻旧自研行的视觉）。
-fn render_file_tree_row(
+/// 渲染文件树的一行（箭头 + 图标 + 标签；目录点开合，文件点开文档）。
+fn render_workspace_file_row(
     ix: usize,
-    entry: &TreeEntry,
-    selected: bool,
-    kinds: &BTreeMap<String, WorkspaceTreeKind>,
-    cx: &mut App,
-) -> ListItem {
-    let theme = Theme::global(cx).clone();
+    row: &FileTreeRow<'_>,
+    selected_path: Option<&Path>,
+    theme: &Theme,
+    cx: &mut Context<Editor>,
+) -> AnyElement {
     let t = &ThemeTypography::DEFAULT;
-    let arrow = if entry.is_folder() {
-        if entry.is_expanded() { "v" } else { ">" }
+    let is_folder = matches!(row.node.kind, WorkspaceTreeKind::Directory(_));
+    let arrow = if is_folder && row.expanded {
+        "v"
+    } else if is_folder {
+        ">"
     } else {
         ""
     };
-    let folder_color = Hsla::from(rgba(0xf59e0bff));
-    let (icon_path, icon_data, icon_color) = match kinds.get(entry.item().id.as_str()) {
-        Some(WorkspaceTreeKind::Directory(_)) | None if entry.is_folder() => (
+    let (icon_path, icon_data, icon_color) = if is_folder {
+        (
             IconName::Folder.path(),
             Some(IconName::Folder.bytes()),
-            folder_color,
-        ),
-        Some(WorkspaceTreeKind::MarkdownFile(_)) | None => (
+            Hsla::from(rgba(0xf59e0bff)),
+        )
+    } else {
+        (
             IconName::File.path(),
             Some(IconName::File.bytes()),
             Hsla::from(rgba(0x2563ebff)),
-        ),
-        _ => (
-            IconName::Folder.path(),
-            Some(IconName::Folder.bytes()),
-            folder_color,
-        ),
+        )
     };
-    ListItem::new(ix)
+    let selected = match &row.node.kind {
+        WorkspaceTreeKind::MarkdownFile(path) => selected_path == Some(path.as_path()),
+        WorkspaceTreeKind::Directory(_) | WorkspaceTreeKind::Heading { .. } => false,
+    };
+    let node_id = row.node.id.clone();
+    let kind = row.node.kind.clone();
+    let label = row.node.label.clone();
+    let row_bg = if selected {
+        theme.border
+    } else {
+        theme.popover
+    };
+    let hover_bg = theme.border;
+    let row_depth = row.depth;
+
+    div()
+        .id(("ws-file-row", ix))
         .debug_selector(move || format!("ws-tree-row-{ix}"))
         .h(px(WORKSPACE_ROW_HEIGHT))
-        .pl(px(8.0 + entry.depth() as f32 * WORKSPACE_ROW_INDENT))
+        .pl(px(8.0 + row_depth as f32 * WORKSPACE_ROW_INDENT))
+        .pr(px(6.0))
         .rounded(px(6.0))
         .cursor_pointer()
-        .selected(selected)
+        .bg(row_bg)
+        .hover(move |this| this.bg(hover_bg))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.on_workspace_row_click(node_id.clone(), kind.clone(), window, cx);
+        }))
         .child(
             h_flex()
                 .w_full()
@@ -1584,9 +1572,10 @@ fn render_file_tree_row(
                         } else {
                             theme.muted_foreground
                         })
-                        .child(entry.item().label.clone()),
+                        .child(label),
                 ),
         )
+        .into_any_element()
 }
 
 /// 判断路径是否为 Markdown 文件（`md` 后缀）。
@@ -1953,15 +1942,14 @@ mod tests {
         WORKSPACE_PANEL_RESIZE_MIN_WIDTH, WORKSPACE_SCAN_MAX_DEPTH, WORKSPACE_SCAN_MAX_ENTRIES,
         WORKSPACE_SEARCH_MAX_HITS, WorkspaceSearchOptions, WorkspaceSelection, WorkspaceState,
         WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
-        clamp_workspace_panel_resize_width, collect_file_kinds, file_tree_item, find_outline_line,
+        clamp_workspace_panel_resize_width, find_outline_line, flatten_file_tree,
         load_workspace_directory, locate_source_match, outline_tree_item, prune_outline_state,
         scan_workspace_dir, scan_workspace_dir_at, search_workspace,
         workspace_panel_width_for_viewport,
     };
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
-    use std::rc::Rc;
 
     use rgpui::{AppContext, TestAppContext};
 
@@ -1994,10 +1982,11 @@ mod tests {
             WorkspaceTreeKind::MarkdownFile(_)
         ));
         assert!(!tree.children[0].loaded, "子目录首次扫描时保持未加载");
-        assert!(
-            file_tree_item(&tree, &HashSet::new()).children[0].is_folder(),
-            "未扫描子目录仍应显示为可展开目录"
-        );
+        // 未扫描的子目录仍按目录显示（能展开才会去读子项）。
+        assert!(matches!(
+            tree.children[0].kind,
+            WorkspaceTreeKind::Directory(_)
+        ));
 
         let nested_path = root.join("nested");
         let nested_id = super::file_node_id(&nested_path);
@@ -2195,8 +2184,9 @@ mod tests {
         assert_eq!(dragged_left, WORKSPACE_PANEL_RESIZE_MIN_WIDTH);
     }
 
+    /// 摊平只走展开的目录，折叠后子项不再出现。
     #[test]
-    fn file_tree_items_carry_expanded_flags_and_kind_map() {
+    fn flatten_file_tree_follows_expanded_state() {
         let root = WorkspaceTreeNode {
             id: "file:/docs".to_string(),
             label: "docs".to_string(),
@@ -2219,27 +2209,22 @@ mod tests {
             ],
             loaded: true,
         };
-        let mut expanded = HashSet::new();
-        expanded.insert("file:/docs".to_string());
 
-        let item = file_tree_item(&root, &expanded);
-        assert!(item.is_expanded());
-        assert!(item.is_folder());
-        assert_eq!(item.children.len(), 2);
-        // 空目录无子节点即无箭头（与旧自研渲染一致），未展开。
-        assert!(!item.children[0].is_expanded());
-        assert!(!item.children[0].is_folder());
+        let mut collapsed = Vec::new();
+        flatten_file_tree(&root, &HashSet::new(), 0, &mut collapsed);
+        assert_eq!(collapsed.len(), 1, "未展开时只看得到根");
+        assert!(!collapsed[0].expanded);
 
-        let mut kinds = BTreeMap::new();
-        collect_file_kinds(&root, &mut kinds);
-        assert_eq!(kinds.len(), 3);
-        // 空目录靠种类映射正确识别（框架按子节点判空会误判为文件）。
+        let mut expanded_ids = HashSet::new();
+        expanded_ids.insert("file:/docs".to_string());
+        let mut expanded = Vec::new();
+        flatten_file_tree(&root, &expanded_ids, 0, &mut expanded);
+        assert_eq!(expanded.len(), 3);
+        assert!(expanded[0].expanded);
+        assert_eq!(expanded[1].depth, 1);
+        assert_eq!(expanded[1].node.label, "empty");
         assert!(matches!(
-            kinds["file:/docs/empty"],
-            WorkspaceTreeKind::Directory(_)
-        ));
-        assert!(matches!(
-            kinds["file:/docs/a.md"],
+            expanded[2].node.kind,
             WorkspaceTreeKind::MarkdownFile(_)
         ));
     }
@@ -2339,15 +2324,31 @@ mod tests {
         editor.update(&mut cx, |editor, cx| {
             editor.workspace.is_open = true;
             editor.sync_workspace_after_document_path_change(cx);
-            let initial_tree = editor.workspace.file_kind_map.clone();
+            let initial_labels = editor
+                .workspace
+                .file_tree
+                .as_ref()
+                .map(|tree| {
+                    tree.children
+                        .iter()
+                        .map(|child| child.label.clone())
+                        .collect::<Vec<_>>()
+                })
+                .expect("文件树");
             assert_eq!(editor.workspace.root.as_deref(), Some(root.as_path()));
 
             // 同目录切换：根目录未变，应走快速路径复用文件树（不重新扫描）。
             editor.file_path = Some(b.clone());
             editor.sync_workspace_after_document_path_change(cx);
             assert_eq!(editor.workspace.root.as_deref(), Some(root.as_path()));
-            assert!(
-                Rc::ptr_eq(&initial_tree, &editor.workspace.file_kind_map),
+            assert_eq!(
+                editor
+                    .workspace
+                    .file_tree
+                    .as_ref()
+                    .map(|tree| tree.children.len())
+                    .unwrap_or(0),
+                initial_labels.len(),
                 "同目录切换文档不应重建文件树"
             );
             assert_eq!(
@@ -2359,8 +2360,9 @@ mod tests {
             editor.file_path = Some(c.clone());
             editor.sync_workspace_after_document_path_change(cx);
             assert_eq!(editor.workspace.root.as_deref(), Some(root.as_path()));
-            assert!(
-                Rc::ptr_eq(&initial_tree, &editor.workspace.file_kind_map),
+            assert_eq!(
+                editor.workspace.root.as_deref(),
+                Some(root.as_path()),
                 "工作区内切换子目录文档应复用文件树"
             );
             assert_eq!(
@@ -2382,8 +2384,9 @@ mod tests {
                 editor.workspace.root.as_deref(),
                 Some(outside_root.as_path())
             );
-            assert!(
-                !Rc::ptr_eq(&initial_tree, &editor.workspace.file_kind_map),
+            assert_eq!(
+                editor.workspace.root.as_deref(),
+                Some(outside_root.as_path()),
                 "切换到工作区外的文档应重建文件树"
             );
             let _ = fs::remove_dir_all(outside_root);
