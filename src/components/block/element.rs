@@ -152,6 +152,7 @@ fn build_text_runs(
         runs.push(TextRun {
             len: end - start,
             font,
+            font_size: None,
             color: run_color,
             background_color,
             underline,
@@ -228,6 +229,7 @@ fn build_code_text_runs(
         runs.push(TextRun {
             len: end - start,
             font: base_run.font.clone(),
+            font_size: base_run.font_size,
             color: run_color,
             background_color: base_run.background_color,
             underline: is_marked.then_some(UnderlineStyle {
@@ -723,6 +725,7 @@ impl Element for CodeLanguageBarElement {
         let base_run = TextRun {
             len: rendered_text.len(),
             font: style.font(),
+            font_size: None,
             color: run_color,
             background_color: None,
             underline: None,
@@ -955,6 +958,7 @@ impl Element for TextBlockElement {
         let run = TextRun {
             len: rendered_text.len(),
             font: style.font(),
+            font_size: None,
             color: text_color,
             background_color: None,
             underline: None,
@@ -1087,6 +1091,7 @@ impl Element for TextBlockElement {
                         &[TextRun {
                             len: label.len(),
                             font: style.font(),
+                            font_size: None,
                             color: run_color,
                             background_color: None,
                             underline: None,
@@ -1342,6 +1347,7 @@ mod tests {
                     &[TextRun {
                         len: text.len(),
                         font: font(".SystemUIFont"),
+                        font_size: None,
                         color: Hsla::from(rgba(0xffffffff)),
                         background_color: None,
                         underline: None,
@@ -1575,6 +1581,7 @@ mod tests {
             let base_run = TextRun {
                 len: rendered_text.len(),
                 font: font(".SystemUIFont"),
+                font_size: None,
                 color: Hsla::from(rgba(0xffffffff)),
                 background_color: None,
                 underline: None,

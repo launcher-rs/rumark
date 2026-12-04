@@ -488,6 +488,7 @@ fn measure_cell_preferred_width(
     let base_run = TextRun {
         len: rendered_text.len(),
         font,
+        font_size: None,
         color: theme.foreground,
         background_color: None,
         underline: None,
@@ -545,6 +546,7 @@ fn measurement_runs(
         runs.push(TextRun {
             len: end - start,
             font,
+            font_size: base_run.font_size,
             color: base_run.color,
             background_color: None,
             underline: None,
