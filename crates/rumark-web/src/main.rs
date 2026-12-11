@@ -106,8 +106,6 @@ struct RumarkWebApp {
     mode: ViewMode,
     file_name: String,
     status: String,
-    /// DOM 文本层开关：默认开启（预览可选中）；输入法异常时可关闭。
-    dom_enabled: bool,
 }
 
 impl RumarkWebApp {
@@ -135,7 +133,6 @@ impl RumarkWebApp {
             mode: ViewMode::Split,
             file_name: "untitled.md".to_string(),
             status: "ready".to_string(),
-            dom_enabled: true,
         }
     }
 
@@ -210,12 +207,6 @@ impl Render for RumarkWebApp {
             t("web_theme_light")
         } else {
             t("web_theme_dark")
-        };
-
-        let dom_label = if self.dom_enabled {
-            t("web_dom_on")
-        } else {
-            t("web_dom_off")
         };
 
         // 颜色跟随主题（含浅色/深色切换）
@@ -301,17 +292,6 @@ impl Render for RumarkWebApp {
                     })),
             )
             .child(
-                Button::new("web-dom-toggle")
-                    .ghost()
-                    .small()
-                    .label(dom_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dom_enabled = !this.dom_enabled;
-                        rgpui::set_dom_layer_enabled(this.dom_enabled);
-                        cx.notify();
-                    })),
-            )
-            .child(
                 div()
                     .ml_auto()
                     .text_size(px(12.0))
@@ -332,8 +312,11 @@ impl Render for RumarkWebApp {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(colors.accent)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .border_b(px(1.0))
+                    .border_color(border_color)
                     .child(editor_title),
             )
             .child(TextArea::new(&self.input).flex_1().min_h(px(0.0)));
@@ -348,8 +331,11 @@ impl Render for RumarkWebApp {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(colors.accent)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .border_b(px(1.0))
+                    .border_color(border_color)
                     .child(preview_title),
             )
             .child(
