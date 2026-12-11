@@ -1,0 +1,12 @@
+[package]
+name = "rumark-core"
+version = "0.2.11"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", default-features = false }
+serde_json = "1"
+unicode-segmentation = "1.13"

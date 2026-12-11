@@ -16,3 +16,6 @@ assets/fonts/*.otf
 assets/fonts/*.ttc
 .workbuddy/
 vibe_images/
+
+# Trunk (wasm web) build output
+crates/rumark-web/dist/
