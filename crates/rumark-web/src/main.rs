@@ -31,6 +31,7 @@ thread_local! {
 const LEGACY_DRAFT_KEY: &str = "rumark-web-draft";
 const SESSION_KEY: &str = "rumark-web-session";
 const THEME_KEY: &str = "rumark-web-theme";
+const DRAFTS_KEY: &str = "rumark-web-drafts";
 
 const SAMPLE_MD: &str = r#"# 拾墨 Web
 
@@ -84,6 +85,35 @@ enum ContextTarget {
 struct DocumentTab {
     name: String,
     markdown: String,
+    /// 打开或上次保存时的内容快照，用于判断是否有未保存的更改。
+    #[serde(default)]
+    baseline: Option<String>,
+    /// 是否由本地文件打开（影响关闭提示的措辞）。
+    #[serde(default)]
+    from_file: bool,
+}
+
+impl DocumentTab {
+    fn new(name: String, markdown: String, from_file: bool) -> Self {
+        Self {
+            name,
+            baseline: Some(markdown.clone()),
+            markdown,
+            from_file,
+        }
+    }
+
+    /// 相对打开/上次保存时是否有更新。
+    fn is_dirty(&self) -> bool {
+        self.baseline
+            .as_ref()
+            .is_some_and(|base| base != &self.markdown)
+    }
+
+    /// 把当前内容记为已保存。
+    fn mark_saved(&mut self) {
+        self.baseline = Some(self.markdown.clone());
+    }
 }
 
 /// 浏览器本地保存的会话状态。
@@ -91,6 +121,13 @@ struct DocumentTab {
 struct SessionState {
     tabs: Vec<DocumentTab>,
     active: usize,
+}
+
+/// 浏览器草稿库中的一条记录。
+#[derive(Clone, Serialize, Deserialize)]
+struct BrowserDraft {
+    name: String,
+    markdown: String,
 }
 
 struct WebApp {
@@ -108,6 +145,10 @@ struct WebApp {
     file_name: HtmlElement,
     theme_button: HtmlElement,
     context_menu: HtmlElement,
+    close_dialog: HtmlElement,
+    draft_panel: HtmlElement,
+    draft_list: HtmlElement,
+    pending_close: Option<usize>,
     mode: ViewMode,
     tabs: Vec<DocumentTab>,
     active_tab: usize,
@@ -167,6 +208,10 @@ impl WebApp {
             file_name: query_el("#file-name"),
             theme_button: query_el("[data-action='theme']"),
             context_menu: query_el("#context-menu"),
+            close_dialog: query_el("#close-dialog-backdrop"),
+            draft_panel: query_el("#draft-panel"),
+            draft_list: query_el("#draft-list"),
+            pending_close: None,
             root,
             mode: ViewMode::Live,
             tabs: session.tabs,
@@ -413,6 +458,43 @@ impl WebApp {
             }
         });
 
+        let close_dialog = self.close_dialog.clone();
+        self.listen(&close_dialog, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el.id() == "close-dialog-backdrop" {
+                    app.borrow_mut().run_close_action("cancel");
+                    return;
+                }
+                if let Some(button) = el.closest("[data-close-action]").ok().flatten() {
+                    let action = attr(&button, "data-close-action");
+                    app.borrow_mut().run_close_action(&action);
+                }
+            }
+        });
+
+        let draft_panel = self.draft_panel.clone();
+        self.listen(&draft_panel, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                let Some(button) = el.closest("[data-draft-action]").ok().flatten() else {
+                    return;
+                };
+                let action = attr(&button, "data-draft-action");
+                if let Ok(index) = attr(&button, "data-draft-index").parse::<usize>() {
+                    app.borrow_mut().run_draft_action(&action, index);
+                }
+            }
+        });
+
         if let Some(window) = web_sys::window() {
             self.listen(&window, "keydown", {
                 let app = app.clone();
@@ -424,35 +506,102 @@ impl WebApp {
                         key.prevent_default();
                         app.borrow_mut().download_file();
                     } else if key.key() == "Escape" {
-                        app.borrow().hide_context_menu();
+                        app.borrow_mut().cancel_overlays();
                     }
                 }
             });
             self.listen(&window, "click", {
                 let app = app.clone();
-                move |_event: Event| app.borrow().hide_context_menu()
+                move |event: Event| {
+                    let inside = event
+                        .target()
+                        .and_then(|node| event_element(&node))
+                        .map(|el| {
+                            el.closest("[data-action='drafts']")
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                || el.closest("#draft-panel").ok().flatten().is_some()
+                        })
+                        .unwrap_or(false);
+                    let mut app = app.borrow_mut();
+                    app.hide_context_menu();
+                    if !inside {
+                        app.hide_draft_panel();
+                    }
+                }
             });
             self.listen(&window, "dragover", {
-                move |event: Event| event.prevent_default()
+                let app = app.clone();
+                move |event: Event| {
+                    event.prevent_default();
+                    app.borrow()
+                        .root
+                        .class_list()
+                        .toggle_with_force("dragging", true)
+                        .ok();
+                }
+            });
+            self.listen(&window, "dragleave", {
+                let app = app.clone();
+                move |event: Event| {
+                    let leaving = event
+                        .dyn_ref::<MouseEvent>()
+                        .and_then(|mouse| mouse.related_target())
+                        .is_none();
+                    if leaving {
+                        app.borrow()
+                            .root
+                            .class_list()
+                            .toggle_with_force("dragging", false)
+                            .ok();
+                    }
+                }
+            });
+            self.listen(&window, "dragend", {
+                let app = app.clone();
+                move |_event: Event| {
+                    app.borrow()
+                        .root
+                        .class_list()
+                        .toggle_with_force("dragging", false)
+                        .ok();
+                }
             });
             self.listen(&window, "drop", {
                 let app = app.clone();
                 move |event: Event| {
                     event.prevent_default();
+                    app.borrow()
+                        .root
+                        .class_list()
+                        .toggle_with_force("dragging", false)
+                        .ok();
                     let Ok(drag) = event.dyn_into::<DragEvent>() else {
                         return;
                     };
-                    let Some(file) = drag
-                        .data_transfer()
-                        .and_then(|data| data.files())
-                        .and_then(|files| files.get(0))
-                    else {
+                    let Some(files) = drag.data_transfer().and_then(|data| data.files()) else {
                         return;
                     };
+                    let markdown_files: Vec<web_sys::File> = (0..files.length())
+                        .filter_map(|index| files.get(index))
+                        .filter(is_markdown_file)
+                        .collect();
+                    if markdown_files.is_empty() {
+                        app.borrow_mut().set_status("web_status_unsupported");
+                        return;
+                    }
                     let app = app.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        if let Some(text) = read_file_text(&file).await {
-                            app.borrow_mut().load_document(&file.name(), &text);
+                        let mut loaded = 0;
+                        for file in markdown_files {
+                            if let Some(text) = read_file_text(&file).await {
+                                app.borrow_mut().load_document(&file.name(), &text);
+                                loaded += 1;
+                            }
+                        }
+                        if loaded > 0 {
+                            app.borrow_mut().set_status("web_status_files_loaded");
                         }
                     });
                 }
@@ -535,6 +684,7 @@ impl WebApp {
             "mode-preview" => self.set_mode(ViewMode::Preview),
             "mode-split" => self.set_mode(ViewMode::Split),
             "open" => self.open_file(),
+            "drafts" => self.toggle_draft_panel(),
             "download" => self.download_file(),
             "theme" => self.toggle_theme(),
             "outline" => self.toggle_outline(),
@@ -654,6 +804,8 @@ impl WebApp {
         save_session(&self.tabs, self.active_tab);
         self.update_status(&markdown);
         self.render_outline(&markdown);
+        // 输入后立刻刷新 tab 上的未保存标记。
+        self.render_tabs();
     }
 
     fn on_editor_input(&mut self) {
@@ -676,17 +828,16 @@ impl WebApp {
         markdown::render_into(&self.preview, &markdown, false);
     }
 
+    /// 打开一份文档：同名 tab 直接更新内容并重置为已保存状态。
     fn load_document(&mut self, name: &str, text: &str) {
         self.commit_tab();
         let existing = self.tabs.iter().position(|tab| tab.name == name);
         let index = if let Some(index) = existing {
-            self.tabs[index].markdown = text.to_string();
+            self.tabs[index] = DocumentTab::new(name.to_string(), text.to_string(), true);
             index
         } else {
-            self.tabs.push(DocumentTab {
-                name: name.to_string(),
-                markdown: text.to_string(),
-            });
+            self.tabs
+                .push(DocumentTab::new(name.to_string(), text.to_string(), true));
             self.tabs.len() - 1
         };
         self.activate_tab(index, false);
@@ -703,6 +854,9 @@ impl WebApp {
             set_attr(&item, "data-tab", &index.to_string());
             if index == self.active_tab {
                 item.class_list().toggle_with_force("active", true).ok();
+            }
+            if tab.is_dirty() {
+                item.class_list().toggle_with_force("dirty", true).ok();
             }
             let label = element(&doc, "span", "tab-label");
             label.set_text_content(Some(&tab.name));
@@ -724,28 +878,36 @@ impl WebApp {
     fn new_tab(&mut self) {
         self.commit_tab();
         let name = unique_untitled(&self.tabs);
-        self.tabs.push(DocumentTab {
-            name,
-            markdown: String::new(),
-        });
+        self.tabs.push(DocumentTab::new(name, String::new(), false));
         let index = self.tabs.len() - 1;
         self.activate_tab(index, false);
     }
 
+    /// 请求关闭 tab；有未保存更改时先弹窗让用户选择。
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
-        if self.tabs.len() == 1 {
-            self.tabs[0] = DocumentTab {
-                name: "untitled.md".to_string(),
-                markdown: String::new(),
-            };
-            self.activate_tab(0, false);
-            return;
-        }
         if index == self.active_tab {
             self.commit_tab();
+        }
+        if self.tabs[index].is_dirty() {
+            self.pending_close = Some(index);
+            self.close_dialog.remove_attribute("hidden").ok();
+            return;
+        }
+        self.perform_close(index);
+    }
+
+    /// 真正移除 tab，最后一个 tab 关闭后回到空白未命名文档。
+    fn perform_close(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.tabs[0] = DocumentTab::new("untitled.md".to_string(), String::new(), false);
+            self.activate_tab(0, false);
+            return;
         }
         self.tabs.remove(index);
         let next = if self.active_tab >= index {
@@ -754,6 +916,97 @@ impl WebApp {
             self.active_tab
         };
         self.activate_tab(next, false);
+    }
+
+    /// 处理关闭确认对话框的选择。
+    fn run_close_action(&mut self, action: &str) {
+        let Some(index) = self.pending_close.take() else {
+            return;
+        };
+        self.close_dialog.set_attribute("hidden", "").ok();
+        match action {
+            "cancel" => {}
+            "draft" => {
+                if let Some(tab) = self.tabs.get(index) {
+                    save_draft(&tab.name, &tab.markdown);
+                }
+                self.set_status("web_draft_saved");
+                self.perform_close(index);
+            }
+            "download" => {
+                if let Some(tab) = self.tabs.get(index) {
+                    web_download(&tab.name, &tab.markdown);
+                }
+                self.set_status("web_status_saved");
+                self.perform_close(index);
+            }
+            "discard" => self.perform_close(index),
+            _ => {}
+        }
+    }
+
+    // ---------- 浏览器草稿库 ----------
+
+    fn toggle_draft_panel(&mut self) {
+        if self.draft_panel.has_attribute("hidden") {
+            self.render_drafts();
+            self.draft_panel.remove_attribute("hidden").ok();
+        } else {
+            self.hide_draft_panel();
+        }
+    }
+
+    fn hide_draft_panel(&mut self) {
+        self.draft_panel.set_attribute("hidden", "").ok();
+    }
+
+    fn render_drafts(&mut self) {
+        let doc = document();
+        dom::clear(&self.draft_list);
+        let drafts = load_drafts();
+        if drafts.is_empty() {
+            let empty = element(&doc, "div", "draft-empty");
+            empty.set_text_content(Some(&self.t("web_drafts_empty")));
+            append(self.draft_list.as_ref(), empty.as_ref());
+            return;
+        }
+        for (index, draft) in drafts.iter().enumerate() {
+            let row = element(&doc, "div", "draft-item");
+            let label = element(&doc, "span", "draft-name");
+            label.set_text_content(Some(&draft.name));
+            let open = element(&doc, "button", "draft-open");
+            open.set_text_content(Some(&self.t("web_draft_open")));
+            set_attr(&open, "data-draft-action", "open");
+            set_attr(&open, "data-draft-index", &index.to_string());
+            let delete = element(&doc, "button", "draft-delete");
+            delete.set_text_content(Some(&self.t("web_draft_delete")));
+            set_attr(&delete, "data-draft-action", "delete");
+            set_attr(&delete, "data-draft-index", &index.to_string());
+            append(&row, &label);
+            append(&row, &open);
+            append(&row, &delete);
+            append(self.draft_list.as_ref(), row.as_ref());
+        }
+    }
+
+    fn run_draft_action(&mut self, action: &str, index: usize) {
+        let drafts = load_drafts();
+        let Some(draft) = drafts.get(index).cloned() else {
+            return;
+        };
+        match action {
+            "open" => {
+                self.hide_draft_panel();
+                self.load_document(&draft.name, &draft.markdown);
+            }
+            "delete" => {
+                let mut drafts = drafts;
+                drafts.remove(index);
+                save_drafts(&drafts);
+                self.render_drafts();
+            }
+            _ => {}
+        }
     }
 
     fn activate_tab(&mut self, index: usize, commit: bool) {
@@ -1375,6 +1628,12 @@ impl WebApp {
 
     fn download_file(&mut self) {
         self.commit_tab();
+        // 下载即视为保存：清掉 tab 上相对本地文件的未保存标记。
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.mark_saved();
+        }
+        save_session(&self.tabs, self.active_tab);
+        self.render_tabs();
         let name = self
             .tabs
             .get(self.active_tab)
@@ -1458,6 +1717,15 @@ impl WebApp {
 
     fn hide_context_menu(&self) {
         self.context_menu.set_attribute("hidden", "").ok();
+    }
+
+    /// Esc 时收起所有浮层，并撤销待处理的关闭请求。
+    fn cancel_overlays(&mut self) {
+        self.hide_context_menu();
+        self.hide_draft_panel();
+        if self.pending_close.take().is_some() {
+            self.close_dialog.set_attribute("hidden", "").ok();
+        }
     }
 
     fn run_context_action(&mut self, action: &str) {
@@ -1647,6 +1915,7 @@ const SHELL: &str = r#"
     </div>
     <div class="group right">
       <button data-action="outline" data-i18n="web_outline"></button>
+      <button data-action="drafts" data-i18n="web_drafts"></button>
       <button data-action="open" data-i18n="web_open"></button>
       <button data-action="download" data-i18n="web_download"></button>
       <button data-action="theme"></button>
@@ -1671,6 +1940,10 @@ const SHELL: &str = r#"
         </section>
       </div>
     </div>
+  </div>
+  <div class="draft-panel" id="draft-panel" hidden>
+    <div class="draft-title" data-i18n="web_drafts"></div>
+    <div class="draft-list" id="draft-list"></div>
   </div>
   <footer class="statusbar">
     <span id="status" data-i18n="web_status_ready"></span>
@@ -1704,6 +1977,18 @@ const SHELL: &str = r#"
     <button data-context="insert-quote" data-scope="source" data-i18n="web_ctx_insert_quote"></button>
     <button data-context="insert-code" data-scope="source" data-i18n="web_ctx_insert_code"></button>
     <button data-context="insert-table" data-scope="source" data-i18n="web_ctx_insert_table"></button>
+  </div>
+  <div class="dialog-backdrop" id="close-dialog-backdrop" hidden>
+    <div class="dialog">
+      <div class="dialog-title" data-i18n="web_close_title"></div>
+      <div class="dialog-body" data-i18n="web_close_body"></div>
+      <div class="dialog-actions">
+        <button data-close-action="draft" data-i18n="web_close_save_browser"></button>
+        <button data-close-action="download" data-i18n="web_close_download"></button>
+        <button data-close-action="discard" data-i18n="web_close_discard"></button>
+        <button data-close-action="cancel" data-i18n="web_cancel"></button>
+      </div>
+    </div>
   </div>
 </div>
 "#;
@@ -1918,14 +2203,17 @@ fn load_session() -> SessionState {
         && !state.tabs.is_empty()
     {
         state.active = state.active.min(state.tabs.len() - 1);
+        // 旧会话没有 baseline：把当前内容视为已保存，避免误报未保存更改。
+        for tab in &mut state.tabs {
+            if tab.baseline.is_none() {
+                tab.baseline = Some(tab.markdown.clone());
+            }
+        }
         return state;
     }
     if let Ok(Some(text)) = storage.get_item(LEGACY_DRAFT_KEY) {
         return SessionState {
-            tabs: vec![DocumentTab {
-                name: "untitled.md".to_string(),
-                markdown: text,
-            }],
+            tabs: vec![DocumentTab::new("untitled.md".to_string(), text, false)],
             active: 0,
         };
     }
@@ -1934,10 +2222,11 @@ fn load_session() -> SessionState {
 
 fn default_session() -> SessionState {
     SessionState {
-        tabs: vec![DocumentTab {
-            name: "untitled.md".to_string(),
-            markdown: SAMPLE_MD.to_string(),
-        }],
+        tabs: vec![DocumentTab::new(
+            "untitled.md".to_string(),
+            SAMPLE_MD.to_string(),
+            false,
+        )],
         active: 0,
     }
 }
@@ -1956,6 +2245,43 @@ fn save_session(tabs: &[DocumentTab], active: usize) {
     }
 }
 
+fn load_drafts() -> Vec<BrowserDraft> {
+    let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok())
+    else {
+        return Vec::new();
+    };
+    storage
+        .get_item(DRAFTS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<BrowserDraft>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_drafts(drafts: &[BrowserDraft]) {
+    let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok())
+    else {
+        return;
+    };
+    if let Ok(raw) = serde_json::to_string(drafts) {
+        let _ = storage.set_item(DRAFTS_KEY, &raw);
+    }
+}
+
+/// 把一份文档存进浏览器草稿库；同名草稿直接覆盖。
+fn save_draft(name: &str, markdown: &str) {
+    let mut drafts = load_drafts();
+    if let Some(draft) = drafts.iter_mut().find(|draft| draft.name == name) {
+        draft.markdown = markdown.to_string();
+    } else {
+        drafts.push(BrowserDraft {
+            name: name.to_string(),
+            markdown: markdown.to_string(),
+        });
+    }
+    save_drafts(&drafts);
+}
+
 fn load_theme() -> Option<String> {
     web_sys::window()?
         .local_storage()
@@ -1969,6 +2295,18 @@ fn save_theme(theme: &str) {
     if let Some(Some(storage)) = web_sys::window().and_then(|w| w.local_storage().ok()) {
         let _ = storage.set_item(THEME_KEY, theme);
     }
+}
+
+/// 判断拖入的文件是否是可当作 Markdown 打开的文本文件。
+fn is_markdown_file(file: &web_sys::File) -> bool {
+    let name = file.name().to_lowercase();
+    if [".md", ".markdown", ".mdown", ".mkd", ".txt"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
+    {
+        return true;
+    }
+    matches!(file.type_().as_str(), "text/markdown" | "text/plain")
 }
 
 async fn read_file_text(file: &web_sys::File) -> Option<String> {

@@ -392,5 +392,18 @@
   "web_ctx_insert_task": "插入任务项",
   "web_ctx_insert_quote": "插入引用",
   "web_ctx_insert_code": "插入代码块",
-  "web_ctx_insert_table": "插入表格"
+  "web_ctx_insert_table": "插入表格",
+  "web_drafts": "草稿",
+  "web_drafts_empty": "暂无浏览器草稿",
+  "web_draft_open": "打开",
+  "web_draft_delete": "删除",
+  "web_draft_saved": "已保存到浏览器草稿",
+  "web_close_title": "关闭文档",
+  "web_close_body": "该文档有未保存的更改，如何处理？",
+  "web_close_save_browser": "保存到浏览器",
+  "web_close_download": "下载文件",
+  "web_close_discard": "不保存",
+  "web_cancel": "取消",
+  "web_status_unsupported": "仅支持 Markdown 文件",
+  "web_status_files_loaded": "已打开文件"
 }

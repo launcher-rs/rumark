@@ -392,5 +392,18 @@
   "web_ctx_insert_task": "Insert Task Item",
   "web_ctx_insert_quote": "Insert Quote",
   "web_ctx_insert_code": "Insert Code Block",
-  "web_ctx_insert_table": "Insert Table"
+  "web_ctx_insert_table": "Insert Table",
+  "web_drafts": "Drafts",
+  "web_drafts_empty": "No browser drafts yet",
+  "web_draft_open": "Open",
+  "web_draft_delete": "Delete",
+  "web_draft_saved": "Saved to browser drafts",
+  "web_close_title": "Close document",
+  "web_close_body": "This document has unsaved changes. What would you like to do?",
+  "web_close_save_browser": "Save to browser",
+  "web_close_download": "Download file",
+  "web_close_discard": "Don't save",
+  "web_cancel": "Cancel",
+  "web_status_unsupported": "Only Markdown files are supported",
+  "web_status_files_loaded": "Files opened"
 }
