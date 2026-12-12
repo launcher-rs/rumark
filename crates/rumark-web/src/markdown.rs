@@ -294,6 +294,11 @@ impl BlockBuilder {
             }
             TagEnd::TableCell => {
                 if let (Some(row), Some(cell)) = (self.table_row.as_ref(), self.table_cell.take()) {
+                    // 空单元格补一个空文本节点：contenteditable 的 td 内没有文本节点时
+                    // 光标没有行盒落脚，会溢出单元格；空文本节点序列化仍是空串，不影响往返。
+                    if cell.first_child().is_none() {
+                        append(&cell, &text(&self.doc, ""));
+                    }
                     append(row, &cell);
                 }
             }
