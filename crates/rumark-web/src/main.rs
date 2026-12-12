@@ -12,7 +12,7 @@ use std::rc::Rc;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{
     Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlTextAreaElement,
-    KeyboardEvent, Node,
+    KeyboardEvent, MouseEvent, Node, Range,
 };
 
 use rumark_core::i18n::I18nManager;
@@ -58,6 +58,7 @@ enum ViewMode {
     Live,
     Source,
     Preview,
+    Split,
 }
 
 impl ViewMode {
@@ -66,8 +67,16 @@ impl ViewMode {
             ViewMode::Live => "live",
             ViewMode::Source => "source",
             ViewMode::Preview => "preview",
+            ViewMode::Split => "split",
         }
     }
+}
+
+/// 右键菜单出现的区域，决定显示哪一组菜单项。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextTarget {
+    Live,
+    Source,
 }
 
 /// 一个 tab 对应一份独立文档；Markdown 是持久化的唯一数据源。
@@ -98,9 +107,13 @@ struct WebApp {
     chars: HtmlElement,
     file_name: HtmlElement,
     theme_button: HtmlElement,
+    context_menu: HtmlElement,
     mode: ViewMode,
     tabs: Vec<DocumentTab>,
     active_tab: usize,
+    context_target: ContextTarget,
+    saved_range: Option<Range>,
+    source_selection: Option<(u32, u32)>,
     handlers: Vec<Closure<dyn FnMut(Event)>>,
 }
 
@@ -153,10 +166,14 @@ impl WebApp {
             chars: query_el("#chars"),
             file_name: query_el("#file-name"),
             theme_button: query_el("[data-action='theme']"),
+            context_menu: query_el("#context-menu"),
             root,
             mode: ViewMode::Live,
             tabs: session.tabs,
             active_tab: session.active,
+            context_target: ContextTarget::Live,
+            saved_range: None,
+            source_selection: None,
             handlers: Vec::new(),
         };
 
@@ -268,11 +285,57 @@ impl WebApp {
             }
         });
 
+        let editor = self.editor.clone();
+        self.listen(&editor, "contextmenu", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Ok(mouse) = event.dyn_into::<MouseEvent>() {
+                    app.borrow_mut()
+                        .show_context_menu(ContextTarget::Live, &mouse);
+                }
+            }
+        });
+
         let source = self.source.clone();
         self.listen(&source, "input", {
             let app = app.clone();
             move |_event: Event| {
                 app.borrow_mut().on_source_input();
+            }
+        });
+        let source = self.source.clone();
+        self.listen(&source, "contextmenu", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Ok(mouse) = event.dyn_into::<MouseEvent>() {
+                    app.borrow_mut()
+                        .show_context_menu(ContextTarget::Source, &mouse);
+                }
+            }
+        });
+        let source = self.source.clone();
+        self.listen(&source, "scroll", {
+            let app = app.clone();
+            move |_event: Event| {
+                app.borrow().sync_split_scroll();
+            }
+        });
+
+        let menu = self.context_menu.clone();
+        self.listen(&menu, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                let Some(item) = el.closest("[data-context]").ok().flatten() else {
+                    return;
+                };
+                let action = attr(&item, "data-context");
+                let mut app = app.borrow_mut();
+                app.hide_context_menu();
+                app.run_context_action(&action);
             }
         });
 
@@ -360,8 +423,14 @@ impl WebApp {
                     if (key.ctrl_key() || key.meta_key()) && key.key().eq_ignore_ascii_case("s") {
                         key.prevent_default();
                         app.borrow_mut().download_file();
+                    } else if key.key() == "Escape" {
+                        app.borrow().hide_context_menu();
                     }
                 }
+            });
+            self.listen(&window, "click", {
+                let app = app.clone();
+                move |_event: Event| app.borrow().hide_context_menu()
             });
             self.listen(&window, "dragover", {
                 move |event: Event| event.prevent_default()
@@ -464,6 +533,7 @@ impl WebApp {
             "mode-live" => self.set_mode(ViewMode::Live),
             "mode-source" => self.set_mode(ViewMode::Source),
             "mode-preview" => self.set_mode(ViewMode::Preview),
+            "mode-split" => self.set_mode(ViewMode::Split),
             "open" => self.open_file(),
             "download" => self.download_file(),
             "theme" => self.toggle_theme(),
@@ -487,6 +557,7 @@ impl WebApp {
         if mode == self.mode {
             return;
         }
+        self.hide_context_menu();
         self.commit_tab();
         let text = self.tabs[self.active_tab].markdown.clone();
         self.mode = mode;
@@ -497,8 +568,11 @@ impl WebApp {
             markdown::render_into(&self.editor, &text, true);
             let block = self.ensure_trailing_block();
             self.focus_block_end(&block);
-        } else if mode == ViewMode::Preview {
+        } else if matches!(mode, ViewMode::Preview | ViewMode::Split) {
             self.render_preview();
+        }
+        if mode == ViewMode::Split {
+            self.sync_split_scroll();
         }
         self.update_mode_buttons();
         self.render_outline(&text);
@@ -588,6 +662,9 @@ impl WebApp {
 
     fn on_source_input(&mut self) {
         self.commit_tab();
+        if matches!(self.mode, ViewMode::Preview | ViewMode::Split) {
+            self.render_preview();
+        }
     }
 
     fn sync_from_editor(&mut self) {
@@ -694,7 +771,7 @@ impl WebApp {
         if self.mode == ViewMode::Live {
             self.focus_block_end(&block);
         }
-        if self.mode == ViewMode::Preview {
+        if matches!(self.mode, ViewMode::Preview | ViewMode::Split) {
             self.render_preview();
         }
         save_session(&self.tabs, self.active_tab);
@@ -761,7 +838,7 @@ impl WebApp {
                     self.preview.set_scroll_top(top);
                 }
             }
-            ViewMode::Source => {
+            ViewMode::Source | ViewMode::Split => {
                 let text = self.current_markdown();
                 let line = heading_line(&text, index).unwrap_or(0);
                 let offset = text
@@ -773,6 +850,12 @@ impl WebApp {
                     .source
                     .set_selection_range(offset as u32, offset as u32);
                 self.source.focus().ok();
+                if self.mode == ViewMode::Split
+                    && let Some(block) = nth_heading(&self.preview, index)
+                {
+                    let top = (block.offset_top() - 32).max(0);
+                    self.preview.set_scroll_top(top);
+                }
             }
         }
     }
@@ -1309,6 +1392,233 @@ impl WebApp {
             self.set_status("web_status_error");
         }
     }
+
+    // ---------- 自定义右键菜单 ----------
+
+    /// 记住右键发生时的选区，避免点击菜单项后丢失格式作用范围。
+    fn show_context_menu(&mut self, target: ContextTarget, mouse: &MouseEvent) {
+        mouse.prevent_default();
+        self.context_target = target;
+        if target == ContextTarget::Live {
+            self.saved_range = document()
+                .default_view()
+                .and_then(|view| view.get_selection().ok().flatten())
+                .and_then(|selection| selection.get_range_at(0).ok())
+                .map(|range| range.clone_range());
+        } else {
+            self.source_selection = Some((
+                self.source.selection_start().ok().flatten().unwrap_or(0),
+                self.source.selection_end().ok().flatten().unwrap_or(0),
+            ));
+        }
+        let scope = match target {
+            ContextTarget::Live => "live",
+            ContextTarget::Source => "source",
+        };
+        if let Ok(nodes) = self.context_menu.query_selector_all("[data-scope]") {
+            for index in 0..nodes.length() {
+                let Some(node) = nodes.get(index) else {
+                    continue;
+                };
+                if let Ok(el) = node.dyn_into::<HtmlElement>() {
+                    let item_scope = attr(&el, "data-scope");
+                    el.set_hidden(item_scope != "text" && item_scope != scope);
+                }
+            }
+        }
+        self.context_menu.remove_attribute("hidden").ok();
+        let width = self.context_menu.offset_width();
+        let height = self.context_menu.offset_height();
+        let viewport = web_sys::window();
+        let max_x = viewport
+            .as_ref()
+            .and_then(|window| window.inner_width().ok())
+            .and_then(|value| value.as_f64())
+            .unwrap_or(1024.0) as i32
+            - width
+            - 4;
+        let max_y = viewport
+            .as_ref()
+            .and_then(|window| window.inner_height().ok())
+            .and_then(|value| value.as_f64())
+            .unwrap_or(768.0) as i32
+            - height
+            - 4;
+        let x = mouse.client_x().clamp(4, max_x.max(4));
+        let y = mouse.client_y().clamp(4, max_y.max(4));
+        self.context_menu
+            .style()
+            .set_property("left", &format!("{x}px"))
+            .ok();
+        self.context_menu
+            .style()
+            .set_property("top", &format!("{y}px"))
+            .ok();
+    }
+
+    fn hide_context_menu(&self) {
+        self.context_menu.set_attribute("hidden", "").ok();
+    }
+
+    fn run_context_action(&mut self, action: &str) {
+        match action {
+            "undo" | "redo" | "cut" | "copy" | "paste" | "select-all" => {
+                if self.context_target == ContextTarget::Live {
+                    self.restore_live_selection();
+                    match action {
+                        "select-all" => {
+                            exec_command(&document(), "selectAll", "");
+                        }
+                        "paste" => self.paste_into_live(),
+                        _ => {
+                            exec_command(&document(), action, "");
+                            self.sync_from_editor();
+                        }
+                    }
+                } else {
+                    self.run_source_text_action(action);
+                }
+            }
+            "bold" | "italic" | "code" | "link" | "heading" | "quote" | "list" | "task"
+            | "rule" | "table" => self.run_action(action),
+            _ => self.insert_source_snippet(action),
+        }
+    }
+
+    fn restore_live_selection(&self) {
+        self.editor.focus().ok();
+        if let Some(range) = &self.saved_range
+            && let Some(selection) = document()
+                .default_view()
+                .and_then(|view| view.get_selection().ok().flatten())
+        {
+            selection.remove_all_ranges().ok();
+            selection.add_range(range).ok();
+        }
+    }
+
+    fn source_range(&self) -> (u32, u32) {
+        self.source_selection.unwrap_or_else(|| {
+            (
+                self.source.selection_start().ok().flatten().unwrap_or(0),
+                self.source.selection_end().ok().flatten().unwrap_or(0),
+            )
+        })
+    }
+
+    fn run_source_text_action(&mut self, action: &str) {
+        match action {
+            "undo" | "redo" => {
+                self.source.focus().ok();
+                exec_command(&document(), action, "");
+                self.on_source_input();
+            }
+            "copy" | "cut" => {
+                let (start, end) = self.source_range();
+                let value = self.source.value();
+                let from = byte_offset(&value, start as usize);
+                let to = byte_offset(&value, end as usize);
+                let selected = value.get(from..to).unwrap_or("").to_string();
+                clipboard_write(&selected);
+                if action == "cut" {
+                    self.replace_source_range(start, end, "");
+                }
+            }
+            "paste" => self.paste_into_source(),
+            "select-all" => {
+                let length = utf16_len(&self.source.value()) as u32;
+                self.source.set_selection_range(0, length).ok();
+                self.source.focus().ok();
+            }
+            _ => {}
+        }
+    }
+
+    fn replace_source_range(&mut self, start: u32, end: u32, insert: &str) {
+        let value = self.source.value();
+        let from = byte_offset(&value, start as usize);
+        let to = byte_offset(&value, end as usize);
+        let mut next = String::with_capacity(value.len() + insert.len());
+        next.push_str(&value[..from]);
+        next.push_str(insert);
+        next.push_str(&value[to..]);
+        self.source.set_value(&next);
+        let caret = (start as usize + utf16_len(insert)) as u32;
+        self.source.set_selection_range(caret, caret).ok();
+        self.source.focus().ok();
+        self.on_source_input();
+    }
+
+    fn paste_into_live(&self) {
+        let app = APP.with(|cell| cell.borrow().as_ref().cloned().expect("应用实例应已初始化"));
+        #[cfg(target_family = "wasm")]
+        if let Some(promise) = clipboard_read() {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(value) = wasm_bindgen_futures::JsFuture::from(promise).await
+                    && let Some(text) = value.as_string()
+                {
+                    exec_command(&document(), "insertText", &text);
+                    app.borrow_mut().sync_from_editor();
+                }
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _ = app;
+    }
+
+    fn paste_into_source(&mut self) {
+        let app = APP.with(|cell| cell.borrow().as_ref().cloned().expect("应用实例应已初始化"));
+        #[cfg(target_family = "wasm")]
+        if let Some(promise) = clipboard_read() {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(value) = wasm_bindgen_futures::JsFuture::from(promise).await
+                    && let Some(text) = value.as_string()
+                {
+                    let mut app = app.borrow_mut();
+                    let (start, end) = app.source_range();
+                    app.replace_source_range(start, end, &text);
+                }
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _ = app;
+    }
+
+    fn insert_source_snippet(&mut self, action: &str) {
+        let snippet = match action {
+            "insert-heading" => "\n## 标题\n",
+            "insert-list" => "\n- 列表项\n",
+            "insert-task" => "\n- [ ] 任务项\n",
+            "insert-quote" => "\n> 引用\n",
+            "insert-code" => "\n```\n代码\n```\n",
+            "insert-table" => "\n| 列 1 | 列 2 |\n| :--- | ---: |\n|  |  |\n",
+            _ => return,
+        };
+        let (start, end) = self.source_range();
+        self.replace_source_range(start, end, snippet);
+    }
+
+    /// 分屏模式下让预览跟随源码滚动，比例按各自可滚动高度换算。
+    fn sync_split_scroll(&self) {
+        if self.mode != ViewMode::Split {
+            return;
+        }
+        let source_max = self
+            .source
+            .scroll_height()
+            .saturating_sub(self.source.client_height());
+        let ratio = if source_max > 0 {
+            self.source.scroll_top() as f32 / source_max as f32
+        } else {
+            0.0
+        };
+        let preview_max = self
+            .preview
+            .scroll_height()
+            .saturating_sub(self.preview.client_height());
+        self.preview
+            .set_scroll_top((ratio * preview_max as f32).round() as i32);
+    }
 }
 
 // ---------- DOM 辅助 ----------
@@ -1321,6 +1631,7 @@ const SHELL: &str = r#"
       <button data-action="mode-live" data-i18n="web_mode_live"></button>
       <button data-action="mode-source" data-i18n="web_mode_source"></button>
       <button data-action="mode-preview" data-i18n="web_mode_preview"></button>
+      <button data-action="mode-split" data-i18n="web_mode_split"></button>
     </div>
     <div class="group">
       <button data-action="bold" class="format" title="Ctrl+B"><b>B</b></button>
@@ -1367,6 +1678,33 @@ const SHELL: &str = r#"
     <span id="chars"></span>
     <span id="file-name"></span>
   </footer>
+  <div class="context-menu" id="context-menu" hidden>
+    <button data-context="undo" data-scope="text" data-i18n="web_ctx_undo"></button>
+    <button data-context="redo" data-scope="text" data-i18n="web_ctx_redo"></button>
+    <div class="menu-sep" data-scope="text"></div>
+    <button data-context="cut" data-scope="text" data-i18n="web_ctx_cut"></button>
+    <button data-context="copy" data-scope="text" data-i18n="web_ctx_copy"></button>
+    <button data-context="paste" data-scope="text" data-i18n="web_ctx_paste"></button>
+    <button data-context="select-all" data-scope="text" data-i18n="web_ctx_select_all"></button>
+    <div class="menu-sep" data-scope="live"></div>
+    <button data-context="bold" data-scope="live" data-i18n="web_ctx_bold"></button>
+    <button data-context="italic" data-scope="live" data-i18n="web_ctx_italic"></button>
+    <button data-context="code" data-scope="live" data-i18n="web_ctx_code"></button>
+    <button data-context="link" data-scope="live" data-i18n="web_ctx_link"></button>
+    <button data-context="heading" data-scope="live" data-i18n="web_ctx_heading"></button>
+    <button data-context="quote" data-scope="live" data-i18n="web_ctx_quote"></button>
+    <button data-context="list" data-scope="live" data-i18n="web_ctx_list"></button>
+    <button data-context="task" data-scope="live" data-i18n="web_ctx_task"></button>
+    <button data-context="rule" data-scope="live" data-i18n="web_ctx_rule"></button>
+    <button data-context="table" data-scope="live" data-i18n="web_ctx_table"></button>
+    <div class="menu-sep" data-scope="source"></div>
+    <button data-context="insert-heading" data-scope="source" data-i18n="web_ctx_insert_heading"></button>
+    <button data-context="insert-list" data-scope="source" data-i18n="web_ctx_insert_list"></button>
+    <button data-context="insert-task" data-scope="source" data-i18n="web_ctx_insert_task"></button>
+    <button data-context="insert-quote" data-scope="source" data-i18n="web_ctx_insert_quote"></button>
+    <button data-context="insert-code" data-scope="source" data-i18n="web_ctx_insert_code"></button>
+    <button data-context="insert-table" data-scope="source" data-i18n="web_ctx_insert_table"></button>
+  </div>
 </div>
 "#;
 
@@ -1471,6 +1809,57 @@ fn exec_command(doc: &Document, command: &str, value: &str) -> bool {
         .and_then(|result| result.as_bool())
         .unwrap_or(false)
 }
+
+/// 把 UTF-16 偏移换算成字符串字节偏移。
+fn byte_offset(value: &str, units: usize) -> usize {
+    let mut used = 0;
+    for (index, ch) in value.char_indices() {
+        if used == units {
+            return index;
+        }
+        let mut buffer = [0u16; 2];
+        used += ch.encode_utf16(&mut buffer).len();
+    }
+    value.len()
+}
+
+#[cfg(target_family = "wasm")]
+fn clipboard_read() -> Option<js_sys::Promise> {
+    let window = web_sys::window()?;
+    let navigator = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("navigator")).ok()?;
+    let clipboard = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).ok()?;
+    let read = js_sys::Reflect::get(&clipboard, &JsValue::from_str("readText")).ok()?;
+    let function = read.dyn_ref::<js_sys::Function>()?;
+    function
+        .call0(&clipboard)
+        .ok()?
+        .dyn_into::<js_sys::Promise>()
+        .ok()
+}
+
+#[cfg(target_family = "wasm")]
+fn clipboard_write(text: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(navigator) = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("navigator"))
+    else {
+        return;
+    };
+    let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")) else {
+        return;
+    };
+    let Ok(write) = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")) else {
+        return;
+    };
+    let Some(function) = write.dyn_ref::<js_sys::Function>() else {
+        return;
+    };
+    let _ = function.call1(&clipboard, &JsValue::from_str(text));
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn clipboard_write(_text: &str) {}
 
 /// 取容器内第 `index` 个标题块。
 fn nth_heading(root: &Element, index: usize) -> Option<HtmlElement> {
