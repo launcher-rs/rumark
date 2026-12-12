@@ -492,6 +492,14 @@ impl WebApp {
             }
         });
 
+        // 输入框每次获得焦点都全选，避免用户在默认值后直接输入拼成 23 / 52 之类的越界值。
+        let rows_target = self.table_rows.clone();
+        let rows_select = self.table_rows.clone();
+        self.listen(&rows_target, "focus", move |_| rows_select.select());
+        let cols_target = self.table_cols.clone();
+        let cols_select = self.table_cols.clone();
+        self.listen(&cols_target, "focus", move |_| cols_select.select());
+
         let table_dialog = self.table_dialog.clone();
         self.listen(&table_dialog, "click", {
             let app = app.clone();
@@ -1517,6 +1525,8 @@ impl WebApp {
         self.table_cols.set_value("2");
         self.table_dialog.remove_attribute("hidden").ok();
         self.table_rows.focus().ok();
+        // 默认先全选行数，用户直接输入即可替换，避免拼成 23 之类的越界值。
+        self.table_rows.select();
     }
 
     fn hide_table_dialog(&mut self) {
@@ -1531,12 +1541,19 @@ impl WebApp {
         if action != "confirm" {
             return;
         }
-        let rows = self.table_rows.value().parse::<usize>().unwrap_or(0);
-        let cols = self.table_cols.value().parse::<usize>().unwrap_or(0);
-        if !(1..=20).contains(&rows) || !(1..=20).contains(&cols) {
-            self.set_status("web_table_invalid");
-            return;
-        }
+        // 非法或越界输入回退到默认值 2，保证点确认一定能插入，且不会误插入超大表格。
+        let parse_size = |input: &HtmlInputElement| -> usize {
+            input
+                .value()
+                .parse::<usize>()
+                .ok()
+                .filter(|value| (1..=20).contains(value))
+                .unwrap_or(2)
+        };
+        let rows = parse_size(&self.table_rows);
+        let cols = parse_size(&self.table_cols);
+        self.table_rows.set_value(&rows.to_string());
+        self.table_cols.set_value(&cols.to_string());
         self.hide_table_dialog();
         let markdown = table_markdown(rows, cols);
         if self.table_target == ContextTarget::Source {
@@ -2100,10 +2117,8 @@ fn table_markdown(rows: usize, cols: usize) -> String {
         .map(|index| format!("列 {index}"))
         .collect::<Vec<_>>()
         .join(" | ");
-    let divider = (1..=cols)
-        .map(|index| if index == 1 { ":---" } else { "---:" })
-        .collect::<Vec<_>>()
-        .join(" | ");
+    // 统一左对齐，避免首列左对齐、其余右对齐造成内容贴边的割裂观感。
+    let divider = (1..=cols).map(|_| ":---").collect::<Vec<_>>().join(" | ");
     let mut lines = vec![format!("\n| {header} |\n| {divider} |")];
     for _ in 1..rows {
         let cells = vec![""; cols].join(" | ");
