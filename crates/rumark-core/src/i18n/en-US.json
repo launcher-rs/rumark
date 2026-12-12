@@ -405,5 +405,10 @@
   "web_close_discard": "Don't save",
   "web_cancel": "Cancel",
   "web_status_unsupported": "Only Markdown files are supported",
-  "web_status_files_loaded": "Files opened"
+  "web_status_files_loaded": "Files opened",
+  "web_table_dialog_title": "Insert table",
+  "web_table_rows": "Rows",
+  "web_table_cols": "Columns",
+  "web_table_confirm": "Insert",
+  "web_table_invalid": "Rows and columns must be between 1 and 20"
 }

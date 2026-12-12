@@ -8,7 +8,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, Node};
 
-use crate::dom::{append, attr, clear, element, set_attr, text};
+use crate::dom::{append, attr, clear, element, set_attr, text, text_nodes};
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
 ///
@@ -355,6 +355,10 @@ impl BlockBuilder {
                 } else {
                     append(&block, &check);
                 }
+            }
+            // 空块补一个文本节点，让 set_caret 落在文本里而不是行首装饰（圆点/勾选框）前。
+            if text_nodes(&block).is_empty() {
+                append(&block, &text(&self.doc, ""));
             }
             self.blocks.push(block);
         }

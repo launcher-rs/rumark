@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{
-    Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlTextAreaElement,
-    KeyboardEvent, MouseEvent, Node, Range,
+    Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlInputElement,
+    HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
 use rumark_core::i18n::I18nManager;
@@ -146,9 +146,13 @@ struct WebApp {
     theme_button: HtmlElement,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
+    table_dialog: HtmlElement,
+    table_rows: HtmlInputElement,
+    table_cols: HtmlInputElement,
     draft_panel: HtmlElement,
     draft_list: HtmlElement,
     pending_close: Option<usize>,
+    table_target: ContextTarget,
     mode: ViewMode,
     tabs: Vec<DocumentTab>,
     active_tab: usize,
@@ -190,6 +194,13 @@ impl WebApp {
                 .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
                 .unwrap_or_else(|| panic!("缺少输入框: {selector}"))
         };
+        let query_input = |selector: &str| -> HtmlInputElement {
+            root.query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+                .unwrap_or_else(|| panic!("缺少输入框: {selector}"))
+        };
 
         let i18n = I18nManager::new_with_language_id("zh-CN");
         let session = load_session();
@@ -209,9 +220,13 @@ impl WebApp {
             theme_button: query_el("[data-action='theme']"),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
+            table_dialog: query_el("#table-dialog-backdrop"),
+            table_rows: query_input("#table-rows"),
+            table_cols: query_input("#table-cols"),
             draft_panel: query_el("#draft-panel"),
             draft_list: query_el("#draft-list"),
             pending_close: None,
+            table_target: ContextTarget::Live,
             root,
             mode: ViewMode::Live,
             tabs: session.tabs,
@@ -473,6 +488,25 @@ impl WebApp {
                 if let Some(button) = el.closest("[data-close-action]").ok().flatten() {
                     let action = attr(&button, "data-close-action");
                     app.borrow_mut().run_close_action(&action);
+                }
+            }
+        });
+
+        let table_dialog = self.table_dialog.clone();
+        self.listen(&table_dialog, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el.id() == "table-dialog-backdrop" {
+                    app.borrow_mut().hide_table_dialog();
+                    return;
+                }
+                if let Some(button) = el.closest("[data-table-action]").ok().flatten() {
+                    let action = attr(&button, "data-table-action");
+                    app.borrow_mut().run_table_action(&action);
                 }
             }
         });
@@ -1206,6 +1240,7 @@ impl WebApp {
             check.set_content_editable("false");
             append(block, check.as_ref());
         }
+        // 即使文本为空也保留一个文本节点，避免空块光标落到行首装饰（圆点/勾选框）之前。
         append(block, text(&doc, value).as_ref());
     }
 
@@ -1475,15 +1510,67 @@ impl WebApp {
         self.sync_from_editor();
     }
 
-    fn insert_table(&mut self) {
+    /// 请求插入表格：先弹出行列设置对话框，确认后再按目标区域插入。
+    fn request_table(&mut self, target: ContextTarget) {
+        self.table_target = target;
+        self.table_rows.set_value("2");
+        self.table_cols.set_value("2");
+        self.table_dialog.remove_attribute("hidden").ok();
+        self.table_rows.focus().ok();
+    }
+
+    fn hide_table_dialog(&mut self) {
+        self.table_dialog.set_attribute("hidden", "").ok();
+    }
+
+    fn run_table_action(&mut self, action: &str) {
+        if action == "cancel" {
+            self.hide_table_dialog();
+            return;
+        }
+        if action != "confirm" {
+            return;
+        }
+        let rows = self.table_rows.value().parse::<usize>().unwrap_or(0);
+        let cols = self.table_cols.value().parse::<usize>().unwrap_or(0);
+        if !(1..=20).contains(&rows) || !(1..=20).contains(&cols) {
+            self.set_status("web_table_invalid");
+            return;
+        }
+        self.hide_table_dialog();
+        let markdown = table_markdown(rows, cols);
+        if self.table_target == ContextTarget::Source {
+            let (start, end) = self.source_range();
+            self.replace_source_range(start, end, &markdown);
+        } else {
+            self.insert_table_markdown(&markdown);
+        }
+    }
+
+    /// 在所见即所得编辑区当前块之后插入表格，并聚焦第一个单元格。
+    fn insert_table_markdown(&mut self, markdown: &str) {
         let Some(block) = self.current_block() else {
             return;
         };
-        for table in markdown::render("| 列 1 | 列 2 |\n| :--- | ---: |\n|  |  |\n", true) {
+        for table in markdown::render(markdown, true) {
             insert_after(&block, &table);
+            if let Some(cell) = table
+                .query_selector("td")
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            {
+                cell.set_content_editable("true");
+                focus_block(&cell);
+                set_caret(&cell, 0);
+            }
         }
         self.ensure_trailing_block();
         self.sync_from_editor();
+    }
+
+    fn insert_table(&mut self) {
+        self.request_table(ContextTarget::Live);
     }
 
     /// 回车分块：返回 `true` 表示事件已被处理，需要阻止默认行为。
@@ -1726,6 +1813,7 @@ impl WebApp {
         if self.pending_close.take().is_some() {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
+        self.hide_table_dialog();
     }
 
     fn run_context_action(&mut self, action: &str) {
@@ -1749,6 +1837,7 @@ impl WebApp {
             }
             "bold" | "italic" | "code" | "link" | "heading" | "quote" | "list" | "task"
             | "rule" | "table" => self.run_action(action),
+            "insert-table" => self.request_table(ContextTarget::Source),
             _ => self.insert_source_snippet(action),
         }
     }
@@ -1859,7 +1948,6 @@ impl WebApp {
             "insert-task" => "\n- [ ] 任务项\n",
             "insert-quote" => "\n> 引用\n",
             "insert-code" => "\n```\n代码\n```\n",
-            "insert-table" => "\n| 列 1 | 列 2 |\n| :--- | ---: |\n|  |  |\n",
             _ => return,
         };
         let (start, end) = self.source_range();
@@ -1990,8 +2078,40 @@ const SHELL: &str = r#"
       </div>
     </div>
   </div>
+  <div class="dialog-backdrop" id="table-dialog-backdrop" hidden>
+    <div class="dialog">
+      <div class="dialog-title" data-i18n="web_table_dialog_title"></div>
+      <div class="table-fields">
+        <label><span data-i18n="web_table_rows"></span><input id="table-rows" type="number" min="1" max="20" value="2" /></label>
+        <label><span data-i18n="web_table_cols"></span><input id="table-cols" type="number" min="1" max="20" value="2" /></label>
+      </div>
+      <div class="dialog-actions">
+        <button data-table-action="confirm" data-i18n="web_table_confirm"></button>
+        <button data-table-action="cancel" data-i18n="web_cancel"></button>
+      </div>
+    </div>
+  </div>
 </div>
 "#;
+
+/// 生成指定行列数的 Markdown 表格：第一行作表头，其余为空数据行。
+fn table_markdown(rows: usize, cols: usize) -> String {
+    let header = (1..=cols)
+        .map(|index| format!("列 {index}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let divider = (1..=cols)
+        .map(|index| if index == 1 { ":---" } else { "---:" })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut lines = vec![format!("\n| {header} |\n| {divider} |")];
+    for _ in 1..rows {
+        let cells = vec![""; cols].join(" | ");
+        lines.push(format!("| {cells} |"));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
 
 fn new_block(doc: &Document, tag: &str, kind: &str) -> HtmlElement {
     let block = element(doc, tag, "md-block");

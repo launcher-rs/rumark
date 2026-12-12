@@ -116,7 +116,18 @@ pub fn set_caret(root: &Element, offset: usize) {
     };
     let nodes = text_nodes(root);
     if nodes.is_empty() {
-        let _ = range.set_start(root, 0);
+        // 空块若带行首装饰（列表圆点 / 任务勾选框），把光标放到装饰之后，
+        // 否则 set_start(root, 0) 会让光标显示在圆点前面。
+        let skip = root
+            .first_child()
+            .filter(|first| {
+                first
+                    .dyn_ref::<Element>()
+                    .is_some_and(|el| el.class_list().contains("md-check"))
+            })
+            .map(|_| 1)
+            .unwrap_or(0);
+        let _ = range.set_start(root, skip);
         range.collapse();
     } else {
         let mut remaining = offset;

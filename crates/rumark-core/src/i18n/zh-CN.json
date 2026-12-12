@@ -405,5 +405,10 @@
   "web_close_discard": "不保存",
   "web_cancel": "取消",
   "web_status_unsupported": "仅支持 Markdown 文件",
-  "web_status_files_loaded": "已打开文件"
+  "web_status_files_loaded": "已打开文件",
+  "web_table_dialog_title": "插入表格",
+  "web_table_rows": "行数",
+  "web_table_cols": "列数",
+  "web_table_confirm": "插入",
+  "web_table_invalid": "行列数需在 1 到 20 之间"
 }
