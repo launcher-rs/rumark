@@ -645,7 +645,7 @@ impl WebApp {
     }
 
     fn restore_theme(&mut self) {
-        let theme = load_theme().unwrap_or_else(|| "dark".to_string());
+        let theme = load_theme().unwrap_or_else(|| "light".to_string());
         self.set_theme(&theme);
     }
 

@@ -11,8 +11,15 @@ use web_sys::{Document, Element, HtmlElement, Node};
 use crate::dom::{append, attr, clear, element, set_attr, text};
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
+///
+/// pulldown-cmark 0.13 的 `ENABLE_GFM` 只开启 blockquote 标签，表格、任务列表等
+/// 需要单独开启，不能依赖该聚合开关。
 fn parser_options() -> Options {
     let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_MATH);
     options
@@ -155,7 +162,8 @@ impl BlockBuilder {
             }
             Tag::BlockQuote(_) => self.quote_depth += 1,
             Tag::List(start) => {
-                let first = start.unwrap_or(1);
+                // pulldown-cmark 用 None 表示无序列表；以 0 占位区别于有序列表的起始序号。
+                let first = start.unwrap_or(0);
                 self.list_counters.push(first);
                 self.list_stack.push(first);
             }
@@ -207,7 +215,11 @@ impl BlockBuilder {
                 self.table = Some(tbody);
                 self.current = Some(block);
             }
-            Tag::TableHead => self.table_head = true,
+            Tag::TableHead => {
+                self.table_head = true;
+                self.table_row = Some(element(&self.doc, "tr", ""));
+                self.table_cell_index = 0;
+            }
             Tag::TableRow => {
                 self.table_row = Some(element(&self.doc, "tr", ""));
                 self.table_cell_index = 0;
@@ -259,10 +271,7 @@ impl BlockBuilder {
                 self.list_stack.pop();
                 self.list_counters.pop();
             }
-            TagEnd::Item => {
-                self.checked = None;
-                self.finish_block();
-            }
+            TagEnd::Item => self.finish_block(),
             TagEnd::CodeBlock => {
                 self.code_target = None;
                 self.finish_block();
@@ -272,7 +281,12 @@ impl BlockBuilder {
                 self.table_alignments.clear();
                 self.finish_block();
             }
-            TagEnd::TableHead => self.table_head = false,
+            TagEnd::TableHead => {
+                if let (Some(body), Some(row)) = (self.table.as_ref(), self.table_row.take()) {
+                    append(body, &row);
+                }
+                self.table_head = false;
+            }
             TagEnd::TableRow => {
                 if let (Some(body), Some(row)) = (self.table.as_ref(), self.table_row.take()) {
                     append(body, &row);
@@ -425,15 +439,23 @@ fn alignment_class(alignment: Alignment) -> &'static str {
 pub fn to_markdown(root: &Element) -> String {
     let mut out = String::new();
     let mut counters: Vec<u64> = Vec::new();
+    let mut previous: Option<String> = None;
     let mut child = root.first_child();
     while let Some(node) = child {
         if let Some(el) = node.dyn_ref::<Element>() {
+            let kind = attr(el, "data-block");
             let block = block_to_markdown(el, &mut counters);
             if !block.is_empty() {
-                if !out.is_empty() {
+                if let Some(prev_kind) = &previous {
+                    // 表格必须与前一个块空一行，否则再次解析时会被当成普通段落。
+                    let need_blank = kind == "table" || prev_kind == "table";
                     out.push('\n');
+                    if need_blank {
+                        out.push('\n');
+                    }
                 }
                 out.push_str(&block);
+                previous = Some(kind);
             }
         }
         child = node.next_sibling();
