@@ -1,0 +1,176 @@
+//! 浏览器 DOM 小工具。
+//!
+//! Web 编辑器直接用原生 DOM 承载所见即所得内容，这些函数集中处理元素创建、
+//! 光标位置换算和节点遍历，避免 `main.rs` 被底层 API 淹没。
+
+use wasm_bindgen::JsCast;
+use web_sys::{Document, Element, EventTarget, HtmlElement, Node, Range};
+
+/// 取当前页面文档；浏览器环境下必然存在。
+pub fn document() -> Document {
+    web_sys::window()
+        .expect("浏览器窗口应存在")
+        .document()
+        .expect("页面文档应存在")
+}
+
+/// 创建带类名的 HTML 元素。
+pub fn element(doc: &Document, tag: &str, class: &str) -> HtmlElement {
+    let el = doc.create_element(tag).expect("创建元素失败");
+    let el: HtmlElement = el.dyn_into().expect("元素应为 HtmlElement");
+    if !class.is_empty() {
+        el.set_class_name(class);
+    }
+    el
+}
+
+/// 创建文本节点。
+pub fn text(doc: &Document, value: &str) -> Node {
+    doc.create_text_node(value).into()
+}
+
+/// 追加子节点。
+pub fn append(parent: &Node, child: &Node) {
+    let _ = parent.append_child(child);
+}
+
+/// 清空元素内容。
+pub fn clear(el: &Element) {
+    while let Some(first) = el.first_child() {
+        let _ = el.remove_child(&first);
+    }
+}
+
+/// 设置属性（空值等价于移除）。
+pub fn set_attr(el: &Element, name: &str, value: &str) {
+    if value.is_empty() {
+        let _ = el.remove_attribute(name);
+    } else {
+        let _ = el.set_attribute(name, value);
+    }
+}
+
+/// 读取属性，缺失时返回空串。
+pub fn attr(el: &Element, name: &str) -> String {
+    el.get_attribute(name).unwrap_or_default()
+}
+
+/// 把节点规整为元素；文本节点取其父元素。
+pub fn as_element(node: &Node) -> Option<Element> {
+    node.dyn_ref::<Element>()
+        .cloned()
+        .or_else(|| node.parent_element())
+}
+
+/// 从事件目标向上找最近的元素。
+pub fn event_element(target: &EventTarget) -> Option<Element> {
+    target.dyn_ref::<Element>().cloned().or_else(|| {
+        target
+            .dyn_ref::<Node>()
+            .and_then(|node| node.parent_element())
+    })
+}
+
+/// 从节点向上找到所属编辑块。
+pub fn closest_block(node: &Node) -> Option<HtmlElement> {
+    let el = as_element(node)?;
+    el.closest("[data-block]")
+        .ok()
+        .flatten()?
+        .dyn_into::<HtmlElement>()
+        .ok()
+}
+
+/// 当前选区范围。
+pub fn selected_range(doc: &Document) -> Option<Range> {
+    let selection = doc.default_view()?.get_selection().ok()??;
+    if selection.range_count() == 0 {
+        return None;
+    }
+    selection.get_range_at(0).ok()
+}
+
+/// 光标在元素内按 UTF-16 单元计数的偏移；选区不在元素内时返回 `None`。
+pub fn caret_offset(root: &Element) -> Option<usize> {
+    let range = selected_range(&root.owner_document()?)?;
+    let container = range.start_container().ok()?;
+    let offset = range.start_offset().ok()?;
+    if !root.contains(Some(&container)) {
+        return None;
+    }
+    let doc = root.owner_document()?;
+    let prefix = doc.create_range().ok()?;
+    let _ = prefix.set_start_before(root);
+    let _ = prefix.set_end(&container, offset);
+    let value = prefix.to_string().as_string().unwrap_or_default();
+    Some(value.encode_utf16().count())
+}
+
+/// 把光标放到元素内指定 UTF-16 偏移处。
+pub fn set_caret(root: &Element, offset: usize) {
+    let Some(doc) = root.owner_document() else {
+        return;
+    };
+    let Ok(range) = doc.create_range() else {
+        return;
+    };
+    let nodes = text_nodes(root);
+    if nodes.is_empty() {
+        let _ = range.set_start(root, 0);
+        range.collapse();
+    } else {
+        let mut remaining = offset;
+        let mut placed = false;
+        for node in &nodes {
+            let len = node
+                .text_content()
+                .unwrap_or_default()
+                .encode_utf16()
+                .count();
+            if remaining <= len {
+                let _ = range.set_start(node, remaining as u32);
+                range.collapse();
+                placed = true;
+                break;
+            }
+            remaining -= len;
+        }
+        if !placed {
+            let last = nodes.last().expect("非空节点列表");
+            let len = last
+                .text_content()
+                .unwrap_or_default()
+                .encode_utf16()
+                .count();
+            let _ = range.set_start(last, len as u32);
+            range.collapse();
+        }
+    }
+    if let Some(selection) = doc
+        .default_view()
+        .and_then(|window| window.get_selection().ok())
+        .flatten()
+    {
+        let _ = selection.remove_all_ranges();
+        let _ = selection.add_range(&range);
+    }
+}
+
+/// 递归收集元素内的文本节点（按文档顺序）。
+pub fn text_nodes(root: &Node) -> Vec<Node> {
+    let mut result = Vec::new();
+    collect_text_nodes(root, &mut result);
+    result
+}
+
+fn collect_text_nodes(node: &Node, out: &mut Vec<Node>) {
+    if node.node_type() == Node::TEXT_NODE {
+        out.push(node.clone());
+        return;
+    }
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        collect_text_nodes(&current, out);
+        child = current.next_sibling();
+    }
+}

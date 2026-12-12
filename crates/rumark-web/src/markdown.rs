@@ -1,0 +1,657 @@
+//! Markdown 与可编辑 DOM 的双向转换。
+//!
+//! 解析时把每个 Markdown 块摊平成编辑区的一个 `data-block` 元素，块内用真实
+//! `<strong>` / `<em>` / `<code>` / `<a>` 等元素表达行内样式；反向序列化时按同样
+//! 的元素语义还原 Markdown。这样用户在编辑区看到的就是最终排版，而不是 Markdown 记号。
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use wasm_bindgen::JsCast;
+use web_sys::{Document, Element, HtmlElement, Node};
+
+use crate::dom::{append, attr, clear, element, set_attr, text};
+
+/// 解析选项：与桌面端预览保持一致的 GFM 子集。
+fn parser_options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_GFM);
+    options.insert(Options::ENABLE_MATH);
+    options
+}
+
+/// 标题大纲条目：层级与纯文本标题。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    pub level: u8,
+    pub text: String,
+}
+
+/// 从 Markdown 中提取标题，供大纲侧栏使用。
+pub fn headings(md: &str) -> Vec<Heading> {
+    let mut result = Vec::new();
+    let mut current: Option<(u8, String)> = None;
+    for event in Parser::new_ext(md, parser_options()) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                current = Some((heading_level(level), String::new()));
+            }
+            Event::Text(value) | Event::Code(value) => {
+                if let Some((_, text)) = current.as_mut() {
+                    text.push_str(&value);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, text)) = current.take() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        result.push(Heading { level, text });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+/// 把 Markdown 解析成一组可编辑的块元素。
+pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
+    let doc = crate::dom::document();
+    let mut builder = BlockBuilder::new(doc, editable);
+    for event in Parser::new_ext(md, parser_options()) {
+        builder.handle(event);
+    }
+    builder.finish()
+}
+
+struct BlockBuilder {
+    doc: Document,
+    editable: bool,
+    blocks: Vec<HtmlElement>,
+    current: Option<HtmlElement>,
+    inline_stack: Vec<HtmlElement>,
+    list_stack: Vec<u64>,
+    list_counters: Vec<u64>,
+    quote_depth: usize,
+    code_target: Option<HtmlElement>,
+    table: Option<HtmlElement>,
+    table_row: Option<HtmlElement>,
+    table_cell: Option<HtmlElement>,
+    table_alignments: Vec<Alignment>,
+    table_cell_index: usize,
+    table_head: bool,
+    image: Option<(HtmlElement, String)>,
+    checked: Option<bool>,
+}
+
+impl BlockBuilder {
+    fn new(doc: Document, editable: bool) -> Self {
+        Self {
+            doc,
+            editable,
+            blocks: Vec::new(),
+            current: None,
+            inline_stack: Vec::new(),
+            list_stack: Vec::new(),
+            list_counters: Vec::new(),
+            quote_depth: 0,
+            code_target: None,
+            table: None,
+            table_row: None,
+            table_cell: None,
+            table_alignments: Vec::new(),
+            table_cell_index: 0,
+            table_head: false,
+            image: None,
+            checked: None,
+        }
+    }
+
+    fn handle(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(tag) => self.end(tag),
+            Event::Text(value) => {
+                if let Some((_, alt)) = self.image.as_mut() {
+                    alt.push_str(&value);
+                } else {
+                    self.append_text(&value);
+                }
+            }
+            Event::Code(value) => {
+                if self.image.is_some() {
+                    return;
+                }
+                self.push_inline("code", "md-code");
+                self.append_text(&value);
+                self.inline_stack.pop();
+            }
+            Event::InlineMath(value) => self.math(value.as_ref(), false),
+            Event::DisplayMath(value) => self.math(value.as_ref(), true),
+            Event::SoftBreak => {
+                if self.code_target.is_none() {
+                    self.append_node(&text(&self.doc, "\n"));
+                }
+            }
+            Event::HardBreak => {
+                if self.code_target.is_none() {
+                    self.append_node(&self.doc.create_element("br").expect("创建 br 失败").into());
+                }
+            }
+            Event::TaskListMarker(checked) => self.checked = Some(checked),
+            Event::Html(value) | Event::InlineHtml(value) => self.append_text(&value),
+            Event::FootnoteReference(value) => self.append_text(&format!("[^{value}]")),
+            Event::Rule => self.rule(),
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Paragraph => self.begin_block("p", "paragraph"),
+            Tag::Heading { level, .. } => {
+                let level = heading_level(level);
+                let block = self.make_block(&format!("h{level}"), "heading");
+                set_attr(&block, "data-level", &level.to_string());
+                self.current = Some(block);
+            }
+            Tag::BlockQuote(_) => self.quote_depth += 1,
+            Tag::List(start) => {
+                let first = start.unwrap_or(1);
+                self.list_counters.push(first);
+                self.list_stack.push(first);
+            }
+            Tag::Item => {
+                let ordered = self.list_stack.last().copied().is_some_and(|n| n > 0);
+                let number = self.list_counters.last_mut().map(|n| {
+                    let current = *n;
+                    *n += 1;
+                    current
+                });
+                let block = self.make_block("div", "list");
+                set_attr(
+                    &block,
+                    "data-list",
+                    if ordered { "ordered" } else { "bullet" },
+                );
+                set_attr(
+                    &block,
+                    "data-indent",
+                    &(self.list_stack.len() - 1).to_string(),
+                );
+                if let Some(number) = number {
+                    set_attr(&block, "data-number", &number.to_string());
+                }
+                self.current = Some(block);
+            }
+            Tag::CodeBlock(kind) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(value) => value.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                let block = self.make_block("pre", "code");
+                block.set_class_name("md-block md-code-block");
+                set_attr(&block, "data-lang", &lang);
+                let code = element(&self.doc, "code", "");
+                code.set_content_editable(if self.editable { "true" } else { "false" });
+                append(&block, &code);
+                self.code_target = Some(code);
+                self.current = Some(block);
+            }
+            Tag::Table(alignments) => {
+                self.table_alignments = alignments;
+                let block = self.make_block("div", "table");
+                block.set_class_name("md-block md-table-block");
+                let table = element(&self.doc, "table", "md-table");
+                let tbody = element(&self.doc, "tbody", "");
+                append(&table, &tbody);
+                append(&block, &table);
+                self.table = Some(tbody);
+                self.current = Some(block);
+            }
+            Tag::TableHead => self.table_head = true,
+            Tag::TableRow => {
+                self.table_row = Some(element(&self.doc, "tr", ""));
+                self.table_cell_index = 0;
+            }
+            Tag::TableCell => {
+                let tag = if self.table_head { "th" } else { "td" };
+                let cell = element(&self.doc, tag, "");
+                cell.set_content_editable(if self.editable { "true" } else { "false" });
+                if let Some(alignment) = self.table_alignments.get(self.table_cell_index).copied() {
+                    set_attr(&cell, "data-align", alignment_class(alignment));
+                }
+                self.table_cell_index += 1;
+                self.table_cell = Some(cell);
+            }
+            Tag::Emphasis => self.push_inline("em", "md-emphasis"),
+            Tag::Strong => self.push_inline("strong", "md-strong"),
+            Tag::Strikethrough => self.push_inline("del", "md-strike"),
+            Tag::Superscript => self.push_inline("sup", "md-superscript"),
+            Tag::Subscript => self.push_inline("sub", "md-subscript"),
+            Tag::Link { dest_url, .. } => {
+                let link = element(&self.doc, "a", "md-link");
+                set_attr(&link, "href", &dest_url);
+                set_attr(&link, "data-href", &dest_url);
+                self.push_inline_element(link);
+            }
+            Tag::Image { dest_url, .. } => {
+                let image = element(&self.doc, "span", "md-image");
+                set_attr(&image, "data-src", &dest_url);
+                image.set_content_editable("false");
+                let label = format!("图片: {dest_url}");
+                append(&image, &text(&self.doc, &label));
+                self.append_node(&image);
+                self.image = Some((image, String::new()));
+            }
+            Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition
+            | Tag::HtmlBlock
+            | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph | TagEnd::Heading(_) => self.finish_block(),
+            TagEnd::BlockQuote(_) => self.quote_depth = self.quote_depth.saturating_sub(1),
+            TagEnd::List(_) => {
+                self.list_stack.pop();
+                self.list_counters.pop();
+            }
+            TagEnd::Item => {
+                self.checked = None;
+                self.finish_block();
+            }
+            TagEnd::CodeBlock => {
+                self.code_target = None;
+                self.finish_block();
+            }
+            TagEnd::Table => {
+                self.table = None;
+                self.table_alignments.clear();
+                self.finish_block();
+            }
+            TagEnd::TableHead => self.table_head = false,
+            TagEnd::TableRow => {
+                if let (Some(body), Some(row)) = (self.table.as_ref(), self.table_row.take()) {
+                    append(body, &row);
+                }
+            }
+            TagEnd::TableCell => {
+                if let (Some(row), Some(cell)) = (self.table_row.as_ref(), self.table_cell.take()) {
+                    append(row, &cell);
+                }
+            }
+            TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Link
+            | TagEnd::Superscript
+            | TagEnd::Subscript => {
+                self.inline_stack.pop();
+            }
+            TagEnd::Image => {
+                if let Some((image, alt)) = self.image.take() {
+                    set_attr(&image, "data-alt", &alt);
+                    crate::dom::clear(&image);
+                    append(
+                        &image,
+                        &text(
+                            &self.doc,
+                            &format!("图片: {}", if alt.is_empty() { "未命名" } else { &alt }),
+                        ),
+                    );
+                }
+            }
+            TagEnd::FootnoteDefinition
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition
+            | TagEnd::HtmlBlock
+            | TagEnd::MetadataBlock(_) => {}
+        }
+    }
+
+    fn begin_block(&mut self, tag: &str, kind: &str) {
+        self.current = Some(self.make_block(tag, kind));
+    }
+
+    fn make_block(&self, tag: &str, kind: &str) -> HtmlElement {
+        let block = element(&self.doc, tag, "md-block");
+        set_attr(&block, "data-block", kind);
+        if self.quote_depth > 0 {
+            set_attr(&block, "data-quote", &self.quote_depth.to_string());
+        }
+        if matches!(kind, "paragraph" | "heading" | "list") || (kind == "code" && self.editable) {
+            block.set_content_editable(if self.editable { "true" } else { "false" });
+            block.set_spellcheck(false);
+        }
+        block
+    }
+
+    fn finish_block(&mut self) {
+        if let Some(block) = self.current.take() {
+            if let Some(checked) = self.checked.take() {
+                set_attr(&block, "data-checked", if checked { "1" } else { "0" });
+                let check = element(&self.doc, "span", "md-check");
+                check.set_content_editable("false");
+                if let Some(first) = block.first_child() {
+                    let _ = block.insert_before(&check, Some(&first));
+                } else {
+                    append(&block, &check);
+                }
+            }
+            self.blocks.push(block);
+        }
+        self.inline_stack.clear();
+    }
+
+    fn push_inline(&mut self, tag: &str, class: &str) {
+        let el = element(&self.doc, tag, class);
+        self.push_inline_element(el);
+    }
+
+    fn push_inline_element(&mut self, el: HtmlElement) {
+        self.append_node(&el);
+        self.inline_stack.push(el);
+    }
+
+    fn math(&mut self, value: &str, display: bool) {
+        let el = element(&self.doc, "span", "md-math");
+        set_attr(&el, "data-math", if display { "display" } else { "inline" });
+        self.append_node(&el);
+        append(&el, &text(&self.doc, value));
+    }
+
+    fn append_text(&mut self, value: &str) {
+        let node = text(&self.doc, value);
+        self.append_node(&node);
+    }
+
+    fn append_node(&mut self, node: &Node) {
+        if let Some(code) = self.code_target.as_ref() {
+            append(code, node);
+            return;
+        }
+        if let Some(cell) = self.table_cell.as_ref() {
+            append(cell, node);
+            return;
+        }
+        if let Some(inline) = self.inline_stack.last() {
+            append(inline, node);
+            return;
+        }
+        if let Some(current) = self.current.as_ref() {
+            append(current, node);
+        }
+    }
+
+    fn rule(&mut self) {
+        let block = self.make_block("hr", "rule");
+        block.set_content_editable("false");
+        self.blocks.push(block);
+    }
+
+    fn finish(mut self) -> Vec<HtmlElement> {
+        if self.current.is_some() {
+            self.finish_block();
+        }
+        self.blocks
+    }
+}
+
+fn heading_level(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn alignment_class(alignment: Alignment) -> &'static str {
+    match alignment {
+        Alignment::None => "",
+        Alignment::Left => "left",
+        Alignment::Center => "center",
+        Alignment::Right => "right",
+    }
+}
+
+/// 把编辑区 DOM 反向序列化为 Markdown。
+pub fn to_markdown(root: &Element) -> String {
+    let mut out = String::new();
+    let mut counters: Vec<u64> = Vec::new();
+    let mut child = root.first_child();
+    while let Some(node) = child {
+        if let Some(el) = node.dyn_ref::<Element>() {
+            let block = block_to_markdown(el, &mut counters);
+            if !block.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&block);
+            }
+        }
+        child = node.next_sibling();
+    }
+    out
+}
+
+fn block_to_markdown(el: &Element, counters: &mut Vec<u64>) -> String {
+    let kind = attr(el, "data-block");
+    let quote = attr(el, "data-quote").parse::<usize>().unwrap_or(0);
+    let prefix = "> ".repeat(quote);
+    match kind.as_str() {
+        "heading" => {
+            let level = attr(el, "data-level")
+                .parse::<usize>()
+                .unwrap_or(1)
+                .clamp(1, 6);
+            format!(
+                "{prefix}{} {}",
+                "#".repeat(level),
+                inline_to_markdown(el, false)
+            )
+        }
+        "paragraph" => format!("{prefix}{}", inline_to_markdown(el, false)),
+        "list" => {
+            let indent = attr(el, "data-indent").parse::<usize>().unwrap_or(0);
+            while counters.len() <= indent {
+                counters.push(1);
+            }
+            let marker = if attr(el, "data-list") == "ordered" {
+                let number = attr(el, "data-number")
+                    .parse::<u64>()
+                    .unwrap_or(counters[indent]);
+                counters[indent] = number + 1;
+                format!("{number}. ")
+            } else {
+                counters[indent] = 1;
+                "- ".to_string()
+            };
+            let task = match attr(el, "data-checked").as_str() {
+                "1" => Some("[x] "),
+                "0" => Some("[ ] "),
+                _ => None,
+            };
+            format!(
+                "{prefix}{}{}{}{}",
+                "  ".repeat(indent),
+                marker,
+                task.unwrap_or(""),
+                inline_to_markdown(el, false)
+            )
+        }
+        "code" => {
+            let lang = attr(el, "data-lang");
+            let code = el.text_content().unwrap_or_default();
+            format!("{prefix}```{lang}\n{code}\n```")
+        }
+        "rule" => format!("{prefix}---"),
+        "table" => table_to_markdown(el, &prefix),
+        _ => format!("{prefix}{}", inline_to_markdown(el, false)),
+    }
+}
+
+fn table_to_markdown(el: &Element, prefix: &str) -> String {
+    let Some(table) = el.query_selector("table").ok().flatten() else {
+        return String::new();
+    };
+    let mut rows = Vec::new();
+    let mut alignments = Vec::new();
+    let mut node = table.first_child();
+    while let Some(current) = node {
+        if current
+            .dyn_ref::<Element>()
+            .is_some_and(|row| row.tag_name() == "TBODY")
+        {
+            let mut row_node = current.first_child();
+            while let Some(row) = row_node {
+                if let Some(row_el) = row.dyn_ref::<Element>()
+                    && row_el.tag_name() == "TR"
+                {
+                    let mut cells = Vec::new();
+                    let mut cell_node = row.first_child();
+                    while let Some(cell) = cell_node {
+                        if let Some(cell_el) = cell.dyn_ref::<Element>() {
+                            let value = inline_to_markdown(cell_el, false)
+                                .replace('|', "\\|")
+                                .trim()
+                                .to_string();
+                            cells.push(value);
+                            if cell_el.tag_name() == "TH" {
+                                alignments.push(match attr(cell_el, "data-align").as_str() {
+                                    "left" => ":---",
+                                    "right" => "---:",
+                                    "center" => ":---:",
+                                    _ => "---",
+                                });
+                            }
+                        }
+                        cell_node = cell.next_sibling();
+                    }
+                    rows.push(format!("| {} |", cells.join(" | ")));
+                }
+                row_node = row.next_sibling();
+            }
+        }
+        node = current.next_sibling();
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    let divider = format!("| {} |", alignments.join(" | "));
+    let mut result = vec![rows[0].clone(), divider];
+    result.extend(rows.iter().skip(1).cloned());
+    result
+        .iter()
+        .map(|row| format!("{prefix}{row}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 递归序列化行内元素。
+pub fn inline_to_markdown(node: &Node, code_mode: bool) -> String {
+    if node.node_type() == Node::TEXT_NODE {
+        let value = node.text_content().unwrap_or_default();
+        return if code_mode {
+            escape_code(&value)
+        } else {
+            escape_inline(&value)
+        };
+    }
+    let Some(el) = node.dyn_ref::<Element>() else {
+        return String::new();
+    };
+    match el.tag_name().as_str() {
+        "BR" => return "  \n".to_string(),
+        "IMG" => {
+            let src = attr(el, "data-src");
+            let alt = attr(el, "data-alt");
+            return format!("![{alt}]({src})");
+        }
+        _ => {}
+    }
+    if el.class_name().contains("md-check") {
+        return String::new();
+    }
+    if el.class_name().contains("md-image") {
+        let src = attr(el, "data-src");
+        let alt = attr(el, "data-alt");
+        return format!("![{alt}]({src})");
+    }
+    if el.class_name().contains("md-math") {
+        let value = el.text_content().unwrap_or_default();
+        return if attr(el, "data-math") == "display" {
+            format!("$${value}$$")
+        } else {
+            format!("${value}$")
+        };
+    }
+
+    let children = |code: bool| -> String {
+        let mut out = String::new();
+        let mut child = el.first_child();
+        while let Some(node) = child {
+            out.push_str(&inline_to_markdown(&node, code));
+            child = node.next_sibling();
+        }
+        out
+    };
+
+    match el.tag_name().as_str() {
+        "STRONG" | "B" => format!("**{}**", children(code_mode)),
+        "EM" | "I" => format!("*{}*", children(code_mode)),
+        "DEL" | "S" => format!("~~{}~~", children(code_mode)),
+        "SUP" => format!("^{}^", children(code_mode)),
+        "SUB" => format!("~{}~", children(code_mode)),
+        "CODE" => {
+            let value = children(true);
+            if value.contains('`') {
+                format!("`` {value} ``")
+            } else {
+                format!("`{value}`")
+            }
+        }
+        "A" => {
+            let label = children(code_mode);
+            let href = attr(el, "data-href");
+            if href.is_empty() {
+                label
+            } else {
+                format!("[{label}]({href})")
+            }
+        }
+        _ => children(code_mode),
+    }
+}
+
+fn escape_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '#' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_code(value: &str) -> String {
+    value.replace('`', "\\`")
+}
+
+/// 清空容器并渲染给定 Markdown。
+pub fn render_into(root: &Element, md: &str, editable: bool) {
+    clear(root);
+    for block in render(md, editable) {
+        append(root, &block);
+    }
+}

@@ -1,737 +1,1663 @@
-//! 拾墨 Web：基于 rgpui wasm 的 Markdown 编辑器。
+//! 拾墨 Web：浏览器原生 DOM 承载的所见即所得 Markdown 编辑器。
 //!
-//! Web 平台下 `run_embedded` 会立即返回，因此必须用线程局部变量保活
-//! `ApplicationHandle`，否则事件闭包会被回收并触发 wasm-bindgen panic。
+//! 这一版不再把 Markdown 记号和预览拆成两块：正文就是渲染后的 DOM，用户直接修改
+//! 标题、列表、引用和行内样式，Rust 侧维护 DOM 与 Markdown 的双向映射。
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use rgpui::*;
-use rgpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, ButtonVariants, Context,
-    input_ui::{InputEvent, InputState, TextArea},
-};
-use rumark_core::i18n::I18nManager;
+mod dom;
+mod markdown;
+
 use std::cell::RefCell;
+use std::rc::Rc;
 
-// Ctrl+S 下载动作。
-actions!(rumark_web, [SaveDocument]);
+use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
+use web_sys::{
+    Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlTextAreaElement,
+    KeyboardEvent, Node,
+};
 
-#[cfg(target_family = "wasm")]
+use rumark_core::i18n::I18nManager;
+use serde::{Deserialize, Serialize};
+
+use crate::dom::{
+    append, attr, caret_offset, closest_block, document, element, event_element, selected_range,
+    set_attr, set_caret, text,
+};
+
+// 保存事件闭包并保活应用，避免 wasm-bindgen 回调被回收。
 thread_local! {
-    /// Web 平台 run_embedded 返回后立即返回，句柄必须保活，否则事件闭包会被回收。
-    static APPLICATION: RefCell<Option<rgpui::ApplicationHandle>> = const { RefCell::new(None) };
+    static APP: RefCell<Option<Rc<RefCell<WebApp>>>> = const { RefCell::new(None) };
 }
+
+const LEGACY_DRAFT_KEY: &str = "rumark-web-draft";
+const SESSION_KEY: &str = "rumark-web-session";
+const THEME_KEY: &str = "rumark-web-theme";
 
 const SAMPLE_MD: &str = r#"# 拾墨 Web
 
-这是一个运行在浏览器里的 **Markdown 编辑器**（基于 `rgpui` wasm）。
+这是一份可以直接编辑的 Markdown 文档。标题、列表和强调样式都**所见即所得**，不再显示 `#`、`**` 这类记号。
 
-## 已接通
+## 快速上手
 
-- workspace 多 crate：`rumark` / `rumark-core` / `rumark-web`
-- 共享 crate `rumark-core`（i18n / 文本偏移 / 应用标识）
-- 实时预览、模式切换、本地打开/下载、状态栏
+- 在空段落输入 `# ` 会变成一级标题，`## ` 变成二级
+- 输入 `- ` 创建列表，`1. ` 创建有序列表，`- [ ] ` 创建任务列表
+- 输入 `> ` 创建引用，输入三个反引号加回车创建代码块
+- 选中文字后按 `Ctrl+B` / `Ctrl+I` 加粗或斜体，`Ctrl+K` 插入链接
+- 按 `Ctrl+S` 下载当前 `.md` 文件
 
-## 下一步
+> 提示：切换到「源码」可以检查对应的 Markdown，切换回「所见即所得」继续编辑。
 
-1. 把编辑器核心下沉到 `rumark-core`
-2. 抽象桌面能力（存储 / 网络 / 对话框）
-3. 接入真实块编辑器 UI（所见即所得）
-
-> 提示：在源码区任意修改，预览会立即更新。
-
-`cargo build --target wasm32-unknown-unknown`
+| 能力 | 状态 |
+| :--- | ---: |
+| 块级排版 | 已支持 |
+| 行内样式 | 已支持 |
 "#;
 
+/// 编辑器视图模式。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
-    Split,
+    Live,
     Source,
     Preview,
 }
 
+impl ViewMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Live => "live",
+            ViewMode::Source => "source",
+            ViewMode::Preview => "preview",
+        }
+    }
+}
+
+/// 一个 tab 对应一份独立文档；Markdown 是持久化的唯一数据源。
+#[derive(Clone, Serialize, Deserialize)]
+struct DocumentTab {
+    name: String,
+    markdown: String,
+}
+
+/// 浏览器本地保存的会话状态。
+#[derive(Serialize, Deserialize)]
+struct SessionState {
+    tabs: Vec<DocumentTab>,
+    active: usize,
+}
+
+struct WebApp {
+    i18n: I18nManager,
+    root: HtmlElement,
+    toolbar: HtmlElement,
+    tabs_bar: HtmlElement,
+    outline: HtmlElement,
+    editor: HtmlElement,
+    source: HtmlTextAreaElement,
+    preview: HtmlElement,
+    status: HtmlElement,
+    lines: HtmlElement,
+    chars: HtmlElement,
+    file_name: HtmlElement,
+    theme_button: HtmlElement,
+    mode: ViewMode,
+    tabs: Vec<DocumentTab>,
+    active_tab: usize,
+    handlers: Vec<Closure<dyn FnMut(Event)>>,
+}
+
 fn main() {
     #[cfg(target_family = "wasm")]
-    rgpui_platform::web_init();
+    console_error_panic_hook::set_once();
 
-    // 开启 DOM 层：让预览等静态文本成为真实 DOM 文本，可被浏览器原生选中/复制。
-    #[cfg(target_family = "wasm")]
-    rgpui::set_dom_layer_enabled(true);
+    let app = Rc::new(RefCell::new(WebApp::new()));
+    app.borrow_mut().wire(app.clone());
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(app);
+    });
+}
 
-    let app = {
-        #[cfg(target_family = "wasm")]
-        {
-            rgpui_platform::single_threaded_web()
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            rgpui_platform::application()
-        }
-    };
+impl WebApp {
+    fn new() -> Self {
+        let doc = document();
+        let root = element(&doc, "div", "app");
+        root.set_id("rumark-app");
+        root.set_inner_html(SHELL);
 
-    let launch = move |cx: &mut App| {
-        rgpui::theme::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        rgpui::input_ui::init(cx);
-        I18nManager::init_with_language_id(cx, "zh-CN");
-
-        // Ctrl+S：下载当前文档
-        cx.on_global_action(SaveDocument, Some("ctrl-s"), |window, cx| {
-            if let Some(Some(root)) = window.root::<RumarkWebApp>() {
-                root.update(cx, |this, cx| this.download_file(cx));
-            }
-        });
-
-        let options = WindowOptions {
-            window_bounds: None,
-            ..Default::default()
+        let query_el = |selector: &str| -> HtmlElement {
+            root.query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+                .unwrap_or_else(|| panic!("缺少界面元素: {selector}"))
+        };
+        let query_textarea = |selector: &str| -> HtmlTextAreaElement {
+            root.query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+                .unwrap_or_else(|| panic!("缺少输入框: {selector}"))
         };
 
-        cx.open_window(options, |window, cx| {
-            cx.new(|cx| RumarkWebApp::new(window, cx))
-        })
-        .expect("open window");
-    };
+        let i18n = I18nManager::new_with_language_id("zh-CN");
+        let session = load_session();
+        let initial = session.tabs[session.active].markdown.clone();
+        let mut app = Self {
+            i18n,
+            toolbar: query_el(".toolbar"),
+            tabs_bar: query_el("#tabs"),
+            outline: query_el("#outline"),
+            editor: query_el("#editor"),
+            source: query_textarea("#source"),
+            preview: query_el("#preview"),
+            status: query_el("#status"),
+            lines: query_el("#lines"),
+            chars: query_el("#chars"),
+            file_name: query_el("#file-name"),
+            theme_button: query_el("[data-action='theme']"),
+            root,
+            mode: ViewMode::Live,
+            tabs: session.tabs,
+            active_tab: session.active,
+            handlers: Vec::new(),
+        };
 
-    #[cfg(target_family = "wasm")]
-    APPLICATION.with(|application| {
-        *application.borrow_mut() = Some(app.run_embedded(launch));
-    });
-    #[cfg(not(target_family = "wasm"))]
-    app.run(launch);
-}
+        app.apply_i18n();
+        app.restore_theme();
 
-struct RumarkWebApp {
-    input: Entity<InputState>,
-    window_handle: AnyWindowHandle,
-    mode: ViewMode,
-    file_name: String,
-    status: String,
-}
+        app.root
+            .set_attribute("data-mode", ViewMode::Live.as_str())
+            .expect("设置视图模式失败");
+        app.root
+            .set_attribute("data-outline", "visible")
+            .expect("设置大纲状态失败");
+        app.source.set_value(&initial);
+        markdown::render_into(&app.editor, &initial, true);
+        app.update_status(&initial);
+        app.update_mode_buttons();
+        app.render_tabs();
+        app.render_outline(&initial);
 
-impl RumarkWebApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // 优先从 localStorage 恢复上次草稿
-        let initial = load_draft().unwrap_or_else(|| SAMPLE_MD.to_string());
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).multi_line(true);
-            state.set_value(&initial, window, cx);
-            state
-        });
-        cx.subscribe(&input, |_this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                // 草稿自动保存
-                let text = _this.input.read(cx).text().to_string();
-                save_draft(&text);
-                cx.notify();
-            }
-        })
-        .detach();
-
-        Self {
-            input,
-            window_handle: window.window_handle(),
-            mode: ViewMode::Split,
-            file_name: "untitled.md".to_string(),
-            status: "ready".to_string(),
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(app.root.as_ref());
         }
+        let block = app.ensure_trailing_block();
+        app.focus_block_end(&block);
+        app
     }
 
-    fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.mode = mode;
-        cx.notify();
-    }
+    /// 绑定所有事件；闭包在这里保活。
+    fn wire(&mut self, app: Rc<RefCell<Self>>) {
+        let toolbar = self.toolbar.clone();
+        // 工具按钮按下时阻止默认焦点转移，保留正文里的选区供格式化命令使用。
+        self.listen(&toolbar, "mousedown", |event: Event| {
+            let action = event
+                .target()
+                .and_then(|node| event_element(&node))
+                .and_then(|el| el.closest("[data-action]").ok().flatten())
+                .map(|el| attr(&el, "data-action"));
+            if matches!(
+                action.as_deref(),
+                Some("bold")
+                    | Some("italic")
+                    | Some("code")
+                    | Some("link")
+                    | Some("heading")
+                    | Some("quote")
+                    | Some("list")
+                    | Some("task")
+                    | Some("rule")
+                    | Some("table")
+                    | Some("outline")
+            ) {
+                event.prevent_default();
+            }
+        });
+        self.listen(&toolbar, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let action = event
+                    .target()
+                    .and_then(|node| event_element(&node))
+                    .and_then(|el| el.closest("[data-action]").ok().flatten())
+                    .map(|el| attr(&el, "data-action"));
+                if let Some(action) = action {
+                    app.borrow_mut().run_action(&action);
+                }
+            }
+        });
 
-    fn open_file(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_family = "wasm")]
-        {
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                if let Some((name, text)) = web_file_picker().await {
-                    if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, cx| {
-                            let handle = this.window_handle;
-                            let _ = cx.update_window(handle, |_, window, cx| {
-                                this.input.update(cx, |input, cx| {
-                                    input.set_value(&text, window, cx);
-                                });
-                            });
-                            this.file_name = name;
-                            this.status = "loaded".to_string();
-                            cx.notify();
-                        });
+        let editor = self.editor.clone();
+        self.listen(&editor, "input", {
+            let app = app.clone();
+            move |_event: Event| {
+                let mut app = app.borrow_mut();
+                app.apply_markdown_shortcuts();
+                app.on_editor_input();
+            }
+        });
+        self.listen(&editor, "keydown", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Ok(key) = event.dyn_into::<KeyboardEvent>() {
+                    app.borrow_mut().on_editor_keydown(&key);
+                }
+            }
+        });
+        self.listen(&editor, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                // 点击正文空白处时，把光标送回最后一个可编辑块，而不是停在编辑器根节点。
+                if el.closest("[data-block]").ok().flatten().is_none() {
+                    let mut app = app.borrow_mut();
+                    let block = app.ensure_trailing_block();
+                    app.focus_block_end(&block);
+                    return;
+                }
+                if el.closest(".md-check").ok().flatten().is_some() {
+                    if let Some(block) = closest_block(&Node::from(el)) {
+                        app.borrow_mut().toggle_task(&block);
+                    }
+                    return;
+                }
+                if el.closest("a").ok().flatten().is_some() {
+                    event.prevent_default();
+                }
+            }
+        });
+
+        let source = self.source.clone();
+        self.listen(&source, "input", {
+            let app = app.clone();
+            move |_event: Event| {
+                app.borrow_mut().on_source_input();
+            }
+        });
+
+        let tabs_bar = self.tabs_bar.clone();
+        self.listen(&tabs_bar, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el
+                    .closest("[data-action='new-tab']")
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    app.borrow_mut().new_tab();
+                    return;
+                }
+                if el
+                    .closest("[data-action='close-tab']")
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    if let Some(tab) = el.closest("[data-tab]").ok().flatten()
+                        && let Ok(index) = attr(&tab, "data-tab").parse::<usize>()
+                    {
+                        app.borrow_mut().close_tab(index);
+                    }
+                    return;
+                }
+                if let Some(tab) = el.closest("[data-tab]").ok().flatten()
+                    && let Ok(index) = attr(&tab, "data-tab").parse::<usize>()
+                {
+                    app.borrow_mut().activate_tab(index, true);
+                }
+            }
+        });
+
+        let outline = self.outline.clone();
+        self.listen(&outline, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                let Some(item) = el.closest("[data-outline-index]").ok().flatten() else {
+                    return;
+                };
+                if let Ok(index) = attr(&item, "data-outline-index").parse::<usize>() {
+                    app.borrow_mut().goto_outline(index);
+                }
+            }
+        });
+
+        let editor = self.editor.clone();
+        let scroll_target = editor.clone();
+        let scroll_editor = editor.clone();
+        self.listen(&scroll_target, "scroll", {
+            let app = app.clone();
+            move |_event: Event| {
+                app.borrow().update_outline_active(&scroll_editor);
+            }
+        });
+        let preview = self.preview.clone();
+        let scroll_target = preview.clone();
+        let scroll_preview = preview.clone();
+        self.listen(&scroll_target, "scroll", {
+            let app = app.clone();
+            move |_event: Event| {
+                app.borrow().update_outline_active(&scroll_preview);
+            }
+        });
+
+        if let Some(window) = web_sys::window() {
+            self.listen(&window, "keydown", {
+                let app = app.clone();
+                move |event: Event| {
+                    let Ok(key) = event.dyn_into::<KeyboardEvent>() else {
+                        return;
+                    };
+                    if (key.ctrl_key() || key.meta_key()) && key.key().eq_ignore_ascii_case("s") {
+                        key.prevent_default();
+                        app.borrow_mut().download_file();
                     }
                 }
-            })
-            .detach();
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.status = "error".to_string();
-            cx.notify();
+            });
+            self.listen(&window, "dragover", {
+                move |event: Event| event.prevent_default()
+            });
+            self.listen(&window, "drop", {
+                let app = app.clone();
+                move |event: Event| {
+                    event.prevent_default();
+                    let Ok(drag) = event.dyn_into::<DragEvent>() else {
+                        return;
+                    };
+                    let Some(file) = drag
+                        .data_transfer()
+                        .and_then(|data| data.files())
+                        .and_then(|files| files.get(0))
+                    else {
+                        return;
+                    };
+                    let app = app.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Some(text) = read_file_text(&file).await {
+                            app.borrow_mut().load_document(&file.name(), &text);
+                        }
+                    });
+                }
+            });
         }
     }
 
-    fn download_file(&mut self, cx: &mut Context<Self>) {
-        let markdown = self.input.read(cx).text().to_string();
-        let name = self.file_name.clone();
+    fn listen<F>(&mut self, target: &EventTarget, name: &'static str, callback: F)
+    where
+        F: FnMut(Event) + 'static,
+    {
+        let closure = Closure::<dyn FnMut(Event)>::new(callback);
+        let _ = target.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
+        self.handlers.push(closure);
+    }
+
+    fn t(&self, key: &str) -> String {
+        self.i18n.t(key, &[])
+    }
+
+    fn apply_i18n(&mut self) {
+        let keys: Vec<(HtmlElement, String)> = self
+            .root
+            .query_selector_all("[data-i18n]")
+            .ok()
+            .map(|list| {
+                (0..list.length())
+                    .filter_map(|index| list.get(index))
+                    .filter_map(|node| node.dyn_into::<HtmlElement>().ok())
+                    .map(|el| {
+                        let key = attr(&el, "data-i18n");
+                        let value = self.i18n.t(&key, &[]);
+                        (el, value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (el, value) in keys {
+            el.set_text_content(Some(&value));
+        }
+    }
+
+    fn restore_theme(&mut self) {
+        let theme = load_theme().unwrap_or_else(|| "dark".to_string());
+        self.set_theme(&theme);
+    }
+
+    fn set_theme(&mut self, theme: &str) {
+        let theme = if theme == "light" { "light" } else { "dark" };
+        if let Some(body) = document().body() {
+            body.set_attribute("data-theme", theme).ok();
+        }
+        let label = if theme == "dark" {
+            self.t("web_theme_light")
+        } else {
+            self.t("web_theme_dark")
+        };
+        self.theme_button.set_text_content(Some(&label));
+        save_theme(theme);
+    }
+
+    fn toggle_theme(&mut self) {
+        let next = if document()
+            .body()
+            .and_then(|body| body.get_attribute("data-theme"))
+            .as_deref()
+            == Some("light")
+        {
+            "dark"
+        } else {
+            "light"
+        };
+        self.set_theme(next);
+    }
+
+    fn run_action(&mut self, action: &str) {
+        match action {
+            "mode-live" => self.set_mode(ViewMode::Live),
+            "mode-source" => self.set_mode(ViewMode::Source),
+            "mode-preview" => self.set_mode(ViewMode::Preview),
+            "open" => self.open_file(),
+            "download" => self.download_file(),
+            "theme" => self.toggle_theme(),
+            "outline" => self.toggle_outline(),
+            "new-tab" => self.new_tab(),
+            "bold" => self.format("bold", ""),
+            "italic" => self.format("italic", ""),
+            "code" => self.format("insertHTML", "<code></code>"),
+            "link" => self.insert_link(),
+            "heading" => self.cycle_heading(),
+            "quote" => self.toggle_quote(),
+            "list" => self.set_list_kind("bullet"),
+            "task" => self.set_list_kind("task"),
+            "rule" => self.insert_rule(),
+            "table" => self.insert_table(),
+            _ => {}
+        }
+    }
+
+    fn set_mode(&mut self, mode: ViewMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.commit_tab();
+        let text = self.tabs[self.active_tab].markdown.clone();
+        self.mode = mode;
+        self.root
+            .set_attribute("data-mode", mode.as_str())
+            .expect("设置模式失败");
+        if mode == ViewMode::Live {
+            markdown::render_into(&self.editor, &text, true);
+            let block = self.ensure_trailing_block();
+            self.focus_block_end(&block);
+        } else if mode == ViewMode::Preview {
+            self.render_preview();
+        }
+        self.update_mode_buttons();
+        self.render_outline(&text);
+    }
+
+    fn update_mode_buttons(&self) {
+        let active = format!("mode-{}", self.mode.as_str());
+        if let Ok(nodes) = self.root.query_selector_all("[data-action^='mode-']") {
+            for index in 0..nodes.length() {
+                let Some(node) = nodes.get(index) else {
+                    continue;
+                };
+                let Ok(el) = node.dyn_into::<Element>() else {
+                    continue;
+                };
+                let is_active = attr(&el, "data-action") == active;
+                el.class_list().toggle_with_force("active", is_active).ok();
+            }
+        }
+    }
+
+    fn current_markdown(&self) -> String {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| tab.markdown.clone())
+            .unwrap_or_default()
+    }
+
+    fn toggle_outline(&mut self) {
+        let hidden = self.root.get_attribute("data-outline").as_deref() == Some("hidden");
+        let next = if hidden { "visible" } else { "hidden" };
+        self.root
+            .set_attribute("data-outline", next)
+            .expect("设置大纲状态失败");
+        if let Ok(Some(node)) = self.toolbar.query_selector("[data-action='outline']")
+            && let Ok(button) = node.dyn_into::<HtmlElement>()
+        {
+            button.class_list().toggle_with_force("active", hidden).ok();
+        }
+    }
+
+    fn update_status(&mut self, markdown: &str) {
+        let lines = if markdown.is_empty() {
+            0
+        } else {
+            markdown.lines().count()
+        };
+        let chars = markdown.chars().count();
+        self.lines
+            .set_text_content(Some(&format!("{lines} {}", self.t("web_lines"))));
+        self.chars
+            .set_text_content(Some(&format!("{chars} {}", self.t("web_chars"))));
+        let name = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.name.as_str())
+            .unwrap_or("untitled.md");
+        self.file_name.set_text_content(Some(name));
+    }
+
+    fn set_status(&mut self, key: &str) {
+        let value = self.t(key);
+        self.status.set_text_content(Some(&value));
+    }
+
+    /// 把当前视图内容写回所属 tab，并同步源码、状态与大纲。
+    fn commit_tab(&mut self) {
+        let markdown = if self.mode == ViewMode::Live {
+            markdown::to_markdown(&self.editor)
+        } else {
+            self.source.value()
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.markdown = markdown.clone();
+        }
+        if self.mode == ViewMode::Live {
+            self.source.set_value(&markdown);
+        }
+        save_session(&self.tabs, self.active_tab);
+        self.update_status(&markdown);
+        self.render_outline(&markdown);
+    }
+
+    fn on_editor_input(&mut self) {
+        self.commit_tab();
+    }
+
+    fn on_source_input(&mut self) {
+        self.commit_tab();
+    }
+
+    fn sync_from_editor(&mut self) {
+        self.commit_tab();
+    }
+
+    fn render_preview(&mut self) {
+        let markdown = self.current_markdown();
+        markdown::render_into(&self.preview, &markdown, false);
+    }
+
+    fn load_document(&mut self, name: &str, text: &str) {
+        self.commit_tab();
+        let existing = self.tabs.iter().position(|tab| tab.name == name);
+        let index = if let Some(index) = existing {
+            self.tabs[index].markdown = text.to_string();
+            index
+        } else {
+            self.tabs.push(DocumentTab {
+                name: name.to_string(),
+                markdown: text.to_string(),
+            });
+            self.tabs.len() - 1
+        };
+        self.activate_tab(index, false);
+        self.set_status("web_status_loaded");
+    }
+
+    // ---------- 文档 tab ----------
+
+    fn render_tabs(&self) {
+        let doc = document();
+        dom::clear(&self.tabs_bar);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let item = element(&doc, "div", "tab");
+            set_attr(&item, "data-tab", &index.to_string());
+            if index == self.active_tab {
+                item.class_list().toggle_with_force("active", true).ok();
+            }
+            let label = element(&doc, "span", "tab-label");
+            label.set_text_content(Some(&tab.name));
+            let close = element(&doc, "button", "tab-close");
+            close.set_text_content(Some("×"));
+            set_attr(&close, "title", &self.t("web_tab_close"));
+            set_attr(&close, "data-action", "close-tab");
+            append(&item, &label);
+            append(&item, &close);
+            append(self.tabs_bar.as_ref(), item.as_ref());
+        }
+        let new = element(&doc, "button", "tab-new");
+        new.set_text_content(Some("+"));
+        set_attr(&new, "title", &self.t("web_tab_new"));
+        set_attr(&new, "data-action", "new-tab");
+        append(self.tabs_bar.as_ref(), new.as_ref());
+    }
+
+    fn new_tab(&mut self) {
+        self.commit_tab();
+        let name = unique_untitled(&self.tabs);
+        self.tabs.push(DocumentTab {
+            name,
+            markdown: String::new(),
+        });
+        let index = self.tabs.len() - 1;
+        self.activate_tab(index, false);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.tabs[0] = DocumentTab {
+                name: "untitled.md".to_string(),
+                markdown: String::new(),
+            };
+            self.activate_tab(0, false);
+            return;
+        }
+        if index == self.active_tab {
+            self.commit_tab();
+        }
+        self.tabs.remove(index);
+        let next = if self.active_tab >= index {
+            self.active_tab.saturating_sub(1)
+        } else {
+            self.active_tab
+        };
+        self.activate_tab(next, false);
+    }
+
+    fn activate_tab(&mut self, index: usize, commit: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if commit {
+            self.commit_tab();
+        }
+        self.active_tab = index;
+        let text = self.tabs[index].markdown.clone();
+        self.source.set_value(&text);
+        markdown::render_into(&self.editor, &text, true);
+        let block = self.ensure_trailing_block();
+        if self.mode == ViewMode::Live {
+            self.focus_block_end(&block);
+        }
+        if self.mode == ViewMode::Preview {
+            self.render_preview();
+        }
+        save_session(&self.tabs, self.active_tab);
+        self.render_tabs();
+        self.update_status(&text);
+        self.render_outline(&text);
+    }
+
+    // ---------- 标题大纲 ----------
+
+    fn render_outline(&mut self, markdown: &str) {
+        let items = markdown::headings(markdown);
+        let doc = document();
+        dom::clear(&self.outline);
+        if items.is_empty() {
+            let empty = element(&doc, "div", "outline-empty");
+            empty.set_text_content(Some(&self.t("web_outline_empty")));
+            append(self.outline.as_ref(), empty.as_ref());
+            return;
+        }
+        for (index, item) in items.iter().enumerate() {
+            let button = element(&doc, "button", "outline-item");
+            set_attr(&button, "data-outline-index", &index.to_string());
+            set_attr(&button, "data-level", &item.level.to_string());
+            let indent = 8 + (item.level.saturating_sub(1) as u32) * 12;
+            button
+                .style()
+                .set_property("padding-left", &format!("{indent}px"))
+                .ok();
+            button.set_text_content(Some(&item.text));
+            append(self.outline.as_ref(), button.as_ref());
+        }
+    }
+
+    fn set_outline_active(&self, index: usize) {
+        if let Ok(nodes) = self.outline.query_selector_all(".outline-item") {
+            for item in 0..nodes.length() {
+                let Some(node) = nodes.get(item) else {
+                    continue;
+                };
+                if let Ok(el) = node.dyn_into::<Element>() {
+                    el.class_list()
+                        .toggle_with_force("active", item == index as u32)
+                        .ok();
+                }
+            }
+        }
+    }
+
+    fn goto_outline(&mut self, index: usize) {
+        self.set_outline_active(index);
+        match self.mode {
+            ViewMode::Live => {
+                if let Some(block) = nth_heading(&self.editor, index) {
+                    let top = (block.offset_top() - 32).max(0);
+                    self.editor.set_scroll_top(top);
+                    focus_block(&block);
+                    set_caret(&block, 0);
+                }
+            }
+            ViewMode::Preview => {
+                if let Some(block) = nth_heading(&self.preview, index) {
+                    let top = (block.offset_top() - 32).max(0);
+                    self.preview.set_scroll_top(top);
+                }
+            }
+            ViewMode::Source => {
+                let text = self.current_markdown();
+                let line = heading_line(&text, index).unwrap_or(0);
+                let offset = text
+                    .lines()
+                    .take(line)
+                    .map(|value| value.encode_utf16().count() + 1)
+                    .sum::<usize>();
+                let _ = self
+                    .source
+                    .set_selection_range(offset as u32, offset as u32);
+                self.source.focus().ok();
+            }
+        }
+    }
+
+    fn update_outline_active(&self, root: &HtmlElement) {
+        if self.mode == ViewMode::Source {
+            return;
+        }
+        let Ok(nodes) = root.query_selector_all("[data-block='heading']") else {
+            return;
+        };
+        let scroll = root.scroll_top();
+        let mut active = 0usize;
+        for index in 0..nodes.length() {
+            let Some(node) = nodes.get(index) else {
+                continue;
+            };
+            if let Ok(el) = node.dyn_into::<HtmlElement>()
+                && el.offset_top() <= scroll + 32
+            {
+                active = index as usize;
+            }
+        }
+        self.set_outline_active(active);
+    }
+
+    // ---------- 编辑交互 ----------
+
+    fn current_block(&self) -> Option<HtmlElement> {
+        let doc = document();
+        let selected = selected_range(&doc)
+            .and_then(|range| range.start_container().ok())
+            .and_then(|node| closest_block(&node))
+            .filter(|block| self.editor.contains(Some(block)));
+        if selected.is_some() {
+            return selected;
+        }
+        self.editor
+            .last_element_child()
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            .filter(|el| {
+                !attr(el, "data-block").is_empty()
+                    && el.get_attribute("contenteditable").as_deref() == Some("true")
+            })
+    }
+
+    fn ensure_trailing_block(&mut self) -> HtmlElement {
+        let last = self
+            .editor
+            .last_element_child()
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            .filter(|el| {
+                !attr(el, "data-block").is_empty()
+                    && el.get_attribute("contenteditable").as_deref() == Some("true")
+            });
+        if let Some(block) = last {
+            return block;
+        }
+        let block = new_block(&document(), "p", "paragraph");
+        append(self.editor.as_ref(), block.as_ref());
+        block
+    }
+
+    /// 把光标放到可编辑块的末尾；新建文档和点击空白正文时使用。
+    fn focus_block_end(&self, block: &HtmlElement) {
+        let offset = utf16_len(&Self::editable_text(block));
+        focus_block(block);
+        set_caret(block, offset);
+    }
+
+    fn editable_text(block: &Element) -> String {
+        let mut out = String::new();
+        for node in dom::text_nodes(block) {
+            let in_check = node
+                .parent_element()
+                .and_then(|parent| parent.closest(".md-check").ok().flatten())
+                .is_some();
+            if !in_check {
+                out.push_str(&node.text_content().unwrap_or_default());
+            }
+        }
+        out
+    }
+
+    fn set_block_text(block: &Element, value: &str) {
+        let doc = document();
+        dom::clear(block);
+        let checked = match attr(block, "data-checked").as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        if checked.is_some() {
+            let check = element(&doc, "span", "md-check");
+            check.set_content_editable("false");
+            append(block, check.as_ref());
+        }
+        append(block, text(&doc, value).as_ref());
+    }
+
+    fn ensure_check_mark(block: &Element) {
+        let doc = document();
+        let existing = block.query_selector(".md-check").ok().flatten();
+        let _ = existing.unwrap_or_else(|| {
+            let mark = element(&doc, "span", "md-check");
+            mark.set_content_editable("false");
+            if let Some(first) = block.first_child() {
+                let _ = block.insert_before(&mark, Some(&first));
+            } else {
+                append(block, mark.as_ref());
+            }
+            mark.into()
+        });
+    }
+
+    fn toggle_task(&mut self, block: &HtmlElement) {
+        if attr(block, "data-block") != "list" {
+            return;
+        }
+        let checked = attr(block, "data-checked") != "1";
+        set_attr(block, "data-checked", if checked { "1" } else { "0" });
+        Self::ensure_check_mark(block);
+        self.sync_from_editor();
+    }
+
+    fn apply_markdown_shortcuts(&mut self) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        if attr(&block, "data-block") != "paragraph" {
+            return;
+        }
+        let value = Self::editable_text(&block);
+        let (prefix, transform): (&str, &str) = [
+            ("###### ", "heading6"),
+            ("##### ", "heading5"),
+            ("#### ", "heading4"),
+            ("### ", "heading3"),
+            ("## ", "heading2"),
+            ("# ", "heading1"),
+            ("- [x] ", "task-done"),
+            ("- [ ] ", "task"),
+            ("> ", "quote"),
+            ("- ", "bullet"),
+            ("* ", "bullet"),
+            ("+ ", "bullet"),
+            ("1. ", "ordered"),
+            ("```", "code"),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| value.starts_with(prefix))
+        .unwrap_or(("", ""));
+        if transform.is_empty() {
+            return;
+        }
+
+        let rest = &value[prefix.len()..];
+        match transform {
+            "heading1" | "heading2" | "heading3" | "heading4" | "heading5" | "heading6" => {
+                let level = transform
+                    .trim_start_matches("heading")
+                    .parse::<u8>()
+                    .unwrap_or(1);
+                let heading = convert_tag(&block, &format!("h{level}"), "heading");
+                set_attr(&heading, "data-level", &level.to_string());
+                Self::set_block_text(&heading, rest);
+                set_caret(&heading, 0);
+                focus_block(&heading);
+            }
+            "quote" => {
+                set_attr(&block, "data-quote", "1");
+                Self::set_block_text(&block, rest);
+                set_caret(&block, 0);
+            }
+            "bullet" | "ordered" | "task" | "task-done" => {
+                let list = convert_tag(&block, "div", "list");
+                set_attr(
+                    &list,
+                    "data-list",
+                    if transform == "ordered" {
+                        "ordered"
+                    } else {
+                        "bullet"
+                    },
+                );
+                set_attr(&list, "data-indent", "0");
+                if transform == "ordered" {
+                    set_attr(&list, "data-number", "1");
+                    let _ = list.remove_attribute("data-checked");
+                    if let Some(check) = list.query_selector(".md-check").ok().flatten() {
+                        let _ = list.remove_child(&check);
+                    }
+                } else {
+                    let checked = transform == "task-done";
+                    set_attr(&list, "data-checked", if checked { "1" } else { "0" });
+                    Self::ensure_check_mark(&list);
+                }
+                Self::set_block_text(&list, rest);
+                set_caret(&list, 0);
+                focus_block(&list);
+            }
+            "code" => {
+                let doc = document();
+                let code_block = new_block(&doc, "pre", "code");
+                set_attr(&code_block, "data-lang", rest.trim());
+                let code = element(&doc, "code", "");
+                code.set_content_editable("true");
+                append(&code_block, code.as_ref());
+                replace_block(&block, &code_block);
+                set_caret(&code, 0);
+                focus_block(&code);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_editor_keydown(&mut self, key: &KeyboardEvent) {
+        let ctrl = key.ctrl_key() || key.meta_key();
+        if ctrl {
+            match key.key().to_ascii_lowercase().as_str() {
+                "b" => {
+                    key.prevent_default();
+                    self.format("bold", "");
+                    return;
+                }
+                "i" => {
+                    key.prevent_default();
+                    self.format("italic", "");
+                    return;
+                }
+                "k" => {
+                    key.prevent_default();
+                    self.insert_link();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.key().as_str() {
+            "Enter" if !key.shift_key() && self.split_block() => key.prevent_default(),
+            "Tab" => {
+                key.prevent_default();
+                self.indent_block(key.shift_key());
+            }
+            "Backspace" if self.merge_with_previous() => key.prevent_default(),
+            _ => {}
+        }
+    }
+
+    fn format(&mut self, command: &str, value: &str) {
+        if self.mode != ViewMode::Live {
+            return;
+        }
+        if exec_command(&document(), command, value) {
+            self.sync_from_editor();
+        }
+    }
+
+    fn insert_link(&mut self) {
+        if self.mode != ViewMode::Live {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Ok(Some(url)) =
+            window.prompt_with_message_and_default(&self.t("web_link_prompt"), "https://")
+        else {
+            return;
+        };
+        let url = url.trim().to_string();
+        if !url.is_empty() {
+            self.format("createLink", &url);
+        }
+    }
+
+    fn convert_current(
+        &mut self,
+        tag: &str,
+        kind: &str,
+        extra: &[(&str, &str)],
+    ) -> Option<HtmlElement> {
+        let block = self.current_block()?;
+        let next = convert_tag(&block, tag, kind);
+        for (name, value) in extra {
+            set_attr(&next, name, value);
+        }
+        set_caret(&next, caret_offset(&next).unwrap_or(0));
+        focus_block(&next);
+        self.sync_from_editor();
+        Some(next)
+    }
+
+    fn cycle_heading(&mut self) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        let next = if attr(&block, "data-block") == "heading" {
+            let level = attr(&block, "data-level").parse::<u8>().unwrap_or(1);
+            if level < 6 { level + 1 } else { 0 }
+        } else {
+            1
+        };
+        if next == 0 {
+            self.convert_current("p", "paragraph", &[]);
+        } else {
+            self.convert_current(
+                &format!("h{next}"),
+                "heading",
+                &[("data-level", &next.to_string())],
+            );
+        }
+    }
+
+    fn toggle_quote(&mut self) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        let quoted = attr(&block, "data-quote") != "0" && !attr(&block, "data-quote").is_empty();
+        if quoted {
+            let _ = block.remove_attribute("data-quote");
+        } else {
+            set_attr(&block, "data-quote", "1");
+        }
+        self.sync_from_editor();
+    }
+
+    fn set_list_kind(&mut self, kind: &str) {
+        let list = self
+            .convert_current("div", "list", &[("data-indent", "0")])
+            .unwrap_or_else(|| {
+                let block = new_block(&document(), "div", "list");
+                append(self.editor.as_ref(), block.as_ref());
+                block
+            });
+        set_attr(
+            &list,
+            "data-list",
+            if kind == "task" { "bullet" } else { kind },
+        );
+        if kind == "task" {
+            set_attr(&list, "data-checked", "0");
+            Self::ensure_check_mark(&list);
+        } else {
+            let _ = list.remove_attribute("data-checked");
+            if let Some(check) = list.query_selector(".md-check").ok().flatten() {
+                let _ = list.remove_child(&check);
+            }
+        }
+        self.sync_from_editor();
+    }
+
+    fn insert_rule(&mut self) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        let rule = new_block(&document(), "hr", "rule");
+        rule.set_content_editable("false");
+        insert_after(&block, &rule);
+        let paragraph = new_block(&document(), "p", "paragraph");
+        insert_after(&rule, &paragraph);
+        focus_block(&paragraph);
+        self.sync_from_editor();
+    }
+
+    fn insert_table(&mut self) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        for table in markdown::render("| 列 1 | 列 2 |\n| :--- | ---: |\n|  |  |\n", true) {
+            insert_after(&block, &table);
+        }
+        self.ensure_trailing_block();
+        self.sync_from_editor();
+    }
+
+    /// 回车分块：返回 `true` 表示事件已被处理，需要阻止默认行为。
+    fn split_block(&mut self) -> bool {
+        let Some(block) = self.current_block() else {
+            return false;
+        };
+        let kind = attr(&block, "data-block");
+        if matches!(kind.as_str(), "code" | "table" | "rule") {
+            return false;
+        }
+        let value = Self::editable_text(&block);
+        let offset = caret_offset(&block).unwrap_or_else(|| utf16_len(&value));
+        let offset = offset.min(utf16_len(&value));
+        let (before, after) = split_utf16(&value, offset);
+
+        if kind == "list" && before.trim().is_empty() && after.trim().is_empty() {
+            let paragraph = convert_tag(&block, "p", "paragraph");
+            let _ = paragraph.remove_attribute("data-checked");
+            if let Some(check) = paragraph.query_selector(".md-check").ok().flatten() {
+                let _ = paragraph.remove_child(&check);
+            }
+            Self::set_block_text(&paragraph, "");
+            focus_block(&paragraph);
+            set_caret(&paragraph, 0);
+            self.sync_from_editor();
+            return true;
+        }
+
+        let next_kind = if kind == "heading" {
+            "paragraph"
+        } else {
+            kind.as_str()
+        };
+        let next_tag = if next_kind == "heading" {
+            "h1"
+        } else if next_kind == "list" {
+            "div"
+        } else {
+            "p"
+        };
+        let next = new_block(&document(), next_tag, next_kind);
+        for name in ["data-quote", "data-list", "data-indent", "data-checked"] {
+            if let Some(value) = block.get_attribute(name) {
+                set_attr(&next, name, &value);
+            }
+        }
+        if attr(&block, "data-block") == "list" && attr(&block, "data-list") == "ordered" {
+            let number = attr(&block, "data-number").parse::<u64>().unwrap_or(1) + 1;
+            set_attr(&next, "data-number", &number.to_string());
+        }
+        Self::set_block_text(&block, &before);
+        Self::set_block_text(&next, &after);
+        insert_after(&block, &next);
+        if !attr(&next, "data-checked").is_empty() {
+            Self::ensure_check_mark(&next);
+        }
+        focus_block(&next);
+        set_caret(&next, 0);
+        self.sync_from_editor();
+        true
+    }
+
+    fn indent_block(&mut self, outdent: bool) {
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        if attr(&block, "data-block") != "list" {
+            exec_command(&document(), "insertText", "  ");
+            self.sync_from_editor();
+            return;
+        }
+        let indent = attr(&block, "data-indent").parse::<usize>().unwrap_or(0);
+        let next = if outdent {
+            indent.saturating_sub(1)
+        } else {
+            indent + 1
+        };
+        set_attr(&block, "data-indent", &next.to_string());
+        self.sync_from_editor();
+    }
+
+    /// 退格到块首时合并到上一块；返回 `true` 表示已处理。
+    fn merge_with_previous(&mut self) -> bool {
+        let Some(block) = self.current_block() else {
+            return false;
+        };
+        let kind = attr(&block, "data-block");
+        if matches!(kind.as_str(), "code" | "table" | "rule") {
+            return false;
+        }
+        if caret_offset(&block).unwrap_or(0) > 0 {
+            return false;
+        }
+        let value = Self::editable_text(&block);
+        if kind == "list" && value.trim().is_empty() {
+            let paragraph = convert_tag(&block, "p", "paragraph");
+            let _ = paragraph.remove_attribute("data-checked");
+            Self::set_block_text(&paragraph, "");
+            focus_block(&paragraph);
+            set_caret(&paragraph, 0);
+            self.sync_from_editor();
+            return true;
+        }
+
+        let previous = previous_block(&self.editor, &block);
+        let Some(previous) = previous else {
+            return false;
+        };
+        let previous_kind = attr(&previous, "data-block");
+        if previous_kind == "rule" {
+            let _ = self.editor.remove_child(&previous);
+            self.sync_from_editor();
+            return true;
+        }
+        let previous_text = Self::editable_text(&previous);
+        let join_at = utf16_len(&previous_text);
+        Self::set_block_text(&previous, &format!("{previous_text}{value}"));
+        let _ = self.editor.remove_child(&block);
+        focus_block(&previous);
+        set_caret(&previous, join_at);
+        self.sync_from_editor();
+        true
+    }
+
+    // ---------- 文件与本地存储 ----------
+
+    fn open_file(&mut self) {
+        #[cfg(target_family = "wasm")]
+        {
+            let app: Rc<RefCell<WebApp>> =
+                APP.with(|cell| cell.borrow().as_ref().cloned().expect("应用实例应已初始化"));
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some((name, text)) = web_file_picker().await {
+                    app.borrow_mut().load_document(&name, &text);
+                }
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.set_status("web_status_error");
+    }
+
+    fn download_file(&mut self) {
+        self.commit_tab();
+        let name = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.name.clone())
+            .unwrap_or_else(|| "untitled.md".to_string());
+        let markdown = self.current_markdown();
         #[cfg(target_family = "wasm")]
         {
             web_download(&name, &markdown);
-            self.status = "saved".to_string();
-            cx.notify();
+            self.set_status("web_status_saved");
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            self.status = "error".to_string();
-            let _ = (name, markdown);
-            cx.notify();
+            let _ = markdown;
+            self.set_status("web_status_error");
         }
     }
 }
 
-impl Render for RumarkWebApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let i18n = cx.global::<I18nManager>().snapshot();
-        let t = |key: &str| i18n.t(key, &[]);
-        let brand = t("web_brand");
-        let mode_split = t("web_mode_split");
-        let mode_source = t("web_mode_source");
-        let mode_preview = t("web_mode_preview");
-        let open_label = t("web_open");
-        let download_label = t("web_download");
-        let editor_title = t("web_editor_pane");
-        let preview_title = t("web_preview_pane");
-        let lines_label = t("web_lines");
-        let chars_label = t("web_chars");
-        let status_text = t(&format!("web_status_{}", self.status));
-        let theme_label = if cx.theme().is_dark() {
-            t("web_theme_light")
-        } else {
-            t("web_theme_dark")
-        };
+// ---------- DOM 辅助 ----------
 
-        // 颜色跟随主题（含浅色/深色切换）
-        let colors = &cx.theme().colors;
-        let bg = colors.background;
-        let fg = colors.foreground;
-        let muted_fg = colors.muted_foreground;
-        let border_color = colors.border;
-        let preview_palette = PreviewPalette {
-            fg,
-            heading1: fg,
-            heading2: fg,
-            heading3: fg,
-            heading4: fg,
-            muted: muted_fg,
-            code_bg: bg.opacity(0.6),
-            code_fg: fg,
-            border: border_color,
-        };
+const SHELL: &str = r#"
+<div class="shell">
+  <header class="toolbar">
+    <div class="brand" data-i18n="web_brand"></div>
+    <div class="group">
+      <button data-action="mode-live" data-i18n="web_mode_live"></button>
+      <button data-action="mode-source" data-i18n="web_mode_source"></button>
+      <button data-action="mode-preview" data-i18n="web_mode_preview"></button>
+    </div>
+    <div class="group">
+      <button data-action="bold" class="format" title="Ctrl+B"><b>B</b></button>
+      <button data-action="italic" class="format" title="Ctrl+I"><i>I</i></button>
+      <button data-action="code" class="format" title="Code">&lt;/&gt;</button>
+      <button data-action="link" class="format" title="Ctrl+K">Link</button>
+      <button data-action="heading" class="format" title="Heading">H</button>
+      <button data-action="quote" class="format" title="Quote">❝</button>
+      <button data-action="list" class="format" title="List">•</button>
+      <button data-action="task" class="format" title="Task">☑</button>
+      <button data-action="rule" class="format" title="Rule">—</button>
+      <button data-action="table" class="format" title="Table">▦</button>
+    </div>
+    <div class="group right">
+      <button data-action="outline" data-i18n="web_outline"></button>
+      <button data-action="open" data-i18n="web_open"></button>
+      <button data-action="download" data-i18n="web_download"></button>
+      <button data-action="theme"></button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="outline-pane">
+      <div class="outline-title" data-i18n="web_outline"></div>
+      <div class="outline-list" id="outline"></div>
+    </aside>
+    <div class="doc-area">
+      <nav class="tabs" id="tabs"></nav>
+      <div class="panes">
+        <section class="pane live-pane">
+          <div class="doc" id="editor" contenteditable="true" spellcheck="false"></div>
+        </section>
+        <section class="pane source-pane">
+          <textarea id="source" spellcheck="false" aria-label="Markdown"></textarea>
+        </section>
+        <section class="pane preview-pane">
+          <div class="doc" id="preview"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <footer class="statusbar">
+    <span id="status" data-i18n="web_status_ready"></span>
+    <span id="lines"></span>
+    <span id="chars"></span>
+    <span id="file-name"></span>
+  </footer>
+</div>
+"#;
 
-        let markdown = self.input.read(cx).text().to_string();
-        let line_count = markdown.lines().count();
-        let char_count = markdown.chars().count();
+fn new_block(doc: &Document, tag: &str, kind: &str) -> HtmlElement {
+    let block = element(doc, tag, "md-block");
+    set_attr(&block, "data-block", kind);
+    block.set_content_editable("true");
+    block.set_spellcheck(false);
+    block
+}
 
-        // 顶部工具栏：品牌 + 模式切换 + 打开/下载
-        let toolbar = h_flex()
-            .h(px(44.0))
-            .flex_none()
-            .px(px(16.0))
-            .gap(px(12.0))
-            .items_center()
-            .border_b(px(1.0))
-            .border_color(border_color)
-            .child(div().text_size(px(16.0)).child(brand))
-            .child(
-                h_flex()
-                    .gap(px(4.0))
-                    .child(
-                        mode_button("mode-split", mode_split, self.mode == ViewMode::Split)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_mode(ViewMode::Split, cx)),
-                            ),
-                    )
-                    .child(
-                        mode_button("mode-source", mode_source, self.mode == ViewMode::Source)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_mode(ViewMode::Source, cx)),
-                            ),
-                    )
-                    .child(
-                        mode_button("mode-preview", mode_preview, self.mode == ViewMode::Preview)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_mode(ViewMode::Preview, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                Button::new("web-open")
-                    .ghost()
-                    .small()
-                    .label(open_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
-            )
-            .child(
-                Button::new("web-download")
-                    .ghost()
-                    .small()
-                    .label(download_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.download_file(cx))),
-            )
-            .child(
-                Button::new("web-theme-toggle")
-                    .ghost()
-                    .small()
-                    .label(theme_label)
-                    .on_click(cx.listener(|_, _, window, cx| {
-                        let next = if cx.theme().is_dark() {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        };
-                        Theme::change(next, Some(window), cx);
-                    })),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .text_size(px(12.0))
-                    .text_color(muted_fg)
-                    .child(self.file_name.clone()),
-            );
+fn convert_tag(block: &HtmlElement, tag: &str, kind: &str) -> HtmlElement {
+    let doc = document();
+    let next = element(&doc, tag, "md-block");
+    for name in [
+        "data-quote",
+        "data-list",
+        "data-indent",
+        "data-number",
+        "data-checked",
+        "data-lang",
+    ] {
+        if let Some(value) = block.get_attribute(name) {
+            set_attr(&next, name, &value);
+        }
+    }
+    set_attr(&next, "data-block", kind);
+    next.set_content_editable("true");
+    next.set_spellcheck(false);
+    while let Some(child) = block.first_child() {
+        let _ = block.remove_child(&child);
+        append(&next, &child);
+    }
+    replace_block(block, &next);
+    next
+}
 
-        // 主体：根据模式显示
-        let source_pane = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_r(px(1.0))
-            .border_color(border_color)
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fg)
-                    .border_b(px(1.0))
-                    .border_color(border_color)
-                    .child(editor_title),
-            )
-            .child(TextArea::new(&self.input).flex_1().min_h(px(0.0)));
-
-        let preview_pane = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fg)
-                    .border_b(px(1.0))
-                    .border_color(border_color)
-                    .child(preview_title),
-            )
-            .child(
-                div()
-                    .id("preview-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .px(px(20.0))
-                    .pb(px(24.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .children(render_markdown(&markdown, &preview_palette)),
-            );
-
-        let body = match self.mode {
-            ViewMode::Split => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_row()
-                .child(source_pane)
-                .child(preview_pane)
-                .into_any_element(),
-            ViewMode::Source => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_row()
-                .child(source_pane)
-                .into_any_element(),
-            ViewMode::Preview => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_row()
-                .child(preview_pane)
-                .into_any_element(),
-        };
-
-        // 底部状态栏
-        let statusbar = h_flex()
-            .h(px(26.0))
-            .flex_none()
-            .px(px(12.0))
-            .gap(px(16.0))
-            .items_center()
-            .border_t(px(1.0))
-            .border_color(border_color)
-            .text_size(px(11.0))
-            .text_color(muted_fg)
-            .child(status_text)
-            .child(format!("{} {}", line_count, lines_label))
-            .child(format!("{} {}", char_count, chars_label));
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(bg)
-            .text_color(fg)
-            .child(toolbar)
-            .child(body)
-            .child(statusbar)
+fn replace_block(old: &Element, new: &Element) {
+    if let Some(parent) = old.parent_node() {
+        let _ = parent.insert_before(new, Some(old));
+        let _ = parent.remove_child(old);
     }
 }
 
-fn mode_button(id: &'static str, label: String, active: bool) -> Button {
-    let button = Button::new(id).small().label(label);
-    if active {
-        button.primary()
-    } else {
-        button.ghost()
+fn insert_after(reference: &Element, new: &Element) {
+    if let Some(parent) = reference.parent_node() {
+        let _ = parent.insert_before(new, reference.next_sibling().as_ref());
     }
 }
 
-// ---------- 浏览器草稿存储（仅 wasm） ----------
-
-const DRAFT_KEY: &str = "rumark-web-draft";
-
-#[cfg(target_family = "wasm")]
-fn load_draft() -> Option<String> {
-    web_sys::window()?
-        .local_storage()
-        .ok()??
-        .get_item(DRAFT_KEY)
-        .ok()?
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn load_draft() -> Option<String> {
+fn previous_block(root: &Element, block: &Element) -> Option<Element> {
+    let mut current = root.first_element_child();
+    let mut previous = None;
+    while let Some(el) = current {
+        if el.is_same_node(Some(block)) {
+            return previous;
+        }
+        if el.get_attribute("data-block").is_some() {
+            previous = Some(el.clone());
+        }
+        current = el.next_element_sibling();
+    }
     None
 }
 
-#[cfg(target_family = "wasm")]
-fn save_draft(text: &str) {
-    if let Some(Some(storage)) = web_sys::window().map(|w| w.local_storage().ok()).flatten() {
-        let _ = storage.set_item(DRAFT_KEY, text);
+fn focus_block(block: &Element) {
+    if let Some(element) = block.dyn_ref::<HtmlElement>() {
+        element.focus().ok();
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn save_draft(_text: &str) {}
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
 
-// ---------- 浏览器文件读写（仅 wasm） ----------
+fn split_utf16(value: &str, units: usize) -> (String, String) {
+    let mut before = String::new();
+    let mut used = 0;
+    for ch in value.chars() {
+        let mut buffer = [0u16; 2];
+        let len = ch.encode_utf16(&mut buffer).len();
+        if used + len > units {
+            break;
+        }
+        before.push(ch);
+        used += len;
+    }
+    let after = value[before.len()..].to_string();
+    (before, after)
+}
+
+fn exec_command(doc: &Document, command: &str, value: &str) -> bool {
+    let Ok(exec) = js_sys::Reflect::get(doc.as_ref(), &JsValue::from_str("execCommand")) else {
+        return false;
+    };
+    let Some(function) = exec.dyn_ref::<js_sys::Function>() else {
+        return false;
+    };
+    function
+        .call2(doc, &JsValue::from_str(command), &JsValue::from_str(value))
+        .ok()
+        .and_then(|result| result.as_bool())
+        .unwrap_or(false)
+}
+
+/// 取容器内第 `index` 个标题块。
+fn nth_heading(root: &Element, index: usize) -> Option<HtmlElement> {
+    let nodes = root.query_selector_all("[data-block='heading']").ok()?;
+    nodes.get(index as u32)?.dyn_into::<HtmlElement>().ok()
+}
+
+/// 找到第 `index` 个 Markdown 标题所在行，供源码模式定位。
+fn heading_line(markdown: &str, index: usize) -> Option<usize> {
+    let target = markdown::headings(markdown).get(index)?.text.clone();
+    let lines: Vec<&str> = markdown.lines().collect();
+    for (line, value) in lines.iter().enumerate() {
+        let trimmed = value.trim_start();
+        let level = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+        if (1..=6).contains(&level)
+            && trimmed.as_bytes().get(level) == Some(&b' ')
+            && trimmed[level..].trim() == target
+        {
+            return Some(line);
+        }
+        if value.trim() == target
+            && lines.get(line + 1).is_some_and(|next| {
+                !next.is_empty() && next.chars().all(|ch| ch == '=' || ch == '-')
+            })
+        {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn unique_untitled(tabs: &[DocumentTab]) -> String {
+    let base = "untitled.md";
+    if !tabs.iter().any(|tab| tab.name == base) {
+        return base.to_string();
+    }
+    let mut number = 2;
+    loop {
+        let name = format!("untitled-{number}.md");
+        if !tabs.iter().any(|tab| tab.name == name) {
+            return name;
+        }
+        number += 1;
+    }
+}
+
+// ---------- 浏览器存储与文件 ----------
+
+fn load_session() -> SessionState {
+    let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok())
+    else {
+        return default_session();
+    };
+    if let Ok(Some(raw)) = storage.get_item(SESSION_KEY)
+        && let Ok(mut state) = serde_json::from_str::<SessionState>(&raw)
+        && !state.tabs.is_empty()
+    {
+        state.active = state.active.min(state.tabs.len() - 1);
+        return state;
+    }
+    if let Ok(Some(text)) = storage.get_item(LEGACY_DRAFT_KEY) {
+        return SessionState {
+            tabs: vec![DocumentTab {
+                name: "untitled.md".to_string(),
+                markdown: text,
+            }],
+            active: 0,
+        };
+    }
+    default_session()
+}
+
+fn default_session() -> SessionState {
+    SessionState {
+        tabs: vec![DocumentTab {
+            name: "untitled.md".to_string(),
+            markdown: SAMPLE_MD.to_string(),
+        }],
+        active: 0,
+    }
+}
+
+fn save_session(tabs: &[DocumentTab], active: usize) {
+    let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok())
+    else {
+        return;
+    };
+    let state = SessionState {
+        tabs: tabs.to_vec(),
+        active,
+    };
+    if let Ok(raw) = serde_json::to_string(&state) {
+        let _ = storage.set_item(SESSION_KEY, &raw);
+    }
+}
+
+fn load_theme() -> Option<String> {
+    web_sys::window()?
+        .local_storage()
+        .ok()??
+        .get_item(THEME_KEY)
+        .ok()
+        .flatten()
+}
+
+fn save_theme(theme: &str) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|w| w.local_storage().ok()) {
+        let _ = storage.set_item(THEME_KEY, theme);
+    }
+}
+
+async fn read_file_text(file: &web_sys::File) -> Option<String> {
+    use futures::channel::oneshot;
+
+    let reader = web_sys::FileReader::new().ok()?;
+    let (sender, receiver) = oneshot::channel::<String>();
+    let on_load = Closure::once_into_js({
+        let reader = reader.clone();
+        move || {
+            if let Ok(result) = reader.result()
+                && let Some(text) = result.as_string()
+            {
+                let _ = sender.send(text);
+            }
+        }
+    });
+    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    reader.read_as_text(file).ok()?;
+    receiver.await.ok()
+}
 
 #[cfg(target_family = "wasm")]
 async fn web_file_picker() -> Option<(String, String)> {
-    use wasm_bindgen::JsCast;
-    use web_sys::{FileReader, HtmlInputElement};
+    use web_sys::HtmlInputElement;
 
-    let document = web_sys::window()?.document()?;
+    let document = document();
     let input: HtmlInputElement = document.create_element("input").ok()?.dyn_into().ok()?;
     input.set_type("file");
     input.set_accept(".md,.markdown,.txt,text/markdown,text/plain");
     input.style().set_property("display", "none").ok()?;
     document.body()?.append_child(&input).ok()?;
 
-    // 第一步：等待用户选择文件
-    let (file_tx, file_rx) = futures::channel::oneshot::channel::<web_sys::File>();
-    let on_change = wasm_bindgen::closure::Closure::once_into_js({
+    let (sender, receiver) = futures::channel::oneshot::channel::<web_sys::File>();
+    let on_change = Closure::once_into_js({
         let input = input.clone();
         move || {
             if let Some(file) = input.files().and_then(|files| files.get(0)) {
-                let _ = file_tx.send(file);
+                let _ = sender.send(file);
             }
         }
     });
     input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
     input.click();
-    let file = file_rx.await.ok()?;
+    let file = receiver.await.ok()?;
     input.remove();
+    let text = read_file_text(&file).await?;
+    Some((file.name(), text))
+}
 
-    // 第二步：用 FileReader 读取文件内容（结果通过 onload 回调返回）
-    let name = file.name();
-    let reader = FileReader::new().ok()?;
-    let (text_tx, text_rx) = futures::channel::oneshot::channel::<String>();
-    let on_load = wasm_bindgen::closure::Closure::once_into_js({
-        let reader = reader.clone();
-        move || {
-            if let Ok(result) = reader.result() {
-                if let Some(text) = result.as_string() {
-                    let _ = text_tx.send(text);
-                }
-            }
-        }
-    });
-    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
-    reader.read_as_text(&file).ok()?;
-    let text = text_rx.await.ok()?;
-    Some((name, text))
+#[cfg(not(target_family = "wasm"))]
+async fn web_file_picker() -> Option<(String, String)> {
+    None
 }
 
 #[cfg(target_family = "wasm")]
 fn web_download(name: &str, text: &str) {
-    use wasm_bindgen::JsCast;
     use web_sys::{Blob, BlobPropertyBag, Url};
 
     let parts = js_sys::Array::new();
-    parts.push(&js_sys::JsString::from(text));
+    parts.push(&JsValue::from_str(text));
     let bag = BlobPropertyBag::new();
     bag.set_type("text/markdown;charset=utf-8");
-    if let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag) {
-        if let Ok(url) = Url::create_object_url_with_blob(&blob) {
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                if let Ok(a) = document.create_element("a") {
-                    a.set_attribute("href", &url).ok();
-                    a.set_attribute("download", name).ok();
-                    if let Some(node) = a.dyn_into::<web_sys::HtmlElement>().ok() {
-                        node.click();
-                    }
-                }
+    if let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag)
+        && let Ok(url) = Url::create_object_url_with_blob(&blob)
+    {
+        if let Some(document) = web_sys::window().and_then(|w| w.document())
+            && let Ok(a) = document.create_element("a")
+        {
+            a.set_attribute("href", &url).ok();
+            a.set_attribute("download", name).ok();
+            if let Ok(node) = a.dyn_into::<HtmlElement>() {
+                node.click();
             }
-            let _ = Url::revoke_object_url(&url);
         }
+        let _ = Url::revoke_object_url(&url);
     }
 }
 
-// ---------- Markdown 渲染 ----------
-
-/// 预览区调色板：跟随当前主题，避免浅色模式下白字白底。
-#[derive(Clone, Copy)]
-struct PreviewPalette {
-    fg: Hsla,
-    heading1: Hsla,
-    heading2: Hsla,
-    heading3: Hsla,
-    heading4: Hsla,
-    muted: Hsla,
-    code_bg: Hsla,
-    code_fg: Hsla,
-    border: Hsla,
-}
-
-/// 行内片段：保留加粗/斜体/行内代码的简单样式。
-#[derive(Clone)]
-struct InlineSpan {
-    text: String,
-    bold: bool,
-    italic: bool,
-    code: bool,
-}
-
-fn inline_element(span: &InlineSpan, palette: &PreviewPalette) -> AnyElement {
-    let mut el = div().child(span.text.clone());
-    if span.bold {
-        el = el.font_weight(FontWeight::BOLD);
-    }
-    if span.italic {
-        el = el.italic();
-    }
-    if span.code {
-        el = el
-            .text_color(palette.heading2)
-            .bg(palette.code_bg)
-            .px(px(2.0));
-    }
-    el.into_any_element()
-}
-
-fn inline_block(
-    spans: Vec<InlineSpan>,
-    size: f32,
-    color: Hsla,
-    palette: &PreviewPalette,
-) -> AnyElement {
-    let children = spans
-        .iter()
-        .map(|s| inline_element(s, palette))
-        .collect::<Vec<_>>();
-    div()
-        .text_size(px(size))
-        .text_color(color)
-        .flex()
-        .flex_wrap()
-        .gap(px(1.0))
-        .children(children)
-        .into_any_element()
-}
-
-fn code_block_element(code: &str, palette: &PreviewPalette) -> AnyElement {
-    div()
-        .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .bg(palette.code_bg)
-        .border(px(1.0))
-        .border_color(palette.border)
-        .rounded(px(6.0))
-        .text_size(px(13.0))
-        .text_color(palette.code_fg)
-        .child(code.to_string())
-        .into_any_element()
-}
-
-/// 把 Markdown 解析为 rgpui 元素（覆盖标题/段落/列表/代码块/分隔线/行内样式）。
-fn render_markdown(md: &str, palette: &PreviewPalette) -> Vec<AnyElement> {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(md, opts);
-
-    let mut blocks: Vec<AnyElement> = Vec::new();
-    let mut spans: Vec<InlineSpan> = Vec::new();
-    let mut bold = false;
-    let mut italic = false;
-    let mut heading: Option<HeadingLevel> = None;
-    let mut code_block: Option<String> = None;
-    let mut list_items: Vec<Vec<InlineSpan>> = Vec::new();
-
-    for event in parser {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                heading = Some(level);
-                spans.clear();
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                let (size, color) = match heading.take().unwrap_or(HeadingLevel::H1) {
-                    HeadingLevel::H1 => (28.0, palette.heading1),
-                    HeadingLevel::H2 => (22.0, palette.heading2),
-                    HeadingLevel::H3 => (18.0, palette.heading3),
-                    HeadingLevel::H4 => (16.0, palette.heading4),
-                    HeadingLevel::H5 | HeadingLevel::H6 => (14.0, palette.heading4),
-                };
-                if !spans.is_empty() {
-                    blocks.push(inline_block(
-                        std::mem::take(&mut spans),
-                        size,
-                        color,
-                        palette,
-                    ));
-                }
-            }
-            Event::Start(Tag::Paragraph) => spans.clear(),
-            Event::End(TagEnd::Paragraph) => {
-                if !spans.is_empty() {
-                    blocks.push(inline_block(
-                        std::mem::take(&mut spans),
-                        14.0,
-                        palette.fg,
-                        palette,
-                    ));
-                }
-                spans.clear();
-            }
-            Event::Start(Tag::CodeBlock(_)) => code_block = Some(String::new()),
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some(code) = code_block.take() {
-                    blocks.push(code_block_element(&code, palette));
-                }
-            }
-            Event::Start(Tag::List(_)) => list_items.clear(),
-            Event::End(TagEnd::List(_)) => {
-                let mut items = Vec::new();
-                for item_spans in std::mem::take(&mut list_items) {
-                    items.push(
-                        h_flex()
-                            .w_full()
-                            .gap(px(8.0))
-                            .items_start()
-                            .child(div().text_color(palette.muted).child("•"))
-                            .child(inline_block(item_spans, 14.0, palette.fg, palette))
-                            .into_any_element(),
-                    );
-                }
-                blocks.push(
-                    v_flex()
-                        .w_full()
-                        .gap(px(4.0))
-                        .children(items)
-                        .into_any_element(),
-                );
-            }
-            Event::Start(Tag::Item) => spans.clear(),
-            Event::End(TagEnd::Item) => {
-                if !spans.is_empty() {
-                    list_items.push(std::mem::take(&mut spans));
-                }
-                spans.clear();
-            }
-            Event::Start(Tag::Strong) => bold = true,
-            Event::End(TagEnd::Strong) => bold = false,
-            Event::Start(Tag::Emphasis) => italic = true,
-            Event::End(TagEnd::Emphasis) => italic = false,
-            Event::Text(text) => {
-                if let Some(code) = code_block.as_mut() {
-                    code.push_str(&text);
-                } else {
-                    spans.push(InlineSpan {
-                        text: text.to_string(),
-                        bold,
-                        italic,
-                        code: false,
-                    });
-                }
-            }
-            Event::Code(text) => spans.push(InlineSpan {
-                text: text.to_string(),
-                bold,
-                italic,
-                code: true,
-            }),
-            Event::SoftBreak | Event::HardBreak => {
-                if let Some(code) = code_block.as_mut() {
-                    code.push('\n');
-                } else {
-                    spans.push(InlineSpan {
-                        text: "\n".to_string(),
-                        bold,
-                        italic,
-                        code: false,
-                    });
-                }
-            }
-            Event::Rule => {
-                blocks.push(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(palette.border)
-                        .into_any_element(),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    if !spans.is_empty() {
-        blocks.push(inline_block(
-            std::mem::take(&mut spans),
-            14.0,
-            palette.fg,
-            palette,
-        ));
-    }
-    blocks
-}
+#[cfg(not(target_family = "wasm"))]
+fn web_download(_name: &str, _text: &str) {}

@@ -350,6 +350,7 @@
   "web_preview_pane": "Preview",
   "web_hint": "Edit Markdown on the left, preview on the right",
   "web_mode_split": "Split",
+  "web_mode_live": "WYSIWYG",
   "web_mode_source": "Source",
   "web_mode_preview": "Preview",
   "web_open": "Open",
@@ -361,8 +362,13 @@
   "web_lines": "lines",
   "web_chars": "chars",
   "web_open_hint": "Choose a local .md file",
+  "web_link_prompt": "Enter the link URL",
   "web_theme_light": "Light",
   "web_theme_dark": "Dark",
   "web_dom_on": "DOM: On",
-  "web_dom_off": "DOM: Off"
+  "web_dom_off": "DOM: Off",
+  "web_outline": "Outline",
+  "web_outline_empty": "No headings yet",
+  "web_tab_new": "New document",
+  "web_tab_close": "Close document"
 }
