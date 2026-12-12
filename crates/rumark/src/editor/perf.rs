@@ -15,7 +15,6 @@ use std::time::Instant;
 use rgpui::{TestAppContext, WindowExt, point, px};
 
 use super::Editor;
-use crate::i18n::I18nManager;
 
 /// 初始化测量用测试应用（与编辑器测试一致）。
 fn init_perf_app(cx: &mut TestAppContext) {

@@ -703,7 +703,6 @@ mod tests {
         escape_markdown_title, is_html_img,
     };
     use crate::components::ImageResolvedSource;
-    use crate::i18n::I18nManager;
 
     /// 初始化测试应用并用给定 Markdown 建立编辑器（测试辅助）。
     fn editor_with(cx: &mut TestAppContext, markdown: &str) -> Entity<Editor> {

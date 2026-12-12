@@ -1159,7 +1159,6 @@ mod tests {
     use super::Editor;
     use crate::components::{Block, BlockKind, TableAxisKind, TableColumnAlignment};
     use crate::editor::AxisSelection;
-    use crate::i18n::I18nManager;
 
     /// 表格示例文档：两列三行。
     const SAMPLE: &str = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";

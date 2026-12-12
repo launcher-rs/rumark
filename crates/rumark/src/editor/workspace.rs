@@ -1976,7 +1976,6 @@ mod tests {
 
     use super::super::Editor;
     use crate::components::InlineTextTree;
-    use crate::i18n::I18nManager;
 
     #[test]
     fn workspace_scan_keeps_dirs_and_md_files_only() {

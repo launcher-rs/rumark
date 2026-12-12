@@ -659,7 +659,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use crate::components::BlockKind;
-    use crate::i18n::I18nManager;
+
     use rgpui::{ExternalPaths, TestAppContext};
 
     /// 在独立临时目录里创建若干文件并返回其路径（测试辅助）。

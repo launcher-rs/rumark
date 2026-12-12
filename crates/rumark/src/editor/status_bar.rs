@@ -404,7 +404,6 @@ mod tests {
 
     use super::super::{CrossBlockSelection, CrossBlockSelectionEndpoint, Editor};
     use crate::components::InlineTextTree;
-    use crate::i18n::I18nManager;
 
     /// 初始化状态栏测试应用（测试辅助）。
     fn init_editor_test_app(cx: &mut TestAppContext) {

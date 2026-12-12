@@ -1711,7 +1711,6 @@ mod tests {
 
     use super::{CrossBlockSelection, CrossBlockSelectionEndpoint, Editor};
     use crate::components::{BlockKind, Cut, HorizontalSelectMotion, Undo, UndoKind};
-    use crate::i18n::I18nManager;
 
     /// 初始化跨块选区测试应用（测试辅助）。
     fn init_editor_test_app(cx: &mut TestAppContext) {

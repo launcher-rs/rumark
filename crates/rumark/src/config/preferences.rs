@@ -2651,7 +2651,7 @@ mod tests {
     };
     use crate::components::ShortcutCommand;
     use crate::config::RumarkConfigDirs;
-    use crate::i18n::I18nManager;
+
     use crate::theme::ThemeCatalogEntry;
     use crate::update as updater;
     use rgpui::TestAppContext;

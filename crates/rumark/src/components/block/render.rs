@@ -3853,7 +3853,7 @@ mod tests {
     };
     use crate::components::{AxisMarker, TableAxisKind};
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
-    use crate::i18n::I18nManager;
+
     use crate::theme::ThemeDimensions;
     use rgpui::{Hsla, Pixels, Rgba, TestAppContext, px};
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use directories::ProjectDirs;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub(crate) mod preferences;
 
@@ -396,38 +396,14 @@ pub(crate) fn sanitize_config_stem(value: &str) -> String {
     }
 }
 
-/// 递归裁剪 JSON 中的空值。
-pub(crate) fn drop_empty_json_values(value: &mut Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => text.trim().is_empty(),
-        Value::Array(items) => {
-            items.retain_mut(|item| !drop_empty_json_values(item));
-            items.is_empty()
-        }
-        Value::Object(object) => {
-            object.retain(|_, item| !drop_empty_json_values(item));
-            object.is_empty()
-        }
-        Value::Bool(_) | Value::Number(_) => false,
-    }
-}
-
-/// 返回去掉空值后的 JSON 对象。
-pub(crate) fn object_without_empty_values(mut object: Map<String, Value>) -> Map<String, Value> {
-    object.retain(|_, value| !drop_empty_json_values(value));
-    object
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        RECENT_LIMIT, RumarkConfigDirs, clear_recent_files_with_dirs, drop_empty_json_values,
-        normalize_recent_files, parse_jsonc, read_recent_files_with_dirs,
-        record_recent_file_with_dirs, remove_jsonc_comments, remove_recent_file_with_dirs,
-        sanitize_config_stem, take_recent_path_key_calls,
+        RECENT_LIMIT, RumarkConfigDirs, clear_recent_files_with_dirs, normalize_recent_files,
+        parse_jsonc, read_recent_files_with_dirs, record_recent_file_with_dirs,
+        remove_jsonc_comments, remove_recent_file_with_dirs, sanitize_config_stem,
+        take_recent_path_key_calls,
     };
-    use serde_json::json;
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -447,21 +423,6 @@ mod tests {
         assert_eq!(parsed["text"], "/* not a comment */");
         assert_eq!(parsed["value"], 1);
         assert!(remove_jsonc_comments(text).is_ok());
-    }
-
-    #[test]
-    fn empty_values_are_pruned_recursively() {
-        let mut value = json!({
-            "name": "",
-            "colors": {
-                "text_default": null,
-                "selection": "#fff"
-            },
-            "items": ["", null]
-        });
-
-        assert!(!drop_empty_json_values(&mut value));
-        assert_eq!(value, json!({ "colors": { "selection": "#fff" } }));
     }
 
     #[test]

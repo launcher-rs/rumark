@@ -5347,7 +5347,8 @@ async fn toggle_view_mode_preserves_callout_table_cell_position(cx: &mut TestApp
 #[rgpui::test]
 async fn right_click_over_short_blocks_builds_single_menu(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
-    let markdown = fs::read_to_string("docs/image-sample.md").expect("sample doc");
+    let sample_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/image-sample.md");
+    let markdown = fs::read_to_string(sample_path).expect("sample doc");
     // 该样本文档短块密集、块间留白多，历史上会同时命中相邻块行与空白域兜底菜单，
     // 造成多层菜单叠加。逐点断言每次右键只构建一个菜单。
     for y in [50, 130, 400, 665, 740, 1029, 1031] {

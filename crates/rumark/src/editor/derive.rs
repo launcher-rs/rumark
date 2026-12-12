@@ -160,7 +160,6 @@ mod tests {
 
     use super::{Editor, take_fingerprint_full_scans};
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree};
-    use crate::i18n::I18nManager;
 
     /// 初始化派生缓存测试应用（测试辅助）。
     fn init_editor_test_app(cx: &mut TestAppContext) {

@@ -11,7 +11,6 @@ use crate::components::markdown::link::parse_link_reference_definitions;
 use crate::components::{
     Block, BlockKind, BlockRecord, CellPosition, DeleteBack, IndentBlock, Newline,
 };
-use crate::i18n::I18nManager;
 use rgpui::{
     AppContext, EntityInputHandler, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent,
     TestAppContext, point, px,
