@@ -6,6 +6,17 @@
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, EventTarget, HtmlElement, Node, Range};
 
+/// 空块光标占位符（零宽空格 U+200B）。
+///
+/// flex 列表块里的空文本节点不产生行盒，光标会被算到圆点/勾选框之前；
+/// 放入一个零宽空格即可得到正常行盒。占位符在读写文本时统一剔除，不会进入 Markdown。
+pub const CARET_PAD: char = '\u{200b}';
+
+/// 剔除文本里的光标占位符，保证读写往返不污染文档内容。
+pub fn strip_caret_pad(value: &str) -> String {
+    value.chars().filter(|c| *c != CARET_PAD).collect()
+}
+
 /// 取当前页面文档；浏览器环境下必然存在。
 pub fn document() -> Document {
     web_sys::window()
@@ -103,7 +114,7 @@ pub fn caret_offset(root: &Element) -> Option<usize> {
     let _ = prefix.set_start_before(root);
     let _ = prefix.set_end(&container, offset);
     let value = prefix.to_string().as_string().unwrap_or_default();
-    Some(value.encode_utf16().count())
+    Some(strip_caret_pad(&value).encode_utf16().count())
 }
 
 /// 把光标放到元素内指定 UTF-16 偏移处。

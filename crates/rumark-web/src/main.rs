@@ -19,8 +19,8 @@ use rumark_core::i18n::I18nManager;
 use serde::{Deserialize, Serialize};
 
 use crate::dom::{
-    append, attr, caret_offset, closest_block, document, element, event_element, selected_range,
-    set_attr, set_caret, text,
+    CARET_PAD, append, attr, caret_offset, closest_block, document, element, event_element,
+    selected_range, set_attr, set_caret, strip_caret_pad, text,
 };
 
 // 保存事件闭包并保活应用，避免 wasm-bindgen 回调被回收。
@@ -1229,7 +1229,7 @@ impl WebApp {
                 .and_then(|parent| parent.closest(".md-check").ok().flatten())
                 .is_some();
             if !in_check {
-                out.push_str(&node.text_content().unwrap_or_default());
+                out.push_str(&strip_caret_pad(&node.text_content().unwrap_or_default()));
             }
         }
         out
@@ -1248,8 +1248,14 @@ impl WebApp {
             check.set_content_editable("false");
             append(block, check.as_ref());
         }
-        // 即使文本为空也保留一个文本节点，避免空块光标落到行首装饰（圆点/勾选框）之前。
-        append(block, text(&doc, value).as_ref());
+        // 空文本节点在 flex 列表块里不产生行盒，光标会被算到圆点/勾选框之前。
+        // 补一个零宽空格占位撑出光标行盒；占位符在读写文本时统一剔除。
+        let content = if value.is_empty() {
+            CARET_PAD.to_string()
+        } else {
+            value.to_string()
+        };
+        append(block, text(&doc, &content).as_ref());
     }
 
     fn ensure_check_mark(block: &Element) {

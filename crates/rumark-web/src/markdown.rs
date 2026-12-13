@@ -8,7 +8,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, Node};
 
-use crate::dom::{append, attr, clear, element, set_attr, text, text_nodes};
+use crate::dom::{append, attr, clear, element, set_attr, strip_caret_pad, text, text_nodes};
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
 ///
@@ -588,7 +588,7 @@ fn table_to_markdown(el: &Element, prefix: &str) -> String {
 /// 递归序列化行内元素。
 pub fn inline_to_markdown(node: &Node, code_mode: bool) -> String {
     if node.node_type() == Node::TEXT_NODE {
-        let value = node.text_content().unwrap_or_default();
+        let value = strip_caret_pad(&node.text_content().unwrap_or_default());
         return if code_mode {
             escape_code(&value)
         } else {
