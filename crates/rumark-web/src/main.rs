@@ -1338,16 +1338,20 @@ impl WebApp {
                     },
                 );
                 set_attr(&list, "data-indent", "0");
-                if transform == "ordered" {
-                    set_attr(&list, "data-number", "1");
+                if transform == "task" || transform == "task-done" {
+                    // 只有任务列表才加勾选框；无序（*/-/+）与有序列表都不能带 md-check。
+                    let checked = transform == "task-done";
+                    set_attr(&list, "data-checked", if checked { "1" } else { "0" });
+                    Self::ensure_check_mark(&list);
+                } else {
+                    // 有序列表补起始序号；同时清掉从旧块继承来的勾选标记。
+                    if transform == "ordered" {
+                        set_attr(&list, "data-number", "1");
+                    }
                     let _ = list.remove_attribute("data-checked");
                     if let Some(check) = list.query_selector(".md-check").ok().flatten() {
                         let _ = list.remove_child(&check);
                     }
-                } else {
-                    let checked = transform == "task-done";
-                    set_attr(&list, "data-checked", if checked { "1" } else { "0" });
-                    Self::ensure_check_mark(&list);
                 }
                 Self::set_block_text(&list, rest);
                 set_caret(&list, 0);
