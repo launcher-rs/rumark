@@ -410,5 +410,14 @@
   "web_table_rows": "行数",
   "web_table_cols": "列数",
   "web_table_confirm": "插入",
-  "web_table_invalid": "行列数需在 1 到 20 之间"
+  "web_table_invalid": "行列数需在 1 到 20 之间",
+  "web_shortcut_title": "键盘快捷键",
+  "web_shortcut_group_format": "行内格式",
+  "web_shortcut_format": "<kbd>Ctrl/⌘</kbd>+<kbd>B</kbd> 加粗　<kbd>Ctrl/⌘</kbd>+<kbd>I</kbd> 斜体　<kbd>Ctrl/⌘</kbd>+<kbd>U</kbd> 下划线　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> 删除线　<kbd>Ctrl/⌘</kbd>+<kbd>`</kbd> 行内代码　<kbd>Ctrl/⌘</kbd>+<kbd>K</kbd> 链接",
+  "web_shortcut_group_block": "块级排版",
+  "web_shortcut_block": "<kbd>Alt</kbd>+<kbd>0</kbd> 正文　<kbd>Alt</kbd>+<kbd>1</kbd>~<kbd>6</kbd> 一到六级标题　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>8</kbd> 无序列表　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>7</kbd> 有序列表　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>9</kbd> 任务列表　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd> 引用　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> 代码块　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> 分隔线",
+  "web_shortcut_group_edit": "编辑",
+  "web_shortcut_edit": "<kbd>Enter</kbd> 新块　<kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> 增减缩进　<kbd>Backspace</kbd> 块首合并　输入 <kbd># </kbd>/<kbd>- </kbd>/<kbd>1. </kbd>/<kbd>&gt; </kbd>/<kbd>```</kbd> 快捷转换",
+  "web_shortcut_group_global": "全局",
+  "web_shortcut_global": "<kbd>F1</kbd> 打开/关闭本帮助　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> 实时/源码切换　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> 下载文档　<kbd>Esc</kbd> 关闭浮层"
 }

@@ -147,6 +147,7 @@ struct WebApp {
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
+    shortcut_dialog: HtmlElement,
     table_rows: HtmlInputElement,
     table_cols: HtmlInputElement,
     draft_panel: HtmlElement,
@@ -221,6 +222,7 @@ impl WebApp {
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
+            shortcut_dialog: query_el("#shortcut-dialog-backdrop"),
             table_rows: query_input("#table-rows"),
             table_cols: query_input("#table-cols"),
             draft_panel: query_el("#draft-panel"),
@@ -519,6 +521,26 @@ impl WebApp {
             }
         });
 
+        let shortcut_dialog = self.shortcut_dialog.clone();
+        self.listen(&shortcut_dialog, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el.id() == "shortcut-dialog-backdrop"
+                    || el
+                        .closest("[data-shortcut-action]")
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    app.borrow_mut().hide_shortcut_help();
+                }
+            }
+        });
+
         let draft_panel = self.draft_panel.clone();
         self.listen(&draft_panel, "click", {
             let app = app.clone();
@@ -544,9 +566,16 @@ impl WebApp {
                     let Ok(key) = event.dyn_into::<KeyboardEvent>() else {
                         return;
                     };
-                    if (key.ctrl_key() || key.meta_key()) && key.key().eq_ignore_ascii_case("s") {
+                    let ctrl = key.ctrl_key() || key.meta_key();
+                    if ctrl && key.key().eq_ignore_ascii_case("s") {
                         key.prevent_default();
                         app.borrow_mut().download_file();
+                    } else if ctrl && key.key() == "/" {
+                        key.prevent_default();
+                        app.borrow_mut().toggle_source_mode();
+                    } else if key.key() == "F1" {
+                        key.prevent_default();
+                        app.borrow_mut().toggle_shortcut_help();
                     } else if key.key() == "Escape" {
                         app.borrow_mut().cancel_overlays();
                     }
@@ -665,7 +694,7 @@ impl WebApp {
     }
 
     fn apply_i18n(&mut self) {
-        let keys: Vec<(HtmlElement, String)> = self
+        let keys: Vec<(HtmlElement, String, bool)> = self
             .root
             .query_selector_all("[data-i18n]")
             .ok()
@@ -676,13 +705,19 @@ impl WebApp {
                     .map(|el| {
                         let key = attr(&el, "data-i18n");
                         let value = self.i18n.t(&key, &[]);
-                        (el, value)
+                        let html = el.has_attribute("data-i18n-html");
+                        (el, value, html)
                     })
                     .collect()
             })
             .unwrap_or_default();
-        for (el, value) in keys {
-            el.set_text_content(Some(&value));
+        for (el, value, html) in keys {
+            // 显式标记的文案来自内置 i18n（非用户输入），允许渲染 <kbd> 等内联标签。
+            if html {
+                el.set_inner_html(&value);
+            } else {
+                el.set_text_content(Some(&value));
+            }
         }
     }
 
@@ -729,11 +764,12 @@ impl WebApp {
             "drafts" => self.toggle_draft_panel(),
             "download" => self.download_file(),
             "theme" => self.toggle_theme(),
+            "shortcuts" => self.toggle_shortcut_help(),
             "outline" => self.toggle_outline(),
             "new-tab" => self.new_tab(),
             "bold" => self.format("bold", ""),
             "italic" => self.format("italic", ""),
-            "code" => self.format("insertHTML", "<code></code>"),
+            "code" => self.wrap_inline_code(),
             "link" => self.insert_link(),
             "heading" => self.cycle_heading(),
             "quote" => self.toggle_quote(),
@@ -768,6 +804,29 @@ impl WebApp {
         }
         self.update_mode_buttons();
         self.render_outline(&text);
+    }
+
+    /// 在实时与源码两种编辑模式之间切换，便于用快捷键来回核对 Markdown。
+    fn toggle_source_mode(&mut self) {
+        let next = if self.mode == ViewMode::Source {
+            ViewMode::Live
+        } else {
+            ViewMode::Source
+        };
+        self.set_mode(next);
+    }
+
+    fn toggle_shortcut_help(&mut self) {
+        let hidden = self.shortcut_dialog.has_attribute("hidden");
+        if hidden {
+            self.shortcut_dialog.remove_attribute("hidden").ok();
+        } else {
+            self.shortcut_dialog.set_attribute("hidden", "").ok();
+        }
+    }
+
+    fn hide_shortcut_help(&self) {
+        self.shortcut_dialog.set_attribute("hidden", "").ok();
     }
 
     fn update_mode_buttons(&self) {
@@ -1390,8 +1449,12 @@ impl WebApp {
 
     fn on_editor_keydown(&mut self, key: &KeyboardEvent) {
         let ctrl = key.ctrl_key() || key.meta_key();
-        if ctrl {
-            match key.key().to_ascii_lowercase().as_str() {
+        let shift = key.shift_key();
+        let lower = key.key().to_ascii_lowercase();
+        // 格式类：Ctrl/Cmd + B/I/K/U/` 与 Ctrl/Cmd+Shift+X。
+        // 浏览器占用了 Ctrl+N/W/T/S 等，这里只挑不会与浏览器快捷键冲突的组合。
+        if ctrl && !shift {
+            match lower.as_str() {
                 "b" => {
                     key.prevent_default();
                     self.format("bold", "");
@@ -1407,8 +1470,83 @@ impl WebApp {
                     self.insert_link();
                     return;
                 }
+                "u" => {
+                    key.prevent_default();
+                    self.format("underline", "");
+                    return;
+                }
+                "`" => {
+                    key.prevent_default();
+                    self.wrap_inline_code();
+                    return;
+                }
                 _ => {}
             }
+        }
+        if ctrl && shift {
+            match lower.as_str() {
+                "x" => {
+                    key.prevent_default();
+                    self.format("strikeThrough", "");
+                    return;
+                }
+                "7" => {
+                    key.prevent_default();
+                    self.set_list_kind("ordered");
+                    return;
+                }
+                "8" => {
+                    key.prevent_default();
+                    self.set_list_kind("bullet");
+                    return;
+                }
+                "9" => {
+                    key.prevent_default();
+                    self.set_list_kind("task");
+                    return;
+                }
+                "q" => {
+                    key.prevent_default();
+                    self.toggle_quote();
+                    return;
+                }
+                "h" => {
+                    key.prevent_default();
+                    self.insert_rule();
+                    return;
+                }
+                "e" => {
+                    key.prevent_default();
+                    self.insert_code_block();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // 标题与正文用 Alt+数字，避开浏览器用 Ctrl+数字切换标签页的行为。
+        if key.alt_key()
+            && !ctrl
+            && !shift
+            && let Some(digit) = key.key().chars().next().filter(|c| c.is_ascii_digit())
+        {
+            key.prevent_default();
+            if self.mode == ViewMode::Live {
+                match digit {
+                    '0' => {
+                        self.convert_current("p", "paragraph", &[]);
+                    }
+                    '1'..='6' => {
+                        let level = digit as u8 - b'0';
+                        self.convert_current(
+                            &format!("h{level}"),
+                            "heading",
+                            &[("data-level", &level.to_string())],
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            return;
         }
 
         match key.key().as_str() {
@@ -1429,6 +1567,32 @@ impl WebApp {
         if exec_command(&document(), command, value) {
             self.sync_from_editor();
         }
+    }
+
+    /// 行内代码：有选区时把选中的文字包进 <code>，没有选区时插入空 code 供输入。
+    /// 用 DOM Range 直接包裹选区，避免 execCommand("insertHTML") 丢掉选中文字。
+    fn wrap_inline_code(&mut self) {
+        if self.mode != ViewMode::Live {
+            return;
+        }
+        let doc = document();
+        let Some(view) = doc.default_view() else {
+            return;
+        };
+        let Some(selection) = view.get_selection().ok().flatten() else {
+            return;
+        };
+        let Ok(range) = selection.get_range_at(0) else {
+            return;
+        };
+        let selected = range.to_string().as_string().unwrap_or_default();
+        let code = element(&doc, "code", "md-code");
+        code.set_text_content(Some(&selected));
+        let _ = range.delete_contents();
+        let _ = range.insert_node(&code);
+        // 光标放到 code 文本末尾，便于接着输入。
+        set_caret(code.as_ref(), selected.encode_utf16().count());
+        self.sync_from_editor();
     }
 
     fn insert_link(&mut self) {
@@ -1535,6 +1699,27 @@ impl WebApp {
         let paragraph = new_block(&document(), "p", "paragraph");
         insert_after(&rule, &paragraph);
         focus_block(&paragraph);
+        self.sync_from_editor();
+    }
+
+    /// 在当前块后插入一个空代码块并把光标放进 code 元素。
+    fn insert_code_block(&mut self) {
+        if self.mode != ViewMode::Live {
+            return;
+        }
+        let Some(block) = self.current_block() else {
+            return;
+        };
+        let doc = document();
+        let code_block = new_block(&doc, "pre", "code");
+        code_block.set_class_name("md-block md-code-block");
+        set_attr(&code_block, "data-lang", "");
+        let code = element(&doc, "code", "");
+        code.set_content_editable("true");
+        append(&code_block, code.as_ref());
+        insert_after(&block, &code_block);
+        focus_block(&code);
+        set_caret(&code, 0);
         self.sync_from_editor();
     }
 
@@ -1851,6 +2036,7 @@ impl WebApp {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
         self.hide_table_dialog();
+        self.hide_shortcut_help();
     }
 
     fn run_context_action(&mut self, action: &str) {
@@ -2043,6 +2229,7 @@ const SHELL: &str = r#"
       <button data-action="drafts" data-i18n="web_drafts"></button>
       <button data-action="open" data-i18n="web_open"></button>
       <button data-action="download" data-i18n="web_download"></button>
+      <button data-action="shortcuts" title="F1">?</button>
       <button data-action="theme"></button>
     </div>
   </header>
@@ -2125,6 +2312,24 @@ const SHELL: &str = r#"
       <div class="dialog-actions">
         <button data-table-action="confirm" data-i18n="web_table_confirm"></button>
         <button data-table-action="cancel" data-i18n="web_cancel"></button>
+      </div>
+    </div>
+  </div>
+  <div class="dialog-backdrop" id="shortcut-dialog-backdrop" hidden>
+    <div class="dialog shortcut-dialog">
+      <div class="dialog-title" data-i18n="web_shortcut_title"></div>
+      <div class="shortcut-body">
+        <h4 data-i18n="web_shortcut_group_format"></h4>
+        <div data-i18n="web_shortcut_format" data-i18n-html></div>
+        <h4 data-i18n="web_shortcut_group_block"></h4>
+        <div data-i18n="web_shortcut_block" data-i18n-html></div>
+        <h4 data-i18n="web_shortcut_group_edit"></h4>
+        <div data-i18n="web_shortcut_edit" data-i18n-html></div>
+        <h4 data-i18n="web_shortcut_group_global"></h4>
+        <div data-i18n="web_shortcut_global" data-i18n-html></div>
+      </div>
+      <div class="dialog-actions">
+        <button data-shortcut-action="close" data-i18n="web_cancel"></button>
       </div>
     </div>
   </div>

@@ -410,5 +410,14 @@
   "web_table_rows": "Rows",
   "web_table_cols": "Columns",
   "web_table_confirm": "Insert",
-  "web_table_invalid": "Rows and columns must be between 1 and 20"
+  "web_table_invalid": "Rows and columns must be between 1 and 20",
+  "web_shortcut_title": "Keyboard Shortcuts",
+  "web_shortcut_group_format": "Inline Formatting",
+  "web_shortcut_format": "<kbd>Ctrl/⌘</kbd>+<kbd>B</kbd> Bold　<kbd>Ctrl/⌘</kbd>+<kbd>I</kbd> Italic　<kbd>Ctrl/⌘</kbd>+<kbd>U</kbd> Underline　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> Strikethrough　<kbd>Ctrl/⌘</kbd>+<kbd>`</kbd> Inline Code　<kbd>Ctrl/⌘</kbd>+<kbd>K</kbd> Link",
+  "web_shortcut_group_block": "Block Formatting",
+  "web_shortcut_block": "<kbd>Alt</kbd>+<kbd>0</kbd> Paragraph　<kbd>Alt</kbd>+<kbd>1</kbd>-<kbd>6</kbd> Heading 1-6　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>8</kbd> Bullet List　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>7</kbd> Numbered List　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>9</kbd> Task List　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd> Quote　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> Code Block　<kbd>Ctrl/⌘</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> Rule",
+  "web_shortcut_group_edit": "Editing",
+  "web_shortcut_edit": "<kbd>Enter</kbd> New block　<kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> Indent / Outdent　<kbd>Backspace</kbd> Merge at block start　Type <kbd># </kbd>/<kbd>- </kbd>/<kbd>1. </kbd>/<kbd>&gt; </kbd>/<kbd>```</kbd> for quick conversion",
+  "web_shortcut_group_global": "Global",
+  "web_shortcut_global": "<kbd>F1</kbd> Toggle this help　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> Live / Source　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> Download　<kbd>Esc</kbd> Dismiss overlays"
 }
