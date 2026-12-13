@@ -6085,6 +6085,7 @@ dependencies = [
  "adot-tree-sitter-toml",
  "anyhow",
  "base64 0.23.1",
+ "console_error_panic_hook",
  "cssparser",
  "directories",
  "docx-rs",
@@ -6092,6 +6093,7 @@ dependencies = [
  "futures",
  "ignore",
  "image",
+ "js-sys",
  "mermaid-renderer",
  "printpdf",
  "pulldown-cmark",
@@ -6132,6 +6134,9 @@ dependencies = [
  "url",
  "usvg 0.48.1",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "winreg",
  "zip 2.6.1",
 ]
@@ -6144,22 +6149,6 @@ dependencies = [
  "rgpui",
  "serde_json",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "rumark-web"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "futures",
- "js-sys",
- "pulldown-cmark",
- "rumark-core",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]

@@ -9,5 +9,3 @@ addresses = ["127.0.0.1"]
 port = 8081
 open = false
 
-# WebGPU / SharedArrayBuffer 需要的跨源隔离响应头。
-headers = { "Cross-Origin-Embedder-Policy" = "require-corp", "Cross-Origin-Opener-Policy" = "same-origin" }

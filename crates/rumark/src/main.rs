@@ -4,49 +4,81 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
+#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "macos")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "macos")]
 use futures::{StreamExt, channel::mpsc};
+#[cfg(not(target_family = "wasm"))]
 use rgpui::*;
 
+/// Web 平台专属的 DOM 所见即所得编辑器；桌面端不编译这部分。
+#[cfg(target_family = "wasm")]
+#[path = "web/mod.rs"]
+mod web_editor;
+
+#[cfg(not(target_family = "wasm"))]
 pub use rumark_core::app_identity;
+#[cfg(not(target_family = "wasm"))]
 mod app_menu;
+#[cfg(not(target_family = "wasm"))]
 mod atomic_file;
+#[cfg(not(target_family = "wasm"))]
 mod components;
+#[cfg(not(target_family = "wasm"))]
 mod config;
+#[cfg(not(target_family = "wasm"))]
 mod editor;
 /// PDF/DOCX 全关时共享块模型暂无调用方，条件放行死代码警告。
+#[cfg(not(target_family = "wasm"))]
 #[cfg_attr(
     not(any(feature = "export-pdf", feature = "export-docx")),
     allow(dead_code)
 )]
 mod export;
+#[cfg(not(target_family = "wasm"))]
 #[cfg(any(target_os = "macos", test))]
 mod file_url;
+#[cfg(not(target_family = "wasm"))]
 mod i18n;
-#[cfg_attr(target_family = "wasm", path = "net/wasm.rs")]
+#[cfg(not(target_family = "wasm"))]
 mod net;
+#[cfg(not(target_family = "wasm"))]
 pub use rumark_core::text_offsets;
+#[cfg(not(target_family = "wasm"))]
 mod theme;
-#[cfg_attr(target_family = "wasm", path = "update/wasm.rs")]
+#[cfg(not(target_family = "wasm"))]
 mod update;
+#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "windows")]
 mod windows_integration;
 
+#[cfg(not(target_family = "wasm"))]
 use app_menu::{init as init_app_menu, open_editor_window};
+#[cfg(not(target_family = "wasm"))]
 use components::init_with_keybindings as init_editor;
+#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "macos")]
 use file_url::parse_file_url;
 
+#[cfg(not(target_family = "wasm"))]
 actions!(inspector_demo, [ToggleInspector]);
 
+/// Web 入口：直接交给 DOM 编辑器，与桌面主循环互不编译到对方目标。
+#[cfg(target_family = "wasm")]
+fn main() {
+    web_editor::run();
+}
+
 /// 按启动偏好打开初始窗口。
+#[cfg(not(target_family = "wasm"))]
 fn open_startup_window(cx: &mut App, startup_open: config::StartupOpenPreference) {
     if startup_open == config::StartupOpenPreference::LastOpenedFile
         && let Some(path) = config::first_existing_recent_markdown_file()
@@ -69,8 +101,8 @@ fn open_startup_window(cx: &mut App, startup_open: config::StartupOpenPreference
     open_editor_window(cx, String::new(), None);
 }
 
-/// 命令行解析结果。Web 下无命令行，保留定义供原生与测试使用。
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
+/// 命令行解析结果（仅桌面平台）。
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 enum CliInvocation {
     /// 打印该文本后直接退出（`--version` / `--help`）。
@@ -82,7 +114,7 @@ enum CliInvocation {
 }
 
 /// 解析命令行参数（纯函数，便于单测）。
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
+#[cfg(not(target_family = "wasm"))]
 fn parse_cli_args(args: &[String]) -> CliInvocation {
     let mut detach = false;
     let mut input_paths = Vec::new();
@@ -130,23 +162,15 @@ FILES:
     }
 }
 
-/// 解析命令行参数并启动应用主循环。
+/// 解析命令行参数并启动桌面应用主循环。
+#[cfg(not(target_family = "wasm"))]
 fn main() {
-    // Web 平台先安装 panic hook 与日志，再由 wasm-bindgen 入口驱动主循环。
-    #[cfg(target_family = "wasm")]
-    rgpui_platform::web_init();
-
     // 框架及其平台后端的诊断日志：不调用则 `log` 输出全部静默丢弃。
     // 默认只留 error，`RUST_LOG=debug` 等可提高；release 下 Windows 无
     // 控制台，需重定向 stderr 或从终端启动才看得到。
     #[cfg(not(target_family = "wasm"))]
     init_logging();
 
-    // Web 下没有命令行参数，直接以空文档启动；原生平台照常解析。
-    #[cfg(target_family = "wasm")]
-    let (input_paths, detach): (Vec<PathBuf>, bool) = (Vec::new(), false);
-
-    #[cfg(not(target_family = "wasm"))]
     let (input_paths, detach) = {
         let args: Vec<String> = std::env::args().collect();
         match parse_cli_args(&args) {
@@ -304,6 +328,7 @@ fn main() {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(test)]
 mod tests {
     use super::{CliInvocation, parse_cli_args};

@@ -1,6 +1,6 @@
 # workspace 根：rumark 多 crate；[profile.*] 只能定义在这里。
 [workspace]
-members = ["crates/rumark", "crates/rumark-core", "crates/rumark-web"]
+members = ["crates/rumark", "crates/rumark-core"]
 default-members = ["crates/rumark"]
 resolver = "3"
 

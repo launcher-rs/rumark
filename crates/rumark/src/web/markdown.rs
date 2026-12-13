@@ -8,7 +8,9 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, Node};
 
-use crate::dom::{append, attr, clear, element, set_attr, strip_caret_pad, text, text_nodes};
+use crate::web_editor::dom::{
+    append, attr, clear, element, set_attr, strip_caret_pad, text, text_nodes,
+};
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
 ///
@@ -62,7 +64,7 @@ pub fn headings(md: &str) -> Vec<Heading> {
 
 /// 把 Markdown 解析成一组可编辑的块元素。
 pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
-    let doc = crate::dom::document();
+    let doc = crate::web_editor::dom::document();
     let mut builder = BlockBuilder::new(doc, editable);
     for event in Parser::new_ext(md, parser_options()) {
         builder.handle(event);
@@ -313,7 +315,7 @@ impl BlockBuilder {
             TagEnd::Image => {
                 if let Some((image, alt)) = self.image.take() {
                     set_attr(&image, "data-alt", &alt);
-                    crate::dom::clear(&image);
+                    crate::web_editor::dom::clear(&image);
                     append(
                         &image,
                         &text(

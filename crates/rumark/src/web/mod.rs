@@ -18,7 +18,7 @@ use web_sys::{
 use rumark_core::i18n::I18nManager;
 use serde::{Deserialize, Serialize};
 
-use crate::dom::{
+use crate::web_editor::dom::{
     CARET_PAD, append, attr, caret_offset, closest_block, document, element, event_element,
     selected_range, set_attr, set_caret, strip_caret_pad, text,
 };
@@ -163,7 +163,7 @@ struct WebApp {
     handlers: Vec<Closure<dyn FnMut(Event)>>,
 }
 
-fn main() {
+pub fn run() {
     #[cfg(target_family = "wasm")]
     console_error_panic_hook::set_once();
 
