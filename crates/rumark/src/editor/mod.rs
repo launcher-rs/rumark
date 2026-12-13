@@ -48,6 +48,7 @@ mod source_map;
 mod status_bar;
 mod table_edit;
 mod titlebar_menu;
+#[cfg(not(target_family = "wasm"))]
 mod update;
 /// 测试用：统计右键弹出菜单的构造次数，用于回归“单次右键只弹一层菜单”。
 #[cfg(test)]
@@ -142,8 +143,10 @@ pub struct Editor {
     prev_mounted_run: Option<MountedRow>,
     close_guard_installed: bool,
     /// 检查/下载更新的状态，同时驱动状态栏进度显示与重复点击门控。
+    #[cfg(not(target_family = "wasm"))]
     update_status: rgpui_extra::updater::ui::UpdateStatus,
     /// 发现新版本时的对话框数据；有值时在渲染层挂载更新对话框。
+    #[cfg(not(target_family = "wasm"))]
     update_dialog: Option<self::update::UpdateDialogState>,
     show_unsaved_changes_dialog: bool,
     /// 为真时，下次保存成功后关闭窗口。
@@ -356,6 +359,26 @@ pub enum ViewMode {
     Source,
 }
 
+/// Web 下更新检查整体禁用：编辑器不再有更新状态与对话框，这里给出同签名空实现，
+/// 让菜单与渲染层可以无条件调用（原生实现在 `editor/update.rs`）。
+#[cfg(target_family = "wasm")]
+impl Editor {
+    #[allow(dead_code)]
+    pub(crate) fn update_restart_document_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    pub(crate) fn check_for_updates(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    pub(crate) fn render_update_dialog_overlay(
+        &self,
+        _i18n: &crate::i18n::I18nSnapshot,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        None
+    }
+}
+
 impl Editor {
     const UNDO_LIMIT: usize = 200;
     /// 单条历史栈（撤销/重做各自）最多保留的源码字节总量。
@@ -422,7 +445,9 @@ impl Editor {
             row_stride_width: None,
             prev_mounted_run: None,
             close_guard_installed: false,
+            #[cfg(not(target_family = "wasm"))]
             update_status: rgpui_extra::updater::ui::UpdateStatus::default(),
+            #[cfg(not(target_family = "wasm"))]
             update_dialog: None,
             show_unsaved_changes_dialog: false,
             pending_close_after_save: false,

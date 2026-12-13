@@ -142,6 +142,7 @@ impl Editor {
         }
 
         // 更新检查 / 下载进度：文本进度 + 状态栏上方的细进度条。
+        #[cfg(not(target_family = "wasm"))]
         if let Some(label) = self.update_status.label(
             &i18n.t("update_checking", &[]),
             &i18n.t("update_downloading", &[]),
@@ -169,7 +170,11 @@ impl Editor {
                 }),
         );
 
+        #[cfg(not(target_family = "wasm"))]
         let mut wrapper = div().w_full().flex().flex_col();
+        #[cfg(target_family = "wasm")]
+        let wrapper = div().w_full().flex().flex_col();
+        #[cfg(not(target_family = "wasm"))]
         if let Some(fraction) = self.update_status.fraction() {
             let theme = cx.theme();
             wrapper = wrapper.child(

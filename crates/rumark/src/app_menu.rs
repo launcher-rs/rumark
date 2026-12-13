@@ -618,6 +618,7 @@ fn current_window_candidates(cx: &mut App) -> Vec<AnyWindowHandle> {
 }
 
 /// 返回编辑器窗口数及单窗口当前文档路径（不计偏好设置等辅助窗口）。
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn editor_update_restart_context(
     cx: &mut App,
     current_window: AnyWindowHandle,

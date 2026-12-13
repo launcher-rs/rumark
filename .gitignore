@@ -19,3 +19,5 @@ vibe_images/
 
 # Trunk (wasm web) build output
 crates/rumark-web/dist/
+# 统一平台 crate 的 wasm 构建产物
+crates/rumark/dist/

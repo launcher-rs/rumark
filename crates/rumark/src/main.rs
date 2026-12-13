@@ -30,9 +30,11 @@ mod export;
 #[cfg(any(target_os = "macos", test))]
 mod file_url;
 mod i18n;
+#[cfg_attr(target_family = "wasm", path = "net/wasm.rs")]
 mod net;
 pub use rumark_core::text_offsets;
 mod theme;
+#[cfg_attr(target_family = "wasm", path = "update/wasm.rs")]
 mod update;
 #[cfg(target_os = "windows")]
 mod windows_integration;
@@ -67,7 +69,8 @@ fn open_startup_window(cx: &mut App, startup_open: config::StartupOpenPreference
     open_editor_window(cx, String::new(), None);
 }
 
-/// 命令行解析结果。
+/// 命令行解析结果。Web 下无命令行，保留定义供原生与测试使用。
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[derive(Debug)]
 enum CliInvocation {
     /// 打印该文本后直接退出（`--version` / `--help`）。
@@ -79,6 +82,7 @@ enum CliInvocation {
 }
 
 /// 解析命令行参数（纯函数，便于单测）。
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn parse_cli_args(args: &[String]) -> CliInvocation {
     let mut detach = false;
     let mut input_paths = Vec::new();
@@ -128,24 +132,34 @@ FILES:
 
 /// 解析命令行参数并启动应用主循环。
 fn main() {
+    // Web 平台先安装 panic hook 与日志，再由 wasm-bindgen 入口驱动主循环。
+    #[cfg(target_family = "wasm")]
+    rgpui_platform::web_init();
+
     // 框架及其平台后端的诊断日志：不调用则 `log` 输出全部静默丢弃。
     // 默认只留 error，`RUST_LOG=debug` 等可提高；release 下 Windows 无
     // 控制台，需重定向 stderr 或从终端启动才看得到。
+    #[cfg(not(target_family = "wasm"))]
     init_logging();
 
-    let args: Vec<String> = std::env::args().collect();
+    // Web 下没有命令行参数，直接以空文档启动；原生平台照常解析。
+    #[cfg(target_family = "wasm")]
+    let (input_paths, detach): (Vec<PathBuf>, bool) = (Vec::new(), false);
 
-    // 解析命令行参数
-    let (input_paths, detach) = match parse_cli_args(&args) {
-        CliInvocation::Print(text) => {
-            print!("{text}");
-            return;
+    #[cfg(not(target_family = "wasm"))]
+    let (input_paths, detach) = {
+        let args: Vec<String> = std::env::args().collect();
+        match parse_cli_args(&args) {
+            CliInvocation::Print(text) => {
+                print!("{text}");
+                return;
+            }
+            CliInvocation::UnknownOption(option) => {
+                eprintln!("Unknown option: {option}");
+                std::process::exit(1);
+            }
+            CliInvocation::Launch { paths, detach } => (paths, detach),
         }
-        CliInvocation::UnknownOption(option) => {
-            eprintln!("Unknown option: {option}");
-            std::process::exit(1);
-        }
-        CliInvocation::Launch { paths, detach } => (paths, detach),
     };
 
     #[cfg(not(target_os = "macos"))]

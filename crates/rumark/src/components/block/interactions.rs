@@ -43,26 +43,35 @@ impl Block {
     ///
     /// Windows 文件复制粘贴以纯盘符路径到达界面，需先按路径判断，因为 `url::Url` 会把盘符当作网址协议。
     fn pasted_image_path_from_text_item(text: &str) -> Option<std::path::PathBuf> {
-        let unquoted = text
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .unwrap_or(text);
-        let direct_path = std::path::PathBuf::from(unquoted);
-        let path = if Self::is_supported_local_image_path(&direct_path) {
-            direct_path
-        } else if let Ok(url) = url::Url::parse(unquoted) {
-            if url.scheme() == "file" {
-                url.to_file_path().ok()?
+        // Web 下没有本地文件系统与 file URL 概念，剪贴板本地图片路径不适用。
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = text;
+            None
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let unquoted = text
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(text);
+            let direct_path = std::path::PathBuf::from(unquoted);
+            let path = if Self::is_supported_local_image_path(&direct_path) {
+                direct_path
+            } else if let Ok(url) = url::Url::parse(unquoted) {
+                if url.scheme() == "file" {
+                    url.to_file_path().ok()?
+                } else {
+                    return None;
+                }
             } else {
                 return None;
+            };
+            if !Self::is_supported_local_image_path(&path) {
+                return None;
             }
-        } else {
-            return None;
-        };
-        if !Self::is_supported_local_image_path(&path) {
-            return None;
+            Some(path)
         }
-        Some(path)
     }
 
     /// 是否为受支持的本地图片路径。

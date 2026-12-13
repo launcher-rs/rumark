@@ -25,21 +25,18 @@ toml = "1"
 url = "2"
 pulldown-cmark = "0.13"
 cssparser = "0.37"
-directories = "6"
 ignore = "0.4"
 ratex-layout = "0.1.9"
 ratex-parser = "0.1.9"
 ratex-svg = { version = "0.1.9", features = ["embed-fonts", "standalone"] }
-# rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
-# 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
-rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
 # Mermaid 渲染库由独立仓 launcher-rs/mermaid-renderer 维护，已发布到 crates.io。
 # 本地联调：在 [patch.crates-io] 里临时指向旁边 checkout 的该仓，不要长期改回 git 依赖。
 mermaid-renderer = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
-# 检查更新：解压 GitHub Release 的单文件 zip 包（原先仅测试用，现正式构建也需要）。
-zip = "2"
+
+# directories / sys-locale 有 wasm fallback，可留在通用段。
+directories = "6"
 sys-locale = "0.3"
+# 以下导出与高亮依赖为可选，由 features 门控；保留在通用段供原生 release 构建使用。
 docx-rs = { version = "0.4", optional = true }
 printpdf = { version = "0.12", default-features = false, features = ["text_layout"], optional = true }
 # 导出嵌图解码用：已在依赖树内（docx-rs/rgpui 均引入），不新增编译负担。
@@ -97,6 +94,17 @@ code-highlight-official = [
     "dep:tree-sitter-yaml",
 ]
 code-highlight-config = ["dep:tree-sitter-toml"]
+
+# 以下依赖只在原生平台使用：wasm 下要么拉 C 库（zip 的 bzip2/zstd/lzma-sys），
+# 要么依赖原生 TLS（reqwest blocking），要么提供桌面专属的更新组件（rgpui-extra/ui），
+# 均无法编译到 wasm。更新检查与扩展组件在 Web 端整体禁用，见源码 cfg。
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
+# 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
+rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
+# 检查更新：解压 GitHub Release 的单文件 zip 包（原先仅测试用，现正式构建也需要）。
+zip = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

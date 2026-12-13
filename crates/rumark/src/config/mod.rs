@@ -76,6 +76,7 @@ impl RumarkConfigDirs {
     }
 
     /// 返回更新包落地目录（下载的可执行文件 `.new` 放这里）。
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn updates_dir(&self) -> PathBuf {
         self.root.join("update")
     }
