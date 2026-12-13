@@ -1281,7 +1281,12 @@ impl WebApp {
         let Some(block) = self.current_block() else {
             return;
         };
-        if attr(&block, "data-block") != "paragraph" {
+        // 段落、标题、引用、列表都可被快捷前缀转换；任务项里输入 `* ` 也应能切回普通列表。
+        // 只有代码块、表格、分隔线等非文本块不参与。
+        if matches!(
+            attr(&block, "data-block").as_str(),
+            "code" | "table" | "rule" | "outline" | ""
+        ) {
             return;
         }
         let value = Self::editable_text(&block);
@@ -1322,9 +1327,12 @@ impl WebApp {
                 focus_block(&heading);
             }
             "quote" => {
-                set_attr(&block, "data-quote", "1");
-                Self::set_block_text(&block, rest);
-                set_caret(&block, 0);
+                // 统一转成段落，避免从任务项/标题转换时残留 list 语义或勾选框。
+                let quote = convert_tag(&block, "p", "paragraph");
+                set_attr(&quote, "data-quote", "1");
+                Self::set_block_text(&quote, rest);
+                set_caret(&quote, 0);
+                focus_block(&quote);
             }
             "bullet" | "ordered" | "task" | "task-done" => {
                 let list = convert_tag(&block, "div", "list");
@@ -1344,9 +1352,11 @@ impl WebApp {
                     set_attr(&list, "data-checked", if checked { "1" } else { "0" });
                     Self::ensure_check_mark(&list);
                 } else {
-                    // 有序列表补起始序号；同时清掉从旧块继承来的勾选标记。
+                    // 有序列表补起始序号；无序列表清掉可能从任务项继承来的序号。
                     if transform == "ordered" {
                         set_attr(&list, "data-number", "1");
+                    } else {
+                        let _ = list.remove_attribute("data-number");
                     }
                     let _ = list.remove_attribute("data-checked");
                     if let Some(check) = list.query_selector(".md-check").ok().flatten() {
@@ -2161,6 +2171,17 @@ fn convert_tag(block: &HtmlElement, tag: &str, kind: &str) -> HtmlElement {
     while let Some(child) = block.first_child() {
         let _ = block.remove_child(&child);
         append(&next, &child);
+    }
+    // 勾选框属于块级装饰，转换后不能直接沿用；需要勾选框的任务项由调用方重新添加。
+    let _ = next.remove_attribute("data-checked");
+    if let Some(check) = next.query_selector(".md-check").ok().flatten() {
+        let _ = next.remove_child(&check);
+    }
+    // 转成非列表块时清掉列表标记，否则标题/引用会错误显示列表圆点或序号。
+    if kind != "list" {
+        for name in ["data-list", "data-indent", "data-number"] {
+            let _ = next.remove_attribute(name);
+        }
     }
     replace_block(block, &next);
     next
