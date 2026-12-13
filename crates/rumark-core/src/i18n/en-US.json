@@ -419,5 +419,11 @@
   "web_shortcut_group_edit": "Editing",
   "web_shortcut_edit": "<kbd>Enter</kbd> New block　<kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> Indent / Outdent　<kbd>Backspace</kbd> Merge at block start　Type <kbd># </kbd>/<kbd>- </kbd>/<kbd>1. </kbd>/<kbd>&gt; </kbd>/<kbd>```</kbd> for quick conversion",
   "web_shortcut_group_global": "Global",
-  "web_shortcut_global": "<kbd>F1</kbd> Toggle this help　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> Live / Source　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> Download　<kbd>Esc</kbd> Dismiss overlays"
+  "web_shortcut_global": "<kbd>F1</kbd> Toggle this help　<kbd>Ctrl/⌘</kbd>+<kbd>F</kbd> Find　<kbd>Ctrl/⌘</kbd>+<kbd>H</kbd> Find & Replace　<kbd>F3</kbd> Next match　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> Live / Source　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> Download　<kbd>Esc</kbd> Dismiss overlays",
+  "web_find_replace": "Replace",
+  "web_find_replace_all": "All",
+  "web_find_none": "No match",
+  "web_find_case": "Match case",
+  "web_find_word": "Whole word",
+  "web_find_readonly": "Preview is read-only; switch to Live or Source to replace"
 }

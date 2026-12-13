@@ -4,6 +4,7 @@
 //! 标题、列表、引用和行内样式，Rust 侧维护 DOM 与 Markdown 的双向映射。
 
 mod dom;
+mod find;
 mod markdown;
 
 use std::cell::RefCell;
@@ -152,6 +153,15 @@ struct WebApp {
     table_cols: HtmlInputElement,
     draft_panel: HtmlElement,
     draft_list: HtmlElement,
+    find_bar: HtmlElement,
+    find_input: HtmlInputElement,
+    replace_input: HtmlInputElement,
+    find_count: HtmlElement,
+    find_case: HtmlInputElement,
+    find_word: HtmlInputElement,
+    find_options: find::FindOptions,
+    find_matches: Vec<find::Match>,
+    find_current: usize,
     pending_close: Option<usize>,
     table_target: ContextTarget,
     mode: ViewMode,
@@ -227,6 +237,15 @@ impl WebApp {
             table_cols: query_input("#table-cols"),
             draft_panel: query_el("#draft-panel"),
             draft_list: query_el("#draft-list"),
+            find_bar: query_el("#find-bar"),
+            find_input: query_input("#find-input"),
+            replace_input: query_input("#replace-input"),
+            find_count: query_el("#find-count"),
+            find_case: query_input("#find-case"),
+            find_word: query_input("#find-word"),
+            find_options: find::FindOptions::default(),
+            find_matches: Vec::new(),
+            find_current: 0,
             pending_close: None,
             table_target: ContextTarget::Live,
             root,
@@ -559,6 +578,47 @@ impl WebApp {
             }
         });
 
+        // 查找栏按钮：上一处/下一处/替换/全部替换/关闭。
+        let find_bar = self.find_bar.clone();
+        self.listen(&find_bar, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if let Some(button) = el.closest("[data-find]").ok().flatten() {
+                    let action = attr(&button, "data-find");
+                    app.borrow_mut().run_find_action(&action);
+                }
+            }
+        });
+        // 查找词输入即时刷新命中；回车下一处，Shift+回车上一处。
+        let find_input = self.find_input.clone();
+        self.listen(&find_input, "input", {
+            let app = app.clone();
+            move |_event: Event| app.borrow_mut().recompute_find(true)
+        });
+        self.listen(&find_input, "keydown", {
+            let app = app.clone();
+            move |event: Event| {
+                let Ok(key) = event.dyn_into::<KeyboardEvent>() else {
+                    return;
+                };
+                if key.key() == "Enter" {
+                    key.prevent_default();
+                    app.borrow_mut().find_step(key.shift_key());
+                }
+            }
+        });
+        // 选项切换重新匹配。
+        for toggle in [self.find_case.clone(), self.find_word.clone()] {
+            self.listen(&toggle, "change", {
+                let app = app.clone();
+                move |_event: Event| app.borrow_mut().recompute_find(true)
+            });
+        }
+
         if let Some(window) = web_sys::window() {
             self.listen(&window, "keydown", {
                 let app = app.clone();
@@ -567,7 +627,18 @@ impl WebApp {
                         return;
                     };
                     let ctrl = key.ctrl_key() || key.meta_key();
-                    if ctrl && key.key().eq_ignore_ascii_case("s") {
+                    let pressed = key.key().to_lowercase();
+                    if ctrl && pressed == "f" {
+                        // 浏览器保留键，必须阻止默认查找栏；Web 编辑器自己接管。
+                        key.prevent_default();
+                        app.borrow_mut().open_find(false);
+                    } else if ctrl && pressed == "h" {
+                        key.prevent_default();
+                        app.borrow_mut().open_find(true);
+                    } else if key.key() == "F3" || (ctrl && pressed == "g") {
+                        key.prevent_default();
+                        app.borrow_mut().find_step(key.shift_key());
+                    } else if ctrl && pressed == "s" {
                         key.prevent_default();
                         app.borrow_mut().download_file();
                     } else if ctrl && key.key() == "/" {
@@ -719,6 +790,19 @@ impl WebApp {
                 el.set_text_content(Some(&value));
             }
         }
+        // title 提示单独处理：同一元素可能既有可见文案，也有鼠标悬停提示。
+        if let Ok(nodes) = self.root.query_selector_all("[data-i18n-title]") {
+            for index in 0..nodes.length() {
+                let Some(node) = nodes.get(index) else {
+                    continue;
+                };
+                let Ok(el) = node.dyn_into::<HtmlElement>() else {
+                    continue;
+                };
+                let key = attr(&el, "data-i18n-title");
+                el.set_attribute("title", &self.i18n.t(&key, &[])).ok();
+            }
+        }
     }
 
     fn restore_theme(&mut self) {
@@ -765,6 +849,7 @@ impl WebApp {
             "download" => self.download_file(),
             "theme" => self.toggle_theme(),
             "shortcuts" => self.toggle_shortcut_help(),
+            "find" => self.open_find(false),
             "outline" => self.toggle_outline(),
             "new-tab" => self.new_tab(),
             "bold" => self.format("bold", ""),
@@ -827,6 +912,180 @@ impl WebApp {
 
     fn hide_shortcut_help(&self) {
         self.shortcut_dialog.set_attribute("hidden", "").ok();
+    }
+
+    // ---------- 查找 / 替换 ----------
+
+    /// 打开查找栏；`with_replace` 时同时聚焦替换框（Ctrl+H）。
+    fn open_find(&mut self, with_replace: bool) {
+        self.hide_context_menu();
+        self.hide_draft_panel();
+        self.find_bar.remove_attribute("hidden").ok();
+        self.find_options = find::FindOptions {
+            case_sensitive: self.find_case.checked(),
+            whole_word: self.find_word.checked(),
+        };
+        self.recompute_find(false);
+        if with_replace {
+            self.replace_input.focus().ok();
+            self.replace_input.select();
+        } else {
+            self.find_input.focus().ok();
+            self.find_input.select();
+        }
+    }
+
+    fn hide_find_bar(&self) {
+        self.find_bar.set_attribute("hidden", "").ok();
+    }
+
+    fn find_visible(&self) -> bool {
+        !self.find_bar.has_attribute("hidden")
+    }
+
+    /// 当前模式的查找文本与目标：源码模式用 textarea，其余用 DOM（编辑区或只读预览）。
+    fn find_text(&self) -> (String, ContextTarget) {
+        if matches!(self.mode, ViewMode::Source) {
+            (self.source.value(), ContextTarget::Source)
+        } else if self.mode == ViewMode::Preview {
+            (
+                dom::text_nodes(self.preview.as_ref())
+                    .iter()
+                    .map(text_of_node)
+                    .collect::<String>(),
+                ContextTarget::Live,
+            )
+        } else {
+            (
+                dom::text_nodes(self.editor.as_ref())
+                    .iter()
+                    .map(text_of_node)
+                    .collect::<String>(),
+                ContextTarget::Live,
+            )
+        }
+    }
+
+    /// 当前光标在查找文本中的 UTF-16 偏移。
+    fn find_caret(&self) -> u32 {
+        if self.mode == ViewMode::Source {
+            self.source.selection_start().ok().flatten().unwrap_or(0)
+        } else {
+            dom::caret_offset(self.editor.as_ref()).unwrap_or(0) as u32
+        }
+    }
+
+    /// 输入变化或模式切换后重算命中；`select` 为 true 时把当前命中滚入视野。
+    fn recompute_find(&mut self, select: bool) {
+        self.find_options = find::FindOptions {
+            case_sensitive: self.find_case.checked(),
+            whole_word: self.find_word.checked(),
+        };
+        let needle = self.find_input.value();
+        let (text, _) = self.find_text();
+        let caret = self.find_caret();
+        self.find_matches = find::find_all(&text, &needle, self.find_options);
+        self.find_current = find::next_index(&self.find_matches, caret, false).unwrap_or(0);
+        self.update_find_count();
+        if select {
+            self.select_find_match();
+        }
+    }
+
+    fn update_find_count(&self) {
+        let label = if self.find_matches.is_empty() {
+            if self.find_input.value().is_empty() {
+                String::new()
+            } else {
+                self.t("web_find_none")
+            }
+        } else {
+            format!("{}/{}", self.find_current + 1, self.find_matches.len())
+        };
+        self.find_count.set_text_content(Some(&label));
+    }
+
+    /// 把当前命中选中并滚动到视野；源码模式用 textarea selection，DOM 模式用 Range。
+    fn select_find_match(&mut self) {
+        let Some(m) = self.find_matches.get(self.find_current).copied() else {
+            self.update_find_count();
+            return;
+        };
+        if self.mode == ViewMode::Source {
+            self.source.set_selection_range(m.start, m.end).ok();
+            self.source.focus().ok();
+        } else {
+            dom::select_range(self.editor.as_ref(), m.start, m.end);
+        }
+        self.update_find_count();
+    }
+
+    /// 上一处 / 下一处：按当前命中索引循环推进，避免光标恰好停在命中末尾时重复选中同一处。
+    fn find_step(&mut self, backwards: bool) {
+        if !self.find_visible() || self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len();
+        self.find_current = if backwards {
+            (self.find_current + len - 1) % len
+        } else {
+            (self.find_current + 1) % len
+        };
+        self.select_find_match();
+    }
+
+    /// 工具栏查找栏按钮派发。
+    fn run_find_action(&mut self, action: &str) {
+        match action {
+            "prev" => self.find_step(true),
+            "next" => self.find_step(false),
+            "replace" => self.replace_find(false),
+            "replace-all" => self.replace_find(true),
+            "close" => {
+                self.hide_find_bar();
+                self.editor.focus().ok();
+            }
+            _ => {}
+        }
+    }
+
+    /// 替换当前命中或全部命中。
+    fn replace_find(&mut self, all: bool) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        // 预览只读，不提供替换。
+        if self.mode == ViewMode::Preview {
+            self.set_status("web_find_readonly");
+            return;
+        }
+        let replacement = self.replace_input.value();
+        // 从后往前替换，避免前面的替换改变后面命中的偏移。
+        let targets: Vec<find::Match> = if all {
+            self.find_matches.clone()
+        } else {
+            self.find_matches
+                .get(self.find_current)
+                .copied()
+                .into_iter()
+                .collect()
+        };
+        if self.mode == ViewMode::Source {
+            for m in targets.iter().rev() {
+                self.replace_source_range(m.start, m.end, &replacement);
+            }
+        } else {
+            let doc = document();
+            for m in targets.iter().rev() {
+                if let Some(range) = dom::range_for(self.editor.as_ref(), m.start, m.end) {
+                    dom::replace_range(&range, &replacement, &doc);
+                }
+            }
+            self.sync_from_editor();
+        }
+        // 替换后文本已变化，重新匹配；光标落在首个命中处。
+        self.recompute_find(false);
+        self.select_find_match();
     }
 
     fn update_mode_buttons(&self) {
@@ -2037,6 +2296,7 @@ impl WebApp {
         }
         self.hide_table_dialog();
         self.hide_shortcut_help();
+        self.hide_find_bar();
     }
 
     fn run_context_action(&mut self, action: &str) {
@@ -2225,6 +2485,7 @@ const SHELL: &str = r#"
       <button data-action="table" class="format" title="Table">▦</button>
     </div>
     <div class="group right">
+      <button data-action="find" title="Ctrl+F">⌕</button>
       <button data-action="outline" data-i18n="web_outline"></button>
       <button data-action="drafts" data-i18n="web_drafts"></button>
       <button data-action="open" data-i18n="web_open"></button>
@@ -2240,6 +2501,18 @@ const SHELL: &str = r#"
     </aside>
     <div class="doc-area">
       <nav class="tabs" id="tabs"></nav>
+      <div class="find-bar" id="find-bar" hidden>
+        <input id="find-input" type="text" />
+        <span id="find-count" class="find-count"></span>
+        <button data-find="prev" title="Shift+Enter">↑</button>
+        <button data-find="next" title="Enter">↓</button>
+        <label class="find-toggle"><input id="find-case" type="checkbox" data-i18n-title="web_find_case" /><span>Aa</span></label>
+        <label class="find-toggle"><input id="find-word" type="checkbox" data-i18n-title="web_find_word" /><span>ab|</span></label>
+        <input id="replace-input" type="text" />
+        <button data-find="replace" data-i18n="web_find_replace"></button>
+        <button data-find="replace-all" data-i18n="web_find_replace_all"></button>
+        <button data-find="close" title="Esc">×</button>
+      </div>
       <div class="panes">
         <section class="pane live-pane">
           <div class="doc" id="editor" contenteditable="true" spellcheck="false"></div>
@@ -2434,6 +2707,13 @@ fn focus_block(block: &Element) {
 
 fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
+}
+
+/// 单个文本节点的文本，供查找拼接使用。
+/// 必须与 `dom::range_for` 使用同一口径（原始 textContent，含零宽占位符），
+/// 否则命中偏移会与 DOM Range 错位。
+fn text_of_node(node: &web_sys::Node) -> String {
+    node.text_content().unwrap_or_default()
 }
 
 fn split_utf16(value: &str, units: usize) -> (String, String) {

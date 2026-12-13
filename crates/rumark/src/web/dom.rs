@@ -178,6 +178,83 @@ pub fn set_caret(root: &Element, offset: usize) {
     }
 }
 
+/// 把元素内按 UTF-16 偏移给定的区间构造成 DOM Range。
+/// 偏移跨越多个文本节点时也能正确设置起止点，查找定位与替换共用。
+pub fn range_for(root: &Element, start: u32, end: u32) -> Option<Range> {
+    let doc = root.owner_document()?;
+    let range = doc.create_range().ok()?;
+    let nodes = text_nodes(root);
+    let locate = |offset: u32, at_end: bool| -> Option<(Node, u32)> {
+        if nodes.is_empty() {
+            return Some((root.clone().into(), 0));
+        }
+        let mut remaining = offset;
+        for node in &nodes {
+            let len = node
+                .text_content()
+                .unwrap_or_default()
+                .encode_utf16()
+                .count() as u32;
+            if remaining < len || (at_end && remaining == len) {
+                return Some((node.clone(), remaining));
+            }
+            remaining -= len;
+        }
+        let last = nodes.last().expect("非空节点列表");
+        let len = last
+            .text_content()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count() as u32;
+        Some((last.clone(), len))
+    };
+    let (start_node, start_off) = locate(start, false)?;
+    let (end_node, end_off) = locate(end, true)?;
+    range.set_start(&start_node, start_off).ok()?;
+    range.set_end(&end_node, end_off).ok()?;
+    Some(range)
+}
+
+/// 把元素内按 UTF-16 偏移给定的区间选中并滚动到可见处，供查找命中定位使用。
+pub fn select_range(root: &Element, start: u32, end: u32) -> bool {
+    let Some(doc) = root.owner_document() else {
+        return false;
+    };
+    let Some(range) = range_for(root, start, end) else {
+        return false;
+    };
+    let Some(start_node) = range.start_container().ok() else {
+        return false;
+    };
+    let Some(selection) = doc
+        .default_view()
+        .and_then(|window| window.get_selection().ok())
+        .flatten()
+    else {
+        return false;
+    };
+    let _ = selection.remove_all_ranges();
+    if selection.add_range(&range).is_err() {
+        return false;
+    }
+    // 命中可能位于滚动区域外，把起点元素滚进视野。
+    if let Some(el) = as_element(&start_node) {
+        el.scroll_into_view();
+    }
+    true
+}
+
+/// 用给定文本替换 Range 当前选中的内容（不依赖已废弃的 execCommand）。
+pub fn replace_range(range: &Range, insert: &str, doc: &Document) -> bool {
+    let node = doc.create_text_node(insert);
+    if range.delete_contents().is_err() || range.insert_node(&node).is_err() {
+        return false;
+    }
+    range.set_start_after(&node).ok();
+    range.collapse();
+    true
+}
+
 /// 递归收集元素内的文本节点（按文档顺序）。
 pub fn text_nodes(root: &Node) -> Vec<Node> {
     let mut result = Vec::new();

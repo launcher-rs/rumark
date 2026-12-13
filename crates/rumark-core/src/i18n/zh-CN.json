@@ -419,5 +419,11 @@
   "web_shortcut_group_edit": "编辑",
   "web_shortcut_edit": "<kbd>Enter</kbd> 新块　<kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> 增减缩进　<kbd>Backspace</kbd> 块首合并　输入 <kbd># </kbd>/<kbd>- </kbd>/<kbd>1. </kbd>/<kbd>&gt; </kbd>/<kbd>```</kbd> 快捷转换",
   "web_shortcut_group_global": "全局",
-  "web_shortcut_global": "<kbd>F1</kbd> 打开/关闭本帮助　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> 实时/源码切换　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> 下载文档　<kbd>Esc</kbd> 关闭浮层"
+  "web_shortcut_global": "<kbd>F1</kbd> 打开/关闭本帮助　<kbd>Ctrl/⌘</kbd>+<kbd>F</kbd> 查找　<kbd>Ctrl/⌘</kbd>+<kbd>H</kbd> 查找替换　<kbd>F3</kbd> 下一处　<kbd>Ctrl/⌘</kbd>+<kbd>/</kbd> 实时/源码切换　<kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> 下载文档　<kbd>Esc</kbd> 关闭浮层",
+  "web_find_replace": "替换",
+  "web_find_replace_all": "全部",
+  "web_find_none": "无匹配",
+  "web_find_case": "区分大小写",
+  "web_find_word": "全词匹配",
+  "web_find_readonly": "预览模式只读，切换到所见即所得或源码模式才能替换"
 }

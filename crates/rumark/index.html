@@ -206,6 +206,63 @@
         background: var(--panel);
       }
 
+      .find-bar {
+        display: flex;
+        flex: none;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+
+      .find-bar[hidden] {
+        display: none;
+      }
+
+      .find-bar input[type="text"] {
+        min-width: 90px;
+        max-width: 180px;
+        padding: 4px 6px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        background: var(--surface);
+        color: var(--fg);
+        font-size: 12px;
+      }
+
+      .find-bar button {
+        padding: 3px 8px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        background: var(--surface);
+        color: var(--fg);
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .find-bar button:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .find-count {
+        min-width: 48px;
+        color: var(--muted);
+        font-size: 12px;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .find-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        color: var(--muted);
+        font-size: 11px;
+        cursor: pointer;
+      }
+
       .tab {
         display: flex;
         flex: none;
