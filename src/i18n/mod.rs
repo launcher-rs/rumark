@@ -191,10 +191,21 @@ impl I18nSnapshot {
 }
 
 /// 取内置语言的键值表（缺键在本包内不可能，加载失败即 panic）。
+///
+/// Web 端只内嵌 `web_` 前缀的精简词条：桌面界面文案不参与浏览器构建，
+/// 避免把约 350 个用不到的键打进 wasm。桌面端仍内嵌完整词条。
+/// 两张包共用同一套运行时 API，Web 端只用得到精简包里的键。
 fn builtin_map(language_id: &str) -> HashMap<String, String> {
+    #[cfg(target_family = "wasm")]
+    let (zh_json, en_json) = (
+        include_str!("zh-CN-web.json"),
+        include_str!("en-US-web.json"),
+    );
+    #[cfg(not(target_family = "wasm"))]
+    let (zh_json, en_json) = (include_str!("zh-CN.json"), include_str!("en-US.json"));
     let json = match language_id {
-        LANG_ZH_CN_ID => include_str!("zh-CN.json"),
-        _ => include_str!("en-US.json"),
+        LANG_ZH_CN_ID => zh_json,
+        _ => en_json,
     };
     serde_json::from_str(json).expect("built-in language pack should parse")
 }
@@ -316,6 +327,15 @@ mod tests {
     };
     use std::collections::HashMap;
 
+    /// 读取 Web 精简语言包，用于校验其相对完整包的关系。
+    fn web_builtin_map(language_id: &str) -> HashMap<String, String> {
+        let json = match language_id {
+            LANG_ZH_CN_ID => include_str!("zh-CN-web.json"),
+            _ => include_str!("en-US-web.json"),
+        };
+        serde_json::from_str(json).expect("web language pack should parse")
+    }
+
     /// 收集文案里的 `{name}` 占位符名。
     fn placeholders(value: &str) -> Vec<String> {
         let mut names = Vec::new();
@@ -357,6 +377,54 @@ mod tests {
             "占位符不一致的键: {:?}",
             &mismatched[..mismatched.len().min(10)]
         );
+    }
+
+    #[test]
+    fn web_packs_are_consistent_subsets_of_builtin() {
+        let en = builtin_map(LANG_EN_US_ID);
+        let zh = builtin_map(LANG_ZH_CN_ID);
+        let en_web = web_builtin_map(LANG_EN_US_ID);
+        let zh_web = web_builtin_map(LANG_ZH_CN_ID);
+
+        // 精简包只含 web_ 键。
+        assert!(
+            en_web.keys().all(|key| key.starts_with("web_")),
+            "英文精简包含非 web_ 键"
+        );
+        assert!(
+            zh_web.keys().all(|key| key.starts_with("web_")),
+            "中文精简包含非 web_ 键"
+        );
+
+        // 两精简包键集必须一致，否则切换语言会缺键。
+        let only_en: Vec<_> = en_web
+            .keys()
+            .filter(|key| !zh_web.contains_key(*key))
+            .collect();
+        let only_zh: Vec<_> = zh_web
+            .keys()
+            .filter(|key| !en_web.contains_key(*key))
+            .collect();
+        assert!(
+            only_en.is_empty() && only_zh.is_empty(),
+            "精简包键集不一致: 只在 en {only_en:?}，只在 zh {only_zh:?}"
+        );
+
+        // 精简包的文案与完整包逐键相同（防止两份表漂移）。
+        for (key, value) in &en_web {
+            assert_eq!(en.get(key), Some(value), "英文精简包 {key} 与完整包不一致");
+        }
+        for (key, value) in &zh_web {
+            assert_eq!(zh.get(key), Some(value), "中文精简包 {key} 与完整包不一致");
+        }
+
+        // 精简包占位符在两语言间保持一致。
+        let mismatched: Vec<_> = en_web
+            .iter()
+            .filter(|(key, en_value)| placeholders(en_value) != placeholders(&zh_web[*key]))
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert!(mismatched.is_empty(), "精简包占位符不一致: {mismatched:?}");
     }
 
     #[test]
