@@ -1003,7 +1003,7 @@ mod tests {
 
     #[test]
     fn docx_renders_repo_regression_fixture() {
-        let markdown = include_str!("../../../../docs/render-sample.md");
+        let markdown = include_str!("../../docs/render-sample.md");
         let bytes = render_docx_bytes(markdown, &test_options()).expect("渲染成功");
         assert!(bytes.starts_with(b"PK"));
     }

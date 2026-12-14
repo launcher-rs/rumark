@@ -6105,7 +6105,6 @@ dependencies = [
  "rgpui",
  "rgpui-extra",
  "rgpui-platform",
- "rumark-core",
  "schemars",
  "serde",
  "serde_json",
@@ -6139,16 +6138,6 @@ dependencies = [
  "web-sys",
  "winreg",
  "zip 2.6.1",
-]
-
-[[package]]
-name = "rumark-core"
-version = "0.2.11"
-dependencies = [
- "anyhow",
- "rgpui",
- "serde_json",
- "unicode-segmentation",
 ]
 
 [[package]]

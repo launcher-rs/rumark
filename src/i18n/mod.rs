@@ -468,3 +468,9 @@ fn object_without_empty_values(
     object.retain(|_, value| !drop_empty_json_values(value));
     object
 }
+
+// 桌面专属的语言包加载扩展：依赖系统配置目录与 rgpui App，Web 端不编译。
+#[cfg(not(target_family = "wasm"))]
+mod desktop;
+#[cfg(not(target_family = "wasm"))]
+pub use desktop::*;

@@ -17,7 +17,5 @@ assets/fonts/*.ttc
 .workbuddy/
 vibe_images/
 
-# Trunk (wasm web) build output
-crates/rumark-web/dist/
-# 统一平台 crate 的 wasm 构建产物
-crates/rumark/dist/
+# Trunk (wasm web) 构建产物：单 crate 扁平化后 dist 在仓库根。
+/dist/

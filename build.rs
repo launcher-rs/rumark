@@ -10,18 +10,18 @@ use std::path::Path;
 fn main() {
     #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=../../assets/rumark.rc");
-        println!("cargo:rerun-if-changed=../../assets/rumark.ico");
-        println!("cargo:rerun-if-changed=../../assets/markdown.ico");
+        println!("cargo:rerun-if-changed=assets/rumark.rc");
+        println!("cargo:rerun-if-changed=assets/rumark.ico");
+        println!("cargo:rerun-if-changed=assets/markdown.ico");
         // rgpui 使用图标资源 1；资源管理器文件关联另用资源 2。
-        embed_resource::compile_for("../../assets/rumark.rc", ["rumark"], embed_resource::NONE)
+        embed_resource::compile_for("assets/rumark.rc", ["rumark"], embed_resource::NONE)
             .manifest_required()
             .expect("Windows icon resource compilation failed");
     }
-    println!("cargo:rerun-if-changed=../../assets/fonts");
+    println!("cargo:rerun-if-changed=assets/fonts");
     println!("cargo::rustc-check-cfg=cfg(rumark_bundled_cjk)");
 
-    let dir = Path::new("../../assets/fonts");
+    let dir = Path::new("assets/fonts");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

@@ -16,7 +16,7 @@ use web_sys::{
     HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
-use rumark_core::i18n::I18nManager;
+use crate::i18n::I18nManager;
 use serde::{Deserialize, Serialize};
 
 use crate::web_editor::dom::{

@@ -1342,7 +1342,7 @@ mod tests {
     fn pdf_renders_repo_regression_fixture() {
         // docs/render-sample.md 为手动渲染回归夹具（含 CommonMark + GFM 边界用例），
         // 导出同样全量走一遍，保证解析器无 panic、无内容丢失级错误。
-        let markdown = include_str!("../../../../docs/render-sample.md");
+        let markdown = include_str!("../../docs/render-sample.md");
         let bytes = render_pdf_bytes(markdown, &test_options()).expect("渲染成功");
         assert!(bytes.starts_with(b"%PDF"));
         assert!(bytes.len() < 2_000_000, "子集化失效？体积：{}", bytes.len());

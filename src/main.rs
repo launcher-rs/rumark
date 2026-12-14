@@ -25,7 +25,7 @@ use rgpui::*;
 mod web_editor;
 
 #[cfg(not(target_family = "wasm"))]
-pub use rumark_core::app_identity;
+mod app_identity;
 #[cfg(not(target_family = "wasm"))]
 mod app_menu;
 #[cfg(not(target_family = "wasm"))]
@@ -46,12 +46,14 @@ mod export;
 #[cfg(not(target_family = "wasm"))]
 #[cfg(any(target_os = "macos", test))]
 mod file_url;
-#[cfg(not(target_family = "wasm"))]
+/// 界面语言层：桌面与 Web 共用，内置词条经 include_str! 内嵌。
+/// Web 端只用取词条相关 API，桌面专属的导入/切换接口在 wasm 下放行死代码警告。
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod i18n;
 #[cfg(not(target_family = "wasm"))]
 mod net;
 #[cfg(not(target_family = "wasm"))]
-pub use rumark_core::text_offsets;
+mod text_offsets;
 #[cfg(not(target_family = "wasm"))]
 mod theme;
 #[cfg(not(target_family = "wasm"))]

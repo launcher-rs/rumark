@@ -390,7 +390,7 @@ async fn document_present_on_the_first_frame_is_measured_at_the_real_width(
 #[rgpui::test]
 async fn draw_test_md_fixture_does_not_overflow(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
-    let markdown = include_str!("../../../../docs/render-sample.md").to_string();
+    let markdown = include_str!("../../docs/render-sample.md").to_string();
     let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -474,7 +474,7 @@ async fn empty_two_line_mermaid_fence_mapping_stays_aligned(cx: &mut TestAppCont
 async fn scrolling_full_fixture_renders_every_window(cx: &mut TestAppContext) {
     use rgpui::{point, px};
     init_editor_test_app(cx);
-    let markdown = include_str!("../../../../docs/render-sample.md").to_string();
+    let markdown = include_str!("../../docs/render-sample.md").to_string();
     let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
     redraw(cx);
     let mut bottom_reached = false;
@@ -5347,7 +5347,7 @@ async fn toggle_view_mode_preserves_callout_table_cell_position(cx: &mut TestApp
 #[rgpui::test]
 async fn right_click_over_short_blocks_builds_single_menu(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
-    let sample_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/image-sample.md");
+    let sample_path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/image-sample.md");
     let markdown = fs::read_to_string(sample_path).expect("sample doc");
     // 该样本文档短块密集、块间留白多，历史上会同时命中相邻块行与空白域兜底菜单，
     // 造成多层菜单叠加。逐点断言每次右键只构建一个菜单。

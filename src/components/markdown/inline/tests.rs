@@ -1053,7 +1053,7 @@ fn reference_link_forms_round_trip_faithfully() {
 
 #[test]
 fn resolves_reference_link_examples_from_test_markdown() {
-    let markdown = include_str!("../../../../../../docs/render-sample.md");
+    let markdown = include_str!("../../../../docs/render-sample.md");
     let definitions = super::super::link::parse_link_reference_definitions(markdown);
     let tree = InlineTextTree::from_markdown_with_link_references(
         "[引用链接][ref-link] [折叠引用][] [快捷引用]",
