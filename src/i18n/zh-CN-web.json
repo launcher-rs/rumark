@@ -35,6 +35,13 @@
   "web_ctx_task": "任务列表",
   "web_ctx_rule": "分隔线",
   "web_ctx_table": "插入表格",
+  "web_ctx_row_above": "在上方插入行",
+  "web_ctx_row_below": "在下方插入行",
+  "web_ctx_col_left": "在左侧插入列",
+  "web_ctx_col_right": "在右侧插入列",
+  "web_ctx_row_delete": "删除当前行",
+  "web_ctx_col_delete": "删除当前列",
+  "web_ctx_table_delete": "删除表格",
   "web_ctx_insert_heading": "插入标题",
   "web_ctx_insert_list": "插入列表",
   "web_ctx_insert_task": "插入任务项",
@@ -72,5 +79,7 @@
   "web_find_none": "无匹配",
   "web_find_case": "区分大小写",
   "web_find_word": "全词匹配",
-  "web_find_readonly": "预览模式只读，切换到所见即所得或源码模式才能替换"
+  "web_find_readonly": "预览模式只读，切换到所见即所得或源码模式才能替换",
+  "web_status_image_inserted": "图片已插入",
+  "web_insert_image": "插入图片"
 }

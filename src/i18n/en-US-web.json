@@ -35,6 +35,13 @@
   "web_ctx_task": "Task List",
   "web_ctx_rule": "Horizontal Rule",
   "web_ctx_table": "Insert Table",
+  "web_ctx_row_above": "Insert row above",
+  "web_ctx_row_below": "Insert row below",
+  "web_ctx_col_left": "Insert column left",
+  "web_ctx_col_right": "Insert column right",
+  "web_ctx_row_delete": "Delete row",
+  "web_ctx_col_delete": "Delete column",
+  "web_ctx_table_delete": "Delete table",
   "web_ctx_insert_heading": "Insert Heading",
   "web_ctx_insert_list": "Insert List",
   "web_ctx_insert_task": "Insert Task Item",
@@ -72,5 +79,7 @@
   "web_find_none": "No match",
   "web_find_case": "Match case",
   "web_find_word": "Whole word",
-  "web_find_readonly": "Preview is read-only; switch to Live or Source to replace"
+  "web_find_readonly": "Preview is read-only; switch to Live or Source to replace",
+  "web_status_image_inserted": "Image inserted",
+  "web_insert_image": "Insert image"
 }

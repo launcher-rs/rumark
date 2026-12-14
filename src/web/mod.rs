@@ -304,6 +304,7 @@ impl WebApp {
                     | Some("task")
                     | Some("rule")
                     | Some("table")
+                    | Some("insert-image")
                     | Some("outline")
             ) {
                 event.prevent_default();
@@ -725,11 +726,20 @@ impl WebApp {
                     let Some(files) = drag.data_transfer().and_then(|data| data.files()) else {
                         return;
                     };
-                    let markdown_files: Vec<web_sys::File> = (0..files.length())
+                    let all_files: Vec<web_sys::File> = (0..files.length())
                         .filter_map(|index| files.get(index))
-                        .filter(is_markdown_file)
                         .collect();
-                    if markdown_files.is_empty() {
+                    let markdown_files: Vec<web_sys::File> = all_files
+                        .iter()
+                        .filter(|file| is_markdown_file(file))
+                        .cloned()
+                        .collect();
+                    let image_files: Vec<web_sys::File> = all_files
+                        .iter()
+                        .filter(|file| is_image_file(file))
+                        .cloned()
+                        .collect();
+                    if markdown_files.is_empty() && image_files.is_empty() {
                         app.borrow_mut().set_status("web_status_unsupported");
                         return;
                     }
@@ -742,8 +752,20 @@ impl WebApp {
                                 loaded += 1;
                             }
                         }
+                        // 图片内联为 data URI 插入到当前文档光标处，避免浏览器读不到本地路径。
+                        let mut inserted = 0;
+                        for file in image_files {
+                            if let Some(url) = read_file_data_url(&file).await {
+                                let name = file.name();
+                                if app.borrow_mut().insert_inline_image(&name, &url) {
+                                    inserted += 1;
+                                }
+                            }
+                        }
                         if loaded > 0 {
                             app.borrow_mut().set_status("web_status_files_loaded");
+                        } else if inserted > 0 {
+                            app.borrow_mut().set_status("web_status_image_inserted");
                         }
                     });
                 }
@@ -862,6 +884,7 @@ impl WebApp {
             "task" => self.set_list_kind("task"),
             "rule" => self.insert_rule(),
             "table" => self.insert_table(),
+            "insert-image" => self.insert_image_picker(),
             _ => {}
         }
     }
@@ -2054,6 +2077,186 @@ impl WebApp {
         self.request_table(ContextTarget::Live);
     }
 
+    /// 工具栏「插入图片」：弹出文件选择器，把选中的图片以内联 data URI 插入。
+    fn insert_image_picker(&mut self) {
+        let app = APP.with(|cell| cell.borrow().clone());
+        let Some(app) = app else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let images = web_image_picker().await;
+            if images.is_empty() {
+                return;
+            }
+            let mut inserted = 0;
+            for (name, url) in images {
+                if app.borrow_mut().insert_inline_image(&name, &url) {
+                    inserted += 1;
+                }
+            }
+            if inserted > 0 {
+                app.borrow_mut().set_status("web_status_image_inserted");
+            }
+        });
+    }
+
+    /// 把拖入的图片以内联 data URI 形式插入当前文档：所见即所得模式插入图片块，
+    /// 源码模式插入到光标处。返回是否真正插入。
+    fn insert_inline_image(&mut self, name: &str, data_url: &str) -> bool {
+        // 文件名里的 `]`、`)`、`\` 会破坏 Markdown 图片语法，转义掉。
+        let safe_name = name.replace(['\\', ']', '['], "").replace(')', "\\)");
+        let markdown = format!("![{safe_name}]({data_url})");
+        match self.mode {
+            ViewMode::Source => {
+                let (start, end) = self.source_range();
+                self.replace_source_range(start, end, &markdown);
+                true
+            }
+            _ => {
+                let Some(block) = self.current_block() else {
+                    return false;
+                };
+                for image_block in markdown::render(&markdown, true) {
+                    insert_after(&block, &image_block);
+                }
+                self.ensure_trailing_block();
+                self.sync_from_editor();
+                true
+            }
+        }
+    }
+
+    /// 在所见即所得编辑区对光标所在的表格增删行列；操作后同步回 Markdown。
+    fn edit_table(&mut self, action: &str) {
+        // 右键时保存了选区，先恢复它才能定位到被右击的单元格。
+        self.restore_live_selection();
+        let Some(range) = dom::selected_range(&document()) else {
+            return;
+        };
+        let Some(ctx) = dom::table_cell_context(&range) else {
+            return;
+        };
+        let doc = document();
+
+        // 判断当前行是否为表头行（含 th 的行）。
+        let is_head_row = ctx
+            .row
+            .query_selector_all("th")
+            .map(|list| list.length() > 0)
+            .unwrap_or(false);
+
+        match action {
+            "row-above" | "row-below" => {
+                let row = make_table_row(&doc, &ctx.body, ctx.column);
+                let before = action == "row-above";
+                if before {
+                    ctx.body.insert_before(&row, Some(&ctx.row)).ok();
+                } else {
+                    let next = ctx.row.next_sibling();
+                    ctx.body.insert_before(&row, next.as_ref()).ok();
+                }
+                focus_first_cell(&self.editor, &row);
+            }
+            "col-left" | "col-right" => {
+                let left = action == "col-left";
+                // 每行独立插入一个单元格；表头行插 th（继承相邻列对齐），数据行插 td。
+                let mut rows = Vec::new();
+                let mut node = ctx.body.first_child();
+                while let Some(current) = node {
+                    if let Some(row_el) = current.dyn_ref::<Element>()
+                        && row_el.tag_name() == "TR"
+                    {
+                        rows.push(row_el.clone());
+                    }
+                    node = current.next_sibling();
+                }
+                for row_el in &rows {
+                    let head = row_el
+                        .query_selector_all("th")
+                        .map(|list| list.length() > 0)
+                        .unwrap_or(false);
+                    let tag = if head { "th" } else { "td" };
+                    let cell = dom::element(&doc, tag, "");
+                    cell.set_content_editable("true");
+                    dom::append(&cell, &dom::text(&doc, ""));
+                    if head {
+                        // 从相邻表头单元格继承对齐（优先左侧，无则取右侧）。
+                        let cells: Vec<_> = dom::element_children(row_el)
+                            .into_iter()
+                            .filter(|el| el.tag_name() == "TH")
+                            .collect();
+                        let align = if left {
+                            cells
+                                .get(ctx.column.saturating_sub(1))
+                                .map(|el| dom::attr(el, "data-align"))
+                                .filter(|value| !value.is_empty())
+                                .or_else(|| {
+                                    cells.get(ctx.column).map(|el| dom::attr(el, "data-align"))
+                                })
+                        } else {
+                            cells
+                                .get(ctx.column)
+                                .map(|el| dom::attr(el, "data-align"))
+                                .filter(|value| !value.is_empty())
+                                .or_else(|| {
+                                    cells
+                                        .get(ctx.column.saturating_add(1))
+                                        .map(|el| dom::attr(el, "data-align"))
+                                })
+                        };
+                        if let Some(value) = align {
+                            dom::set_attr(&cell, "data-align", &value);
+                        }
+                    }
+                    // 在目标列索引的单元格前/后插入；越界时退化为追加到行尾。
+                    let anchor = nth_cell(row_el, ctx.column + if left { 0 } else { 1 });
+                    let anchor_node: Option<&Node> = anchor.as_ref().map(|el| el.as_ref());
+                    row_el.insert_before(&cell, anchor_node).ok();
+                }
+                // 聚焦新增列中当前行的单元格。
+                let new_col = ctx.column + if left { 0 } else { 1 };
+                if let Some(cell) = nth_cell(&ctx.row, new_col) {
+                    focus_cell(&self.editor, &cell);
+                }
+            }
+            "row-delete" => {
+                // 表头行不可删（Markdown 表格必须保留表头），至少留一行数据行。
+                let data_rows = count_rows(&ctx.body) - 1;
+                if !is_head_row && data_rows > 1 {
+                    ctx.row.remove();
+                }
+                keep_focus_near(&self.editor, &ctx.body, ctx.row_index, ctx.column);
+            }
+            "col-delete" => {
+                if count_columns(&ctx.body) > 1 {
+                    let mut node = ctx.body.first_child();
+                    while let Some(current) = node {
+                        let next = current.next_sibling();
+                        if let Some(row_el) = current.dyn_ref::<Element>()
+                            && row_el.tag_name() == "TR"
+                            && let Some(cell) = nth_cell(row_el, ctx.column)
+                        {
+                            cell.remove();
+                        }
+                        node = next;
+                    }
+                }
+                keep_focus_near(&self.editor, &ctx.body, ctx.row_index, ctx.column);
+            }
+            "table-delete" => {
+                if let Some(block) = dom::closest_block(&ctx.body)
+                    && block.get_attribute("data-block").as_deref() == Some("table")
+                {
+                    block.remove();
+                    self.ensure_trailing_block();
+                    self.editor.focus().ok();
+                }
+            }
+            _ => return,
+        }
+        self.sync_from_editor();
+    }
+
     /// 回车分块：返回 `true` 表示事件已被处理，需要阻止默认行为。
     fn split_block(&mut self) -> bool {
         let Some(block) = self.current_block() else {
@@ -2242,6 +2445,12 @@ impl WebApp {
             ContextTarget::Live => "live",
             ContextTarget::Source => "source",
         };
+        // 光标位于表格单元格内时，额外显示表格增删行列的操作项。
+        let in_table = self
+            .saved_range
+            .as_ref()
+            .and_then(dom::table_cell_context)
+            .is_some();
         if let Ok(nodes) = self.context_menu.query_selector_all("[data-scope]") {
             for index in 0..nodes.length() {
                 let Some(node) = nodes.get(index) else {
@@ -2249,7 +2458,8 @@ impl WebApp {
                 };
                 if let Ok(el) = node.dyn_into::<HtmlElement>() {
                     let item_scope = attr(&el, "data-scope");
-                    el.set_hidden(item_scope != "text" && item_scope != scope);
+                    let table_visible = item_scope == "table" && in_table;
+                    el.set_hidden(item_scope != "text" && item_scope != scope && !table_visible);
                 }
             }
         }
@@ -2320,6 +2530,8 @@ impl WebApp {
             }
             "bold" | "italic" | "code" | "link" | "heading" | "quote" | "list" | "task"
             | "rule" | "table" => self.run_action(action),
+            "row-above" | "row-below" | "col-left" | "col-right" | "row-delete" | "col-delete"
+            | "table-delete" => self.edit_table(action),
             "insert-table" => self.request_table(ContextTarget::Source),
             _ => self.insert_source_snippet(action),
         }
@@ -2483,6 +2695,7 @@ const SHELL: &str = r#"
       <button data-action="task" class="format" title="Task">☑</button>
       <button data-action="rule" class="format" title="Rule">—</button>
       <button data-action="table" class="format" title="Table">▦</button>
+      <button data-action="insert-image" class="format" data-i18n-title="web_insert_image" title="Image">▧</button>
     </div>
     <div class="group right">
       <button data-action="find" title="Ctrl+F">⌕</button>
@@ -2555,6 +2768,15 @@ const SHELL: &str = r#"
     <button data-context="task" data-scope="live" data-i18n="web_ctx_task"></button>
     <button data-context="rule" data-scope="live" data-i18n="web_ctx_rule"></button>
     <button data-context="table" data-scope="live" data-i18n="web_ctx_table"></button>
+    <div class="menu-sep" data-scope="table"></div>
+    <button data-context="row-above" data-scope="table" data-i18n="web_ctx_row_above"></button>
+    <button data-context="row-below" data-scope="table" data-i18n="web_ctx_row_below"></button>
+    <button data-context="col-left" data-scope="table" data-i18n="web_ctx_col_left"></button>
+    <button data-context="col-right" data-scope="table" data-i18n="web_ctx_col_right"></button>
+    <div class="menu-sep" data-scope="table"></div>
+    <button data-context="row-delete" data-scope="table" data-i18n="web_ctx_row_delete"></button>
+    <button data-context="col-delete" data-scope="table" data-i18n="web_ctx_col_delete"></button>
+    <button data-context="table-delete" data-scope="table" data-i18n="web_ctx_table_delete"></button>
     <div class="menu-sep" data-scope="source"></div>
     <button data-context="insert-heading" data-scope="source" data-i18n="web_ctx_insert_heading"></button>
     <button data-context="insert-list" data-scope="source" data-i18n="web_ctx_insert_list"></button>
@@ -2702,6 +2924,90 @@ fn previous_block(root: &Element, block: &Element) -> Option<Element> {
 fn focus_block(block: &Element) {
     if let Some(element) = block.dyn_ref::<HtmlElement>() {
         element.focus().ok();
+    }
+}
+
+/// 统计 tbody 内的行数（只数 tr）。
+fn count_rows(body: &Element) -> usize {
+    dom::element_children(body)
+        .iter()
+        .filter(|el| el.tag_name() == "TR")
+        .count()
+}
+
+/// 统计表格的列数（取表头行或第一行的单元格数）。
+fn count_columns(body: &Element) -> usize {
+    let first = dom::element_children(body)
+        .into_iter()
+        .find(|el| el.tag_name() == "TR");
+    first
+        .map(|row| {
+            dom::element_children(&row)
+                .iter()
+                .filter(|el| matches!(el.tag_name().as_str(), "TD" | "TH"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 取一行内第 index 个单元格（td 或 th）。
+fn nth_cell(row: &Element, index: usize) -> Option<Element> {
+    dom::element_children(row)
+        .into_iter()
+        .filter(|el| matches!(el.tag_name().as_str(), "TD" | "TH"))
+        .nth(index)
+}
+
+/// 构造一行空数据行：列数与表头一致，单元格可编辑、带空文本节点供光标落脚。
+fn make_table_row(doc: &Document, body: &Element, _column: usize) -> HtmlElement {
+    let cols = count_columns(body);
+    let row = dom::element(doc, "tr", "");
+    for _ in 0..cols {
+        let cell = dom::element(doc, "td", "");
+        cell.set_content_editable("true");
+        dom::append(&cell, &dom::text(doc, ""));
+        dom::append(&row, &cell);
+    }
+    row
+}
+
+/// 聚焦单元格并把光标放到内容起点。
+fn focus_cell(editor: &HtmlElement, cell: &Element) {
+    editor.focus().ok();
+    if let Some(he) = cell.dyn_ref::<HtmlElement>() {
+        he.focus().ok();
+    }
+    dom::set_caret(cell, 0);
+}
+
+/// 聚焦一行的首个单元格。
+fn focus_first_cell(editor: &HtmlElement, row: &Element) {
+    if let Some(cell) = nth_cell(row, 0) {
+        focus_cell(editor, &cell);
+    }
+}
+
+/// 删除后把光标放到附近仍存在的单元格，避免焦点丢失。
+fn keep_focus_near(editor: &HtmlElement, body: &Element, row_index: usize, column: usize) {
+    let rows: Vec<Element> = dom::element_children(body)
+        .into_iter()
+        .filter(|el| el.tag_name() == "TR")
+        .collect();
+    let row = rows
+        .get(row_index)
+        .cloned()
+        .or_else(|| rows.last().cloned());
+    if let Some(row) = row {
+        let cell = nth_cell(&row, column)
+            .or_else(|| nth_cell(&row, 0))
+            .or_else(|| {
+                dom::element_children(&row)
+                    .into_iter()
+                    .find(|el| matches!(el.tag_name().as_str(), "TD" | "TH"))
+            });
+        if let Some(cell) = cell {
+            focus_cell(editor, &cell);
+        }
     }
 }
 
@@ -2978,6 +3284,100 @@ async fn read_file_text(file: &web_sys::File) -> Option<String> {
     reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
     reader.read_as_text(file).ok()?;
     receiver.await.ok()
+}
+
+/// 判断拖入的文件是否为可内嵌的图片。
+fn is_image_file(file: &web_sys::File) -> bool {
+    let name = file.name().to_lowercase();
+    if [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif",
+    ]
+    .iter()
+    .any(|extension| name.ends_with(extension))
+    {
+        return true;
+    }
+    file.type_().to_lowercase().starts_with("image/")
+}
+
+/// 把图片文件读成 `data:<mime>;base64,...`，供 Markdown 内嵌，绕开浏览器无法读本地路径的限制。
+async fn read_file_data_url(file: &web_sys::File) -> Option<String> {
+    use futures::channel::oneshot;
+
+    let reader = web_sys::FileReader::new().ok()?;
+    let (sender, receiver) = oneshot::channel::<String>();
+    let on_load = Closure::once_into_js({
+        let reader = reader.clone();
+        move || {
+            if let Ok(result) = reader.result()
+                && let Some(url) = result.as_string()
+            {
+                let _ = sender.send(url);
+            }
+        }
+    });
+    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    reader.read_as_data_url(file).ok()?;
+    receiver.await.ok()
+}
+
+/// 弹出系统文件选择器挑选一张或多张图片，读成 `(文件名, data URI)` 列表。
+#[cfg(target_family = "wasm")]
+async fn web_image_picker() -> Vec<(String, String)> {
+    use web_sys::HtmlInputElement;
+
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return Vec::new();
+    };
+    let Ok(input) = document.create_element("input") else {
+        return Vec::new();
+    };
+    let Ok(input) = input.dyn_into::<HtmlInputElement>() else {
+        return Vec::new();
+    };
+    input.set_type("file");
+    input.set_multiple(true);
+    input.set_accept("image/*");
+    input.style().set_property("display", "none").ok();
+    let Some(body) = document.body() else {
+        return Vec::new();
+    };
+    if body.append_child(&input).is_err() {
+        return Vec::new();
+    }
+
+    let (sender, receiver) = futures::channel::oneshot::channel::<Vec<web_sys::File>>();
+    let on_change = Closure::once_into_js({
+        let input = input.clone();
+        move || {
+            let files: Vec<web_sys::File> = input
+                .files()
+                .map(|list| {
+                    (0..list.length())
+                        .filter_map(|index| list.get(index))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = sender.send(files);
+        }
+    });
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    input.click();
+    let files = receiver.await.unwrap_or_default();
+    input.remove();
+
+    let mut result = Vec::new();
+    for file in files {
+        if let Some(url) = read_file_data_url(&file).await {
+            result.push((file.name(), url));
+        }
+    }
+    result
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn web_image_picker() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 #[cfg(target_family = "wasm")]

@@ -251,8 +251,19 @@ impl BlockBuilder {
                 let image = element(&self.doc, "span", "md-image");
                 set_attr(&image, "data-src", &dest_url);
                 image.set_content_editable("false");
-                let label = format!("图片: {dest_url}");
-                append(&image, &text(&self.doc, &label));
+                if loadable_image_source(&dest_url) {
+                    // data URI / http(s) / blob：浏览器可直接加载，渲染真实图片。
+                    let img = element(&self.doc, "img", "");
+                    set_attr(&img, "src", &dest_url);
+                    set_attr(&img, "alt", "");
+                    img.set_attribute("loading", "lazy").ok();
+                    append(&image, &img);
+                } else {
+                    // 本地相对路径：浏览器沙箱读不到本机文件，显示占位提示，
+                    // data-src 仍保留原路径，序列化往返不丢失。
+                    let label = format!("图片: {}", image_label(&dest_url));
+                    append(&image, &text(&self.doc, &label));
+                }
                 self.append_node(&image);
                 self.image = Some((image, String::new()));
             }
@@ -315,14 +326,10 @@ impl BlockBuilder {
             TagEnd::Image => {
                 if let Some((image, alt)) = self.image.take() {
                     set_attr(&image, "data-alt", &alt);
-                    crate::web_editor::dom::clear(&image);
-                    append(
-                        &image,
-                        &text(
-                            &self.doc,
-                            &format!("图片: {}", if alt.is_empty() { "未命名" } else { &alt }),
-                        ),
-                    );
+                    // 真实图片同步 alt 文本；本地占位只保留 data-alt 供序列化。
+                    if let Some(img) = image.query_selector("img").ok().flatten() {
+                        set_attr(&img, "alt", &alt);
+                    }
                 }
             }
             TagEnd::FootnoteDefinition
@@ -679,6 +686,27 @@ fn escape_inline(value: &str) -> String {
 
 fn escape_code(value: &str) -> String {
     value.replace('`', "\\`")
+}
+
+/// 浏览器可直接加载的图片来源：内嵌 data URI、网络地址与 blob URL。
+///
+/// 本地相对路径（如 `./image.png`）在浏览器沙箱里读不到本机文件，
+/// 不走真实 `<img>`，改用占位提示，避免加载失败留下破图图标。
+fn loadable_image_source(source: &str) -> bool {
+    let lower = source.trim().to_ascii_lowercase();
+    ["data:image/", "http://", "https://", "blob:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// 本地图片占位的简短标签：取路径最后一段文件名，避免整条长路径撑破布局。
+fn image_label(source: &str) -> String {
+    let name = source.rsplit(['/', '\\']).next().unwrap_or(source);
+    if name.is_empty() {
+        "本地图片".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 /// 清空容器并渲染给定 Markdown。

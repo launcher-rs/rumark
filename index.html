@@ -804,6 +804,16 @@
 
       .md-image {
         display: inline-block;
+        max-width: 100%;
+        vertical-align: middle;
+      }
+      .md-image img {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        border-radius: 6px;
+      }
+      .md-image:not(:has(img)) {
         padding: 4px 8px;
         border: 1px dashed var(--border);
         border-radius: 6px;

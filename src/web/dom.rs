@@ -273,3 +273,68 @@ fn collect_text_nodes(node: &Node, out: &mut Vec<Node>) {
         child = current.next_sibling();
     }
 }
+
+/// 光标所在的表格上下文：单元格、所在行与列索引（均从 0 计）。
+///
+/// 从 Range 起点向上找最近的 `td`/`th`，再数出它在其行、其列中的序号。
+/// 用于表格右键的增删行列操作定位当前单元格。
+pub struct TableCellContext {
+    /// 当前单元格所在的行元素（`tr`）。
+    pub row: Element,
+    /// 当前行所在的 `tbody`。
+    pub body: Element,
+    /// 单元格在行内的列索引。
+    pub column: usize,
+    /// 行在 tbody 内的行索引（含表头行，表头通常是第 0 行）。
+    pub row_index: usize,
+}
+
+/// 取元素的所有子元素（web-sys 的 `HtmlCollection` 无迭代器，统一转成 Vec 便于遍历）。
+pub fn element_children(el: &Element) -> Vec<Element> {
+    let list = el.children();
+    (0..list.length())
+        .filter_map(|index| list.item(index))
+        .collect()
+}
+
+/// 从给定 Range 起点定位光标所在的表格单元格；不在表格内返回 `None`。
+pub fn table_cell_context(range: &Range) -> Option<TableCellContext> {
+    let container = range.start_container().ok()?;
+    let start = as_element(&container)?;
+    let cell = start.closest("td, th").ok().flatten()?;
+    let row = cell.closest("tr").ok().flatten()?;
+    let body = row.closest("tbody").ok().flatten()?;
+
+    // 列索引：统计同一行内、当前单元格之前的单元格数。
+    let mut column = 0usize;
+    let mut sibling = cell.previous_sibling();
+    while let Some(node) = sibling {
+        if node
+            .dyn_ref::<Element>()
+            .is_some_and(|el| matches!(el.tag_name().as_str(), "TD" | "TH"))
+        {
+            column += 1;
+        }
+        sibling = node.previous_sibling();
+    }
+
+    // 行索引：统计 tbody 内、当前行之前的行数。
+    let mut row_index = 0usize;
+    let mut prev = row.previous_sibling();
+    while let Some(node) = prev {
+        if node
+            .dyn_ref::<Element>()
+            .is_some_and(|el| el.tag_name() == "TR")
+        {
+            row_index += 1;
+        }
+        prev = node.previous_sibling();
+    }
+
+    Some(TableCellContext {
+        row,
+        body,
+        column,
+        row_index,
+    })
+}
