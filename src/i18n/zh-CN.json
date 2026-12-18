@@ -284,6 +284,8 @@
   "status_mode_source": "源码",
   "status_mode_rendered": "渲染",
   "status_word_count_suffix": "字",
+  "status_saving": "正在保存…",
+  "status_exporting": "正在导出…",
   "message_image_paste_failed": "图片粘贴失败",
   "message_image_action_failed": "图片操作失败",
   "dialog_choose_image_folder": "选择图片保存目录",

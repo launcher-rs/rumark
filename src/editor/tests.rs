@@ -5569,7 +5569,21 @@ async fn image_menu_embeds_local_image_as_base64(cx: &mut TestAppContext) {
             Editor::on_image_embed_base64(editor, &data, window, cx);
         });
     });
-    redraw(cx);
+    // 读盘与 base64 编码在后台线程完成：等待回主线程改写块文本。
+    for _ in 0..50 {
+        redraw(cx);
+        let embedded = editor.read_with(cx, |editor, cx| {
+            let block = editor.document.visible_blocks()[0].entity.clone();
+            block
+                .read(cx)
+                .rendered_text()
+                .starts_with("![cover](data:image/png;base64,")
+        });
+        if embedded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     editor.read_with(cx, |editor, cx| {
         let block = editor.document.visible_blocks()[0].entity.clone();
@@ -5644,6 +5658,79 @@ async fn deferred_large_document_load_completes_in_budgeted_chunks(cx: &mut Test
         .collect::<Vec<_>>()
         .join("\n\n");
     assert_deferred_load_matches_reference(cx, &lists);
+}
+
+/// 启动异步载入：先进入加载态，后台读完文件后替换为真实文档并关联路径。
+#[rgpui::test]
+async fn async_document_load_shows_loading_then_replaces_document(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let root = std::env::temp_dir().join(format!("rumark-async-load-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("note.md");
+    std::fs::write(&path, "# 标题\n\n正文段落\n").unwrap();
+
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, String::new(), None));
+    cx.update(|window, cx| {
+        let handle = window.window_handle();
+        editor.update(cx, |editor, cx| {
+            editor.load_document_from_path_async(path.clone(), handle, cx);
+        });
+    });
+    editor.read_with(cx, |editor, _cx| {
+        assert!(editor.document_loading, "出窗后应先处于加载态");
+        assert!(editor.file_path.is_none(), "读取完成前不应关联路径");
+    });
+
+    // 驱动后台读取与回主线程的更新任务。
+    for _ in 0..20 {
+        cx.run_until_parked();
+        if editor.read_with(cx, |editor, _cx| !editor.document_loading) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    editor.read_with(cx, |editor, cx| {
+        assert!(!editor.document_loading, "读取完成后应退出加载态");
+        assert_eq!(editor.file_path.as_deref(), Some(path.as_path()));
+        let text = editor.serialized_document_text(cx);
+        assert!(text.contains("# 标题"), "应载入文件内容：{text}");
+        assert!(text.contains("正文段落"), "应载入文件内容：{text}");
+    });
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 启动异步载入读取失败：退出加载态、保持空文档且不关联原路径。
+#[rgpui::test]
+async fn async_document_load_failure_keeps_unassociated_blank_document(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let root = std::env::temp_dir().join(format!("rumark-async-load-{}", uuid::Uuid::new_v4()));
+    let missing = root.join("missing.md");
+
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, String::new(), None));
+    cx.update(|window, cx| {
+        let handle = window.window_handle();
+        editor.update(cx, |editor, cx| {
+            editor.load_document_from_path_async(missing.clone(), handle, cx);
+        });
+    });
+
+    for _ in 0..20 {
+        cx.run_until_parked();
+        if editor.read_with(cx, |editor, _cx| !editor.document_loading) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    editor.read_with(cx, |editor, _cx| {
+        assert!(!editor.document_loading, "读取失败后应退出加载态");
+        assert!(editor.file_path.is_none(), "失败时不得关联原路径");
+        assert!(!editor.document_dirty, "失败不应产生未保存修改");
+    });
 }
 
 #[rgpui::test]

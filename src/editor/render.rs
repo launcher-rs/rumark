@@ -1310,6 +1310,44 @@ impl Editor {
                     ),
             )
     }
+
+    /// 后台保存/导出进行中的进度提示：右上角浮动小条（旋转指示器 + 文案）。
+    fn render_busy_indicator(&self, theme: &Theme, i18n: &I18nSnapshot) -> Option<AnyElement> {
+        let operation = self.busy_operations.first()?;
+        let label = match operation {
+            super::BusyOperation::Saving => i18n.t("status_saving", &[]),
+            super::BusyOperation::Exporting => i18n.t("status_exporting", &[]),
+        };
+        Some(
+            div()
+                .id("busy-indicator")
+                .absolute()
+                .top(px(72.0))
+                .right(px(16.0))
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(999.0))
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    Spinner::new()
+                        .with_size(ElementSize::Small)
+                        .color(theme.foreground),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.foreground)
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for Editor {
@@ -1933,6 +1971,11 @@ impl Render for Editor {
         } else {
             base
         };
+        // 后台保存/导出进度提示：不阻挡交互，完成后自动消失。
+        let base = base.when_some(
+            self.render_busy_indicator(&theme, &i18n),
+            |this, indicator| this.child(indicator),
+        );
         // 未保存/替换确认已迁框架 `Dialog`（由对话框层渲染，此处只挂载）。
         base.when_some(Root::render_dialog_layer(window, cx), |this, layer| {
             this.child(layer)

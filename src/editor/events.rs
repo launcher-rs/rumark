@@ -324,7 +324,7 @@ impl Editor {
     }
 
     /// 读取当前图片粘贴行为偏好。
-    fn current_image_paste_behavior() -> ImagePasteBehavior {
+    pub(super) fn current_image_paste_behavior() -> ImagePasteBehavior {
         read_app_preferences()
             .map(|preferences| preferences.image_paste_behavior)
             .unwrap_or(ImagePasteBehavior::None)
@@ -354,7 +354,7 @@ impl Editor {
     }
 
     /// 按粘贴偏好计算图片的目标目录。
-    fn image_target_dir(
+    pub(super) fn image_target_dir(
         &self,
         behavior: ImagePasteBehavior,
         root_dir: &Path,
@@ -449,27 +449,35 @@ impl Editor {
         behavior: ImagePasteBehavior,
     ) -> anyhow::Result<(PathBuf, bool)> {
         let root_dir = self.image_paste_root_dir()?;
+        let target_dir = self.image_target_dir(behavior, &root_dir, source)?;
+        Self::materialize_pasted_image_into(source, behavior, &target_dir)
+    }
 
+    /// 在已解析好的目标目录落盘/复制粘贴图片（纯函数，可在后台线程执行）。
+    pub(super) fn materialize_pasted_image_into(
+        source: &PastedImageSource,
+        behavior: ImagePasteBehavior,
+        target_dir: &Path,
+    ) -> anyhow::Result<(PathBuf, bool)> {
+        // 无特殊偏好时本地图片保持原地引用，不复制也不改名。
         if matches!(behavior, ImagePasteBehavior::None)
             && let PastedImageSource::LocalPath(path) = source
         {
             return Ok((path.clone(), false));
         }
-
-        let target_dir = self.image_target_dir(behavior, &root_dir, source)?;
-        fs::create_dir_all(&target_dir)
+        fs::create_dir_all(target_dir)
             .with_context(|| format!("failed to create '{}'", target_dir.display()))?;
 
         match source {
             PastedImageSource::LocalPath(path) => {
-                if Self::path_parent_eq(path, &target_dir) {
+                if Self::path_parent_eq(path, target_dir) {
                     return Ok((path.clone(), behavior != ImagePasteBehavior::None));
                 }
                 let file_name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("image");
-                let target = Self::unique_file_path(&target_dir, file_name);
+                let target = Self::unique_file_path(target_dir, file_name);
                 // 与粘贴图片一样走原子写：`fs::copy` 写到一半中断会留下半截文件，
                 // 而文档里可能已经引用它。
                 copy_file(path, &target).with_context(|| {
@@ -486,7 +494,7 @@ impl Editor {
                     "pasted-image.{}",
                     Self::clipboard_image_extension(image.format)
                 );
-                let target = Self::unique_file_path(&target_dir, &file_name);
+                let target = Self::unique_file_path(target_dir, &file_name);
                 write_bytes(&target, &image.bytes)
                     .with_context(|| format!("failed to write '{}'", target.display()))?;
                 Ok((target, behavior != ImagePasteBehavior::None))
@@ -585,8 +593,8 @@ impl Editor {
         Ok(())
     }
 
-    /// 内嵌模式：直接把图片字节转为 Markdown 图片串，不落盘。
-    fn embedded_image_markdown(&self, source: &PastedImageSource) -> anyhow::Result<String> {
+    /// 内嵌模式：直接把图片字节转为 Markdown 图片串，不落盘（可在后台线程执行）。
+    fn embedded_image_markdown(source: &PastedImageSource) -> anyhow::Result<String> {
         match source {
             PastedImageSource::LocalPath(path) => {
                 let bytes = fs::read(path)
@@ -610,18 +618,22 @@ impl Editor {
         }
     }
 
-    /// 为粘贴的图片来源生成 Markdown 图片串。
-    fn pasted_image_markdown(&self, source: &PastedImageSource) -> anyhow::Result<String> {
-        if matches!(
-            Self::current_image_paste_behavior(),
-            ImagePasteBehavior::EmbedAsDataUri
-        ) {
-            return self.embedded_image_markdown(source);
+    /// 按给定偏好与目录计算粘贴图片的 Markdown（可在后台线程执行）。
+    ///
+    /// 内嵌偏好只读盘并编码，不写文件；其余偏好把图片落盘/复制到 `target_dir`
+    /// 后返回相对或绝对引用路径。
+    pub(super) fn pasted_image_markdown_with(
+        source: &PastedImageSource,
+        behavior: ImagePasteBehavior,
+        root_dir: &Path,
+        target_dir: &Path,
+    ) -> anyhow::Result<String> {
+        if matches!(behavior, ImagePasteBehavior::EmbedAsDataUri) {
+            return Self::embedded_image_markdown(source);
         }
-        let root_dir = self.image_paste_root_dir()?;
-        let (path, relative) = self.materialize_pasted_image(source)?;
+        let (path, relative) = Self::materialize_pasted_image_into(source, behavior, target_dir)?;
         let path_text = if relative {
-            Self::relative_markdown_path(&root_dir, &path)
+            Self::relative_markdown_path(root_dir, &path)
                 .ok_or_else(|| anyhow!("failed to create a relative image path"))?
         } else {
             Self::markdown_path_string(&path)
@@ -780,7 +792,8 @@ impl Editor {
         self.rebuild_image_runtimes(cx);
     }
 
-    /// 处理粘贴图片请求（落盘后按模式插入）。
+    /// 处理粘贴图片请求：目录解析在主线程完成，读盘/编码/写盘交给后台线程，
+    /// 完成后再回到主线程插入文档。
     pub(super) fn handle_paste_image_request(
         &mut self,
         block: Entity<super::Block>,
@@ -789,13 +802,65 @@ impl Editor {
         trailing: &InlineTextTree,
         cx: &mut Context<Self>,
     ) {
-        let markdown = match self.pasted_image_markdown(source) {
+        let behavior = Self::current_image_paste_behavior();
+        let root_dir = match self.image_paste_root_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.show_image_paste_error(err, cx);
+                return;
+            }
+        };
+        let target_dir = match self.image_target_dir(behavior, &root_dir, source) {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.show_image_paste_error(err, cx);
+                return;
+            }
+        };
+        let source = source.clone();
+        let leading = leading.clone();
+        let trailing = trailing.clone();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            let computed = executor
+                .spawn(async move {
+                    Self::pasted_image_markdown_with(&source, behavior, &root_dir, &target_dir)
+                })
+                .await;
+            let _ = editor.update(cx, move |this, cx| {
+                this.finish_paste_image_request(block, &leading, computed, &trailing, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 粘贴图片的后台计算完成：成功则插入文档，失败弹窗说明。
+    pub(super) fn finish_paste_image_request(
+        &mut self,
+        block: Entity<super::Block>,
+        leading: &InlineTextTree,
+        computed: anyhow::Result<String>,
+        trailing: &InlineTextTree,
+        cx: &mut Context<Self>,
+    ) {
+        let markdown = match computed {
             Ok(markdown) => markdown,
             Err(err) => {
                 self.show_image_paste_error(err, cx);
                 return;
             }
         };
+        // 等待后台处理期间文档可能已重载或块被删除：目标不在了就放弃插入，
+        // 避免把图片写进已经切换过的文档。
+        if self.document_loading
+            || self
+                .document
+                .find_block_location(block.entity_id())
+                .is_none()
+        {
+            return;
+        }
 
         if self.replace_cross_block_selection_with_text(
             &markdown,
@@ -5495,6 +5560,40 @@ mod tests {
             vec!["note.md".to_string()],
             "失败后不应留下半截目标文件或临时文件"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pasted_image_markdown_with_handles_embed_and_copy_behaviors() {
+        let (root, document, source) = paste_image_fixture(b"\x89PNG-fake-bytes");
+        let root_dir = document.parent().unwrap().to_path_buf();
+
+        let embed = Editor::pasted_image_markdown_with(
+            &PastedImageSource::LocalPath(source.clone()),
+            ImagePasteBehavior::EmbedAsDataUri,
+            &root_dir,
+            &root_dir,
+        )
+        .expect("内嵌应成功");
+        assert!(
+            embed.starts_with("![source](data:image/png;base64,"),
+            "embed: {embed}"
+        );
+        assert!(
+            !root_dir.join("source.png").exists(),
+            "内嵌模式不应落盘文件"
+        );
+
+        let copy = Editor::pasted_image_markdown_with(
+            &PastedImageSource::LocalPath(source),
+            ImagePasteBehavior::CopyToDocumentFolder,
+            &root_dir,
+            &root_dir,
+        )
+        .expect("复制应成功");
+        assert_eq!(copy, "![source](./source.png)");
+        assert!(root_dir.join("source.png").exists(), "复制模式应落盘");
 
         let _ = std::fs::remove_dir_all(&root);
     }

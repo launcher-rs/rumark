@@ -6,6 +6,7 @@
 
 ## 1. 修复记录
 
+- **已完成** 性能 backlog 收尾：① 保存写盘、HTML / PDF / DOCX 导出渲染与写盘、复制 HTML 全部移到后台执行，期间右上角显示进度提示（「正在保存…」/「正在导出…」），保存中防重复保存，写盘期间再编辑保留脏标记，待保存关闭与拖放替换的竞态照旧处理；② 粘贴图片、拖入图片的编码 / 落盘 / Markdown 生成，以及图片右键「内嵌为 base64」「还原为文件」都在后台完成（`ImagePasteBehavior::None` 的本地图原地引用仍保持早退，不复制不改名）；③ 启动与命令行 / 最近文件打开改为先出窗显示加载态，后台读盘后再载入，失败保留空文档并弹窗说明，大文档继续走分批载入；④ 最近文件历史改为内存即时更新 + 后台线程按 250ms 防抖合并写盘，移除 / 清空立即落盘，退出前 `flush_recent_files` 兜底。附带：Word 12 核对 `render-sample.docx` 样张——标题 1–6 均被识别（字号 20/17/15/13.5/12/11、粗体、OutlineLevel 1–6）、`Code Block`×138、`Quote`×30、7 张表边框启用（单线）且表头底纹 EDEDED、单元格上下 4pt / 左右 6pt 内边距、无目录，全部符合预期。验证：fmt、桌面 clippy、`cargo test -p rumark` 1092 通过、`--no-default-features` check 全绿。
 - **已完成** Android 移动端适配（真机验证）：平台基线（安全区、自绘顶栏、系统栏配色、私有目录、SAF 保存提交、启动不弹键盘）之上，新增 `src/editor/mobile.rs`：Android 走 `AppBar` 顶栏（文档标题 + 撤销/重做/保存）、底部工具条（菜单 + 格式/插入/段落/查找/视图）与 `BottomSheet` 弹层（应用菜单从 `cx.get_menus()` 扁平化，行内格式/插入/段落/视图复用既有 `on_*` 处理器），窄屏侧栏改覆盖层；`rumark_window_options` 在 Android 不注入 `TitleBar`。输入链：`Block::replace_text_in_range` 把 IME 提交的 `"\n"` 转发 `on_newline`（`newline_dispatch_active` 防重入），把 Java 桥在块首退格时改发的 `\u{0008}` 哨兵转发 `on_delete_back`（原生 `deleteSurroundingText` 在偏移 0 算出的删除范围为空，框架不会回调输入处理器）；`RgpuiInputConnection` 在选区 0..0 且非组合态时走哨兵。返回键：根容器 `track_focus(&root_focus)`，`DismissTransientUi` 关掉浮层才 `stop_propagation`，否则 `propagate` 交还框架 `back_key_action`。经验：rgpui 8fb0f937 起右键菜单全窗透明层带 `occlude`，菜单打开时点外部第一次只关菜单，`right_click_opens_exactly_one_context_menu` 已按新语义更新。真机联调补修（已推 rgpui feat/1.9.0）：触摸拖动滚动命中与增量（`cbd641f1`）、输入法 `sendKeyEvent` 只处理 ACTION_DOWN（`3382d62b`）、IME 拆块后帧渲染完补推快照（`68e93a58`）；`MobileMenus` 替代 `cx.get_menus()` 供菜单弹层读取；Java 桥块首判定改看 `marked` 区间为空；冷启动在 Android 聚焦 `root_focus` 让返回键动作可达。真机已验证：菜单弹层滚动、Gboard 提交/退格/回车/块首退格删空块、返回键关弹层→收键盘→退出、键盘避让不双重垫高。验证：fmt、桌面 clippy、`cargo test -p rumark` 1086 通过、`--no-default-features` check、wasm clippy、`cargo ndk check --lib` 全绿。
 - **已修复** 表格边框悬停抖动（issue #2）：悬停反馈不再改变表格布局，实机确认顶部 / 右侧 / 底部边框悬停稳定。
 - **已完成** rgpui 切 git 源码：四处依赖改用上游 `main`，`[patch.crates-io]` 统一 rgpui-extra 的依赖源，完整校验与最小构建通过。
@@ -56,14 +57,7 @@
 
 ## 3. 待办任务（可直接执行）
 
-### 3.1 性能 backlog 剩余（低优先，需单独回归）
-
-- 保存 / HTML 导出移后台 + 进度提示：涉及 `atomic_file` 的 `sync_all` / rename 重试与对话框 / 关闭保护状态机，改动面大且难用单测覆盖，暂留 UI 线程同步写；数据丢失风险已由「写盘前重取 + 写后比对」消除。
-- 粘贴图片后台编码/落盘、内嵌图改引用、启动先出窗再并行加载、最近文件写入防抖合并：属启动 / 事件时序重构，建议单独排期，避免重复改动 `app_menu.rs` / `main.rs`。
-
-### 3.2 待核对
-
-- 用 Word 打开 `docs/render-sample.md` 导出的样张，确认标题层级、表格边框与无目录效果。
+暂无。
 
 **别误改（已确认无问题）**：光标闪烁已睡到边界、滚动条淡出是一次性定时器、拖拽自动滚动仅拖拽期 16ms 运行、右键 / 图片菜单轻量、PDF `wrap_text` 为 O(n)、DOCX 不加载字体文件；渲染「先分组后建元素」两趟 + 只为视口内行建元素的优化已在位。
 
@@ -72,7 +66,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1082 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1092 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 git diff --check -- 'src/*.rs' 'AGENTS.md'    # 期望无输出
 ```

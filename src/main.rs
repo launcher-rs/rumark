@@ -63,7 +63,7 @@ mod update;
 mod windows_integration;
 
 #[cfg(not(target_family = "wasm"))]
-use app_menu::{init as init_app_menu, open_editor_window};
+use app_menu::{init as init_app_menu, open_editor_window, open_editor_window_loading};
 #[cfg(not(target_family = "wasm"))]
 use components::init_with_keybindings as init_editor;
 #[cfg(not(target_family = "wasm"))]
@@ -80,24 +80,16 @@ fn main() {
 }
 
 /// 按启动偏好打开初始窗口。
+///
+/// 需要打开最近文件时先出窗显示加载态，文件读取交给后台，避免大文档
+/// 挡在首帧之前；读取失败由编辑器侧弹窗说明并保持空文档。
 #[cfg(not(target_family = "wasm"))]
 fn open_startup_window(cx: &mut App, startup_open: config::StartupOpenPreference) {
     if startup_open == config::StartupOpenPreference::LastOpenedFile
         && let Some(path) = config::first_existing_recent_markdown_file()
     {
-        match editor::read_markdown_file(&path) {
-            Ok(markdown) => {
-                open_editor_window(cx, markdown, Some(path));
-                return;
-            }
-            Err(err) => {
-                // 读取失败仍打开空文档，但把原因显示到窗口；不关联原路径，
-                // 否则用户按保存会把空文档覆盖回原文件。
-                let window = open_editor_window(cx, String::new(), None);
-                app_menu::show_read_failure_prompt(Some(window.into()), &path, &err, cx);
-                return;
-            }
-        }
+        open_editor_window_loading(cx, path);
+        return;
     }
 
     open_editor_window(cx, String::new(), None);
@@ -307,27 +299,15 @@ fn main() {
                     Err(_) => path.clone(),
                 }
             };
-
-            match editor::read_markdown_file(&absolute_path) {
-                Ok(markdown) => {
-                    let _ = config::record_recent_file(&absolute_path);
-                    open_editor_window(cx, markdown, Some(absolute_path));
-                }
-                Err(err) => {
-                    // 读取失败即不关联原路径：否则用户按保存会把空文档覆盖回原文件。
-                    let window = open_editor_window(cx, String::new(), None);
-                    app_menu::show_read_failure_prompt(
-                        Some(window.into()),
-                        &absolute_path,
-                        &err,
-                        cx,
-                    );
-                }
-            }
+            // 先为每个文件出窗，读取与建块在后台并行进行；读取失败由编辑器侧提示。
+            open_editor_window_loading(cx, absolute_path);
         }
         app_menu::install_menus(cx);
         cx.refresh_windows();
     });
+
+    // 最近文件写入按防抖合并到后台：退出前把仍在防抖窗口内的记录落盘。
+    config::flush_recent_files();
 }
 
 #[cfg(not(target_family = "wasm"))]

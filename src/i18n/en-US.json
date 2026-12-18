@@ -300,6 +300,8 @@
   "status_mode_source": "Source",
   "status_mode_rendered": "Rendered",
   "status_word_count_suffix": "words",
+  "status_saving": "Saving…",
+  "status_exporting": "Exporting…",
   "pref_nav_status_bar": "Status Bar",
   "pref_status_bar_enabled": "Show Status Bar",
   "pref_status_bar_word_count": "Word Count",

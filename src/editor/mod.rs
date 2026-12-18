@@ -86,6 +86,9 @@ pub(crate) const DOCUMENT_LOAD_BUDGET_MS: u64 = 8;
 /// 时间再开始分块构建，保证动画至少转完一圈。
 pub(crate) const MIN_LOADING_DISPLAY: Duration = Duration::from_millis(900);
 
+/// 文档达到该字节数时走分批载入路径：先展示加载视图再分块建树。
+pub(crate) const DEFERRED_LOAD_THRESHOLD: usize = 128 * 1024;
+
 use self::workspace::WorkspaceState;
 
 /// 延迟到有 `Window` 可用时再执行的链接跳转请求。
@@ -93,6 +96,15 @@ use self::workspace::WorkspaceState;
 pub(crate) struct PendingLinkOpen {
     pub(crate) prompt_target: String,
     pub(crate) open_target: String,
+}
+
+/// 后台进行中的耗时操作种类，用于渲染进度提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BusyOperation {
+    /// 保存文档写盘。
+    Saving,
+    /// 导出（HTML / PDF / DOCX）渲染与写盘。
+    Exporting,
 }
 
 /// 正在分批构建的大型文档；块实体在载入完成前不挂入可编辑树。
@@ -127,6 +139,8 @@ pub struct Editor {
     pending_open_link: Option<PendingLinkOpen>,
     pending_document_load: Option<PendingDocumentLoad>,
     document_loading: bool,
+    /// 后台保存/导出操作列表：非空时界面显示进度提示。
+    busy_operations: Vec<BusyOperation>,
     pending_window_edited: bool,
     pending_window_title_refresh: bool,
     document_dirty: bool,
@@ -451,6 +465,7 @@ impl Editor {
             pending_open_link: None,
             pending_document_load: None,
             document_loading: false,
+            busy_operations: Vec::new(),
             pending_window_edited: false,
             pending_window_title_refresh: false,
             document_dirty: false,
@@ -540,6 +555,78 @@ impl Editor {
         // 常规构造保留稳定快照初始化；大文档窗口先构造轻量占位符，成本很低。
         editor.refresh_stable_document_snapshot(cx);
         editor
+    }
+
+    /// 登记一个后台耗时操作并刷新进度提示。
+    pub(super) fn begin_busy(&mut self, operation: BusyOperation, cx: &mut Context<Self>) {
+        self.busy_operations.push(operation);
+        cx.notify();
+    }
+
+    /// 结束后台耗时操作并刷新进度提示。
+    pub(super) fn end_busy(&mut self, operation: BusyOperation, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .busy_operations
+            .iter()
+            .position(|item| *item == operation)
+        {
+            self.busy_operations.remove(index);
+            cx.notify();
+        }
+    }
+
+    /// 是否有保存写盘正在后台进行。
+    pub(super) fn is_saving(&self) -> bool {
+        self.busy_operations.contains(&BusyOperation::Saving)
+    }
+
+    /// 启动/打开文件时先出窗显示加载态，再在后台读取文件后载入文档。
+    ///
+    /// 读盘与建块都不再挡在首帧之前；读取失败时保留空文档并在窗口弹窗说明。
+    pub(crate) fn load_document_from_path_async(
+        &mut self,
+        path: PathBuf,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_loading = true;
+        cx.notify();
+        let editor = cx.entity().downgrade();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |_this, cx| {
+            let read_path = path.clone();
+            let result = executor
+                .spawn(async move { read_markdown_file(&read_path) })
+                .await;
+            let markdown = match result {
+                Ok(markdown) => markdown,
+                Err(err) => {
+                    let _ = editor.update(cx, |this, cx| {
+                        this.document_loading = false;
+                        cx.notify();
+                    });
+                    cx.update(|cx| {
+                        crate::app_menu::show_read_failure_prompt(
+                            Some(window_handle),
+                            &path,
+                            &err,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let load_path = path.clone();
+            let _ = editor.update(cx, move |this, cx| {
+                crate::app_menu::record_recent_file_from_editor(&load_path, cx);
+                if markdown.len() >= DEFERRED_LOAD_THRESHOLD {
+                    this.defer_large_document_load(markdown, Some(load_path), cx);
+                } else {
+                    this.replace_document_from_markdown(markdown, Some(load_path), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 延后载入大型文档，先让窗口显示可见的加载提示并完成首帧。

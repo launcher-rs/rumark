@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 #[cfg(not(target_os = "android"))]
@@ -92,24 +94,215 @@ impl RumarkConfigDirs {
     }
 }
 
-/// 读取最近文件历史记录。
+/// 最近文件历史防抖落盘间隔：连续记录（启动恢复、保存、切换文件）合并成一次写盘。
+const RECENT_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// 最近文件历史的内存状态：缓存最新列表，并记录是否还有未落盘的修改。
+struct RecentHistoryState {
+    entries: Option<Vec<PathBuf>>,
+    dirty: bool,
+    /// 防抖期限：到点前再次记录会顺延，最终只写最后一次快照。
+    deadline: Instant,
+}
+
+/// 最近文件历史存储：内存缓存 + 防抖后台写盘。
+///
+/// 打开/保存文件时同步重写历史文件会在 UI 线程上做整轮读盘、规范化与
+/// `sync_all` 原子写；连续操作（启动恢复后立刻保存、依次打开多个文件）
+/// 还会各写一遍。这里把记录合并到内存，稍后由后台线程按防抖期限一次落盘；
+/// 删除/清空是低频显式操作，仍立即写盘以保持测试与菜单状态同步。
+struct RecentHistoryStore {
+    dirs: RumarkConfigDirs,
+    state: Mutex<RecentHistoryState>,
+    wake: Condvar,
+    #[cfg(test)]
+    write_count: std::sync::atomic::AtomicUsize,
+}
+
+/// 锁定最近文件状态：后台线程异常终止导致的锁中毒不影响后续读写。
+fn lock_recent_state(state: &Mutex<RecentHistoryState>) -> MutexGuard<'_, RecentHistoryState> {
+    state.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+impl RecentHistoryStore {
+    fn new(dirs: RumarkConfigDirs) -> Self {
+        Self {
+            dirs,
+            state: Mutex::new(RecentHistoryState {
+                entries: None,
+                dirty: false,
+                deadline: Instant::now(),
+            }),
+            wake: Condvar::new(),
+            #[cfg(test)]
+            write_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// 读取最近文件（优先返回内存中尚未落盘的修改）。
+    fn entries(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let mut state = lock_recent_state(&self.state);
+        if let Some(entries) = state.entries.as_ref() {
+            return Ok(entries.clone());
+        }
+        let entries = read_recent_files_with_dirs(&self.dirs)?;
+        state.entries = Some(entries.clone());
+        Ok(entries)
+    }
+
+    /// 记录最近打开的文件：只更新内存并安排防抖写盘。
+    fn record(&self, path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        if path.to_string_lossy().trim().is_empty() {
+            bail!("recent file path cannot be empty");
+        }
+        let mut state = lock_recent_state(&self.state);
+        let mut entries = match state.entries.take() {
+            Some(entries) => entries,
+            None => read_recent_files_with_dirs(&self.dirs)?,
+        };
+        if is_recordable_recent_file_path(path) {
+            let target_key = recent_path_key(path);
+            entries.retain(|existing| recent_path_key(existing) != target_key);
+            entries.insert(0, path.to_path_buf());
+            entries.truncate(RECENT_LIMIT);
+            state.dirty = true;
+            state.deadline = Instant::now() + RECENT_WRITE_DEBOUNCE;
+        }
+        state.entries = Some(entries.clone());
+        if state.dirty {
+            self.wake.notify_one();
+        }
+        Ok(entries)
+    }
+
+    /// 从历史记录中移除指定文件并立即写盘。
+    fn remove(&self, path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        let mut state = lock_recent_state(&self.state);
+        let entries = match state.entries.clone() {
+            Some(entries) => entries,
+            None => read_recent_files_with_dirs(&self.dirs)?,
+        };
+        let target_key = recent_path_key(path);
+        let entries: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|existing| recent_path_key(existing) != target_key)
+            .collect();
+        self.persist(&entries)?;
+        state.entries = Some(entries.clone());
+        state.dirty = false;
+        Ok(entries)
+    }
+
+    /// 清空历史记录并立即写盘。
+    fn clear(&self) -> anyhow::Result<()> {
+        let mut state = lock_recent_state(&self.state);
+        self.persist(&[])?;
+        state.entries = Some(Vec::new());
+        state.dirty = false;
+        Ok(())
+    }
+
+    /// 立即把未落盘的修改写盘（退出前调用，避免防抖窗口内的记录丢失）。
+    fn flush(&self) -> anyhow::Result<()> {
+        let mut state = lock_recent_state(&self.state);
+        if !state.dirty {
+            return Ok(());
+        }
+        let entries = state.entries.clone().unwrap_or_default();
+        self.persist(&entries)?;
+        state.dirty = false;
+        Ok(())
+    }
+
+    /// 写盘并记录调用次数（测试用于确认防抖合并）。
+    fn persist(&self, entries: &[PathBuf]) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.write_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        write_recent_files_with_dirs(entries, &self.dirs)
+    }
+
+    /// 启动后台写盘线程：按防抖期限合并连续修改，只写最后一次快照。
+    fn spawn_writer(self: Arc<Self>) {
+        let _ = std::thread::Builder::new()
+            .name("rumark-recent-history".into())
+            .spawn(move || self.run_writer());
+    }
+
+    fn run_writer(self: Arc<Self>) {
+        let mut state = lock_recent_state(&self.state);
+        loop {
+            if !state.dirty {
+                state = self.wake.wait(state).unwrap_or_else(|err| err.into_inner());
+                continue;
+            }
+            let now = Instant::now();
+            if now < state.deadline {
+                let timeout = state.deadline.saturating_duration_since(now);
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(state, timeout)
+                    .unwrap_or_else(|err| err.into_inner());
+                state = guard;
+                continue;
+            }
+            let entries = state.entries.clone().unwrap_or_default();
+            state.dirty = false;
+            drop(state);
+            if let Err(err) = self.persist(&entries) {
+                // 后台写盘失败不打断交互：留痕即可，下一次修改会再次尝试。
+                eprintln!("failed to persist recent files: {err:#}");
+            }
+            state = lock_recent_state(&self.state);
+        }
+    }
+}
+
+/// 进程级最近文件存储与后台写盘线程（首次使用时惰性创建）。
+static RECENT_STORE: OnceLock<Arc<RecentHistoryStore>> = OnceLock::new();
+static RECENT_WRITER_STARTED: Once = Once::new();
+
+/// 取进程级最近文件存储，首次调用时解析系统配置目录并启动后台写盘线程。
+fn recent_history_store() -> anyhow::Result<Arc<RecentHistoryStore>> {
+    if let Some(store) = RECENT_STORE.get() {
+        return Ok(store.clone());
+    }
+    let dirs = RumarkConfigDirs::from_system()?;
+    let store = RECENT_STORE
+        .get_or_init(|| Arc::new(RecentHistoryStore::new(dirs)))
+        .clone();
+    RECENT_WRITER_STARTED.call_once(|| store.clone().spawn_writer());
+    Ok(store)
+}
+
+/// 读取最近文件历史记录（含尚未落盘的最新记录）。
 pub(crate) fn read_recent_files() -> anyhow::Result<Vec<PathBuf>> {
-    read_recent_files_with_dirs(&RumarkConfigDirs::from_system()?)
+    recent_history_store()?.entries()
 }
 
-/// 记录最近打开的文件并刷新历史。
+/// 记录最近打开的文件并刷新历史（写盘由后台按防抖合并）。
 pub(crate) fn record_recent_file(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    record_recent_file_with_dirs(path, &RumarkConfigDirs::from_system()?)
+    recent_history_store()?.record(path)
 }
 
-/// 从历史记录中移除指定文件。
+/// 从历史记录中移除指定文件（立即写盘）。
 pub(crate) fn remove_recent_file(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    remove_recent_file_with_dirs(path, &RumarkConfigDirs::from_system()?)
+    recent_history_store()?.remove(path)
 }
 
-/// 清空最近文件历史。
+/// 清空最近文件历史（立即写盘）。
 pub(crate) fn clear_recent_files() -> anyhow::Result<()> {
-    clear_recent_files_with_dirs(&RumarkConfigDirs::from_system()?)
+    recent_history_store()?.clear()
+}
+
+/// 把尚未落盘的最近文件修改写盘（应用退出前调用）。
+pub(crate) fn flush_recent_files() {
+    let Some(store) = RECENT_STORE.get() else {
+        return;
+    };
+    if let Err(err) = store.flush() {
+        eprintln!("failed to persist recent files: {err:#}");
+    }
 }
 
 /// 用指定目录集读取最近文件历史。
@@ -127,6 +320,7 @@ pub(crate) fn read_recent_files_with_dirs(dirs: &RumarkConfigDirs) -> anyhow::Re
 }
 
 /// 用指定目录集记录最近文件。
+#[cfg(test)]
 pub(crate) fn record_recent_file_with_dirs(
     path: &Path,
     dirs: &RumarkConfigDirs,
@@ -149,6 +343,7 @@ pub(crate) fn record_recent_file_with_dirs(
 }
 
 /// 用指定目录集移除最近文件。
+#[cfg(test)]
 pub(crate) fn remove_recent_file_with_dirs(
     path: &Path,
     dirs: &RumarkConfigDirs,
@@ -161,6 +356,7 @@ pub(crate) fn remove_recent_file_with_dirs(
 }
 
 /// 用指定目录集清空最近文件历史。
+#[cfg(test)]
 pub(crate) fn clear_recent_files_with_dirs(dirs: &RumarkConfigDirs) -> anyhow::Result<()> {
     write_recent_files_with_dirs(&[], dirs)
 }
@@ -637,6 +833,89 @@ mod tests {
         assert!(read_recent_files_with_dirs(&dirs).unwrap().is_empty());
         // 再次清空应保持幂等（历史文件已不存在）。
         clear_recent_files_with_dirs(&dirs).unwrap();
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn debounced_record_keeps_entries_in_memory_until_flush() {
+        let root = std::env::temp_dir().join(format!("rumark-config-{}", uuid::Uuid::new_v4()));
+        let dirs = RumarkConfigDirs::from_root(&root);
+        let store = super::RecentHistoryStore::new(dirs.clone());
+
+        store.record(Path::new("one.md")).unwrap();
+        store.record(Path::new("two.md")).unwrap();
+        store.record(Path::new("one.md")).unwrap();
+
+        // 防抖窗口内不落盘，但内存读取已能看到最新顺序。
+        assert!(!dirs.history_file().exists());
+        assert_eq!(
+            store.entries().unwrap(),
+            vec![PathBuf::from("one.md"), PathBuf::from("two.md")]
+        );
+
+        store.flush().unwrap();
+        assert_eq!(
+            read_recent_files_with_dirs(&dirs).unwrap(),
+            vec![PathBuf::from("one.md"), PathBuf::from("two.md")]
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn background_writer_coalesces_rapid_records() {
+        let root = std::env::temp_dir().join(format!("rumark-config-{}", uuid::Uuid::new_v4()));
+        let dirs = RumarkConfigDirs::from_root(&root);
+        let store = std::sync::Arc::new(super::RecentHistoryStore::new(dirs.clone()));
+        store.clone().spawn_writer();
+
+        store.record(Path::new("one.md")).unwrap();
+        store.record(Path::new("two.md")).unwrap();
+        store.record(Path::new("three.md")).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !dirs.history_file().exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dirs.history_file().exists(), "防抖到期后应落盘");
+        // 再等一小段确认没有补写：三条记录合并成一次写盘。
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            store.write_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            read_recent_files_with_dirs(&dirs).unwrap(),
+            vec![
+                PathBuf::from("three.md"),
+                PathBuf::from("two.md"),
+                PathBuf::from("one.md"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remove_and_clear_persist_immediately() {
+        let root = std::env::temp_dir().join(format!("rumark-config-{}", uuid::Uuid::new_v4()));
+        let dirs = RumarkConfigDirs::from_root(&root);
+        let store = super::RecentHistoryStore::new(dirs.clone());
+
+        store.record(Path::new("one.md")).unwrap();
+        store.record(Path::new("two.md")).unwrap();
+        let remaining = store.remove(Path::new("one.md")).unwrap();
+        assert_eq!(remaining, vec![PathBuf::from("two.md")]);
+        assert_eq!(
+            read_recent_files_with_dirs(&dirs).unwrap(),
+            vec![PathBuf::from("two.md")]
+        );
+
+        store.record(Path::new("three.md")).unwrap();
+        store.clear().unwrap();
+        assert!(!dirs.history_file().exists());
+        assert!(store.entries().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }

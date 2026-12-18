@@ -30,7 +30,9 @@
 
 ## 结构与入口
 
-- 入口 `src/main.rs`：解析 CLI → `config::load_or_create_app_preferences` → 初始化 `I18nManager` / `theme::init`（rgpui 明暗主题）/ `EditorSettings` / `net::install_http_client` → `components::init_with_keybindings` + `init_app_menu`。改启动流程只动这里。
+- 入口 `src/main.rs`：解析 CLI → `config::load_or_create_app_preferences` → 初始化 `I18nManager` / `theme::init`（rgpui 明暗主题）/ `EditorSettings` / `net::install_http_client` → `components::init_with_keybindings` + `init_app_menu`。改启动流程只动这里。启动恢复与命令行 / 最近文件打开统一走 `app_menu::open_editor_window_loading` → `Editor::load_document_from_path_async`：先出窗显示加载态，后台 `read_markdown_file` 完成后再载入（大文档达到 `editor::DEFERRED_LOAD_THRESHOLD` 走分批载入，失败保留空文档并弹窗）；`app.run(...)` 返回后调用 `config::flush_recent_files()` 把仍在防抖窗口内的最近文件记录落盘。
+- 最近文件历史由 `config` 内的进程级 `RecentHistoryStore` 维护：内存即时更新、后台线程按 250ms 防抖合并写盘，`remove` / `clear` 立即落盘，退出前 `flush_recent_files` 兜底；测试用 `*_with_dirs` 辅助函数直接操作指定目录。
+- 耗时操作一律放 `cx.background_executor()` 后台执行、回主线程更新 UI：保存写盘、HTML / PDF / DOCX 导出与复制 HTML、粘贴 / 拖入图片的编码与落盘、图片右键内嵌 base64 / 还原文件。保存与导出期间用 `BusyOperation`（`Editor::begin_busy` / `end_busy`）在右上角显示进度提示；保存写盘期间可能继续编辑，完成后用写入文本与当前文本比对决定是否保留脏标记，不要退回 UI 线程同步写盘（同步 `save_to_existing_path` 仅 `#[cfg(test)]` 供性能基线用）。
 - `src/editor/`：文档模型与交互核心（`document.rs` 块模型、`tree.rs` 运行时树与可见快照、`derive.rs` 派生数据缓存、`events.rs` 事件分发、`history.rs` 撤销重做、`persistence.rs` 存取与导出、`workspace.rs`、`table_edit.rs`、`render.rs` 渲染、`source_map.rs` 源码映射、`selection.rs`、`find.rs` 查找替换、`context_menu.rs`、`image_menu.rs`、`image_cache.rs` 有界图片缓存、`file_drop.rs`、`status_bar.rs`、`window_layout.rs`、`titlebar_menu.rs` 标题栏菜单展开状态、`close.rs` 关闭保护、`editor_context.rs`）。
 - `src/components/{block,markdown,latex,mermaid}/`：各类块渲染；`actions.rs` 是动作定义与按键绑定装配层（`actions!` 宏 + `install_keybindings`），偏好项开关用 rgpui `Switch` 组件（`config/preferences.rs`）。
 - `src/{config,i18n,theme,net,export,app_menu.rs,app_identity.rs,file_url.rs,atomic_file.rs,text_offsets.rs,windows_integration.rs}`：设置持久化、多语言、主题、HTTP 客户端、导出渲染、菜单、原子写盘、文本偏移换算、Windows 打开方式与右键菜单登记。`file_url.rs` 仅 macOS（含 test 下）编译，`windows_integration.rs` 仅 Windows 编译；后者只写 HKCU，不碰 `UserChoice`。

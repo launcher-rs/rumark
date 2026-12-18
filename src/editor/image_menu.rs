@@ -4,7 +4,7 @@
 //! 条目追加在通用块菜单最前面。图片本身仍是文档文本的一部分，缩放与内嵌/还原
 //! 都通过改写该块文本实现，因此严格保持 Markdown 源码的可编辑与可往返。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use rgpui::menu::{PopupMenu, PopupMenuItem};
@@ -74,7 +74,14 @@ impl ImageMenuData {
 
     /// 读取图片字节与格式（本地文件或内嵌 `data:` URI 图片）。
     fn load_bytes(&self) -> anyhow::Result<(ImageFormat, Vec<u8>)> {
-        match &self.resolved {
+        Self::load_bytes_from_resolved(&self.resolved)
+    }
+
+    /// 从已解析的图片源读取字节与格式（纯函数，可在后台线程执行）。
+    fn load_bytes_from_resolved(
+        resolved: &ImageResolvedSource,
+    ) -> anyhow::Result<(ImageFormat, Vec<u8>)> {
+        match resolved {
             ImageResolvedSource::Local(path) => {
                 let bytes = std::fs::read(path)
                     .with_context(|| format!("failed to read '{}'", path.display()))?;
@@ -549,7 +556,7 @@ impl Editor {
         cx.write_to_clipboard(ClipboardItem::new_string(data.copy_text(format)));
     }
 
-    /// 把本地图片改写为内嵌 base64 `data:` URI。
+    /// 把本地图片改写为内嵌 base64 `data:` URI（读盘与编码在后台线程完成）。
     pub(super) fn on_image_embed_base64(
         editor: &mut Editor,
         data: &ImageMenuData,
@@ -560,25 +567,35 @@ impl Editor {
         let Some(path) = data.local_path().map(Path::to_path_buf) else {
             return;
         };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Self::show_image_action_error(
-                    anyhow::Error::new(err).context(format!("failed to read '{}'", path.display())),
-                    cx,
-                );
-            }
-        };
-        if let Err(err) = Self::check_embedded_size(bytes.len()) {
-            return Self::show_image_action_error(err, cx);
-        }
-        let mime = Self::embedded_mime_for_extension(&path);
-        let uri = Self::embedded_data_uri(mime, &bytes);
-        let markdown = data.markdown_with_target(&Self::markdown_image_target(&uri));
-        Self::rewrite_image_block(editor, data, markdown, cx);
+        let data = data.clone();
+        let job_data = data.clone();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            let computed = executor
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).map_err(|err| {
+                        anyhow::Error::new(err)
+                            .context(format!("failed to read '{}'", path.display()))
+                    })?;
+                    Editor::check_embedded_size(bytes.len())?;
+                    let mime = Editor::embedded_mime_for_extension(&path);
+                    let uri = Editor::embedded_data_uri(mime, &bytes);
+                    Ok::<_, anyhow::Error>(
+                        job_data.markdown_with_target(&Editor::markdown_image_target(&uri)),
+                    )
+                })
+                .await;
+            let _ = editor.update(cx, move |editor, cx| match computed {
+                Ok(markdown) => Editor::rewrite_image_block(editor, &data, markdown, cx),
+                Err(err) => Editor::show_image_action_error(err, cx),
+            });
+        })
+        .detach();
     }
 
-    /// 把内嵌 `data:` URI 图片还原为磁盘文件并改回相对路径引用。
+    /// 把内嵌 `data:` URI 图片还原为磁盘文件并改回相对路径引用
+    /// （解码、落盘与路径计算在后台线程完成）。
     pub(super) fn on_image_extract_file(
         editor: &mut Editor,
         data: &ImageMenuData,
@@ -586,28 +603,50 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         editor.close_context_menu(cx);
-        let (format, bytes) = match data.load_bytes() {
-            Ok(loaded) => loaded,
+        let behavior = Editor::current_image_paste_behavior();
+        let root_dir = match editor.image_paste_root_dir() {
+            Ok(dir) => dir,
             Err(err) => return Self::show_image_action_error(err, cx),
         };
-        let source = PastedImageSource::ClipboardImage(Image::from_bytes(format, bytes));
-        let (path, relative) = match editor.materialize_pasted_image(&source) {
-            Ok(materialized) => materialized,
+        // 内嵌图还原成文件时的目标目录只依赖偏好与文档位置，与图片来源无关。
+        let placeholder = PastedImageSource::LocalPath(PathBuf::from("image"));
+        let target_dir = match editor.image_target_dir(behavior, &root_dir, &placeholder) {
+            Ok(dir) => dir,
             Err(err) => return Self::show_image_action_error(err, cx),
         };
-        let target = if relative {
-            let Ok(root_dir) = editor.image_paste_root_dir() else {
-                return;
-            };
-            let Some(relative_path) = Self::relative_markdown_path(&root_dir, &path) else {
-                return;
-            };
-            Self::markdown_image_target(&relative_path)
-        } else {
-            Self::markdown_image_target(&Self::markdown_path_string(&path))
-        };
-        let markdown = data.markdown_with_target(&target);
-        Self::rewrite_image_block(editor, data, markdown, cx);
+        let resolved = data.resolved.clone();
+        let data = data.clone();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            let computed = executor
+                .spawn(async move {
+                    let (format, bytes) = ImageMenuData::load_bytes_from_resolved(&resolved)?;
+                    let source =
+                        PastedImageSource::ClipboardImage(Image::from_bytes(format, bytes));
+                    let (path, relative) =
+                        Editor::materialize_pasted_image_into(&source, behavior, &target_dir)?;
+                    let target = if relative {
+                        let relative_path = Editor::relative_markdown_path(&root_dir, &path)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("failed to create a relative image path")
+                            })?;
+                        Editor::markdown_image_target(&relative_path)
+                    } else {
+                        Editor::markdown_image_target(&Editor::markdown_path_string(&path))
+                    };
+                    Ok::<_, anyhow::Error>(target)
+                })
+                .await;
+            let _ = editor.update(cx, move |editor, cx| match computed {
+                Ok(target) => {
+                    let markdown = data.markdown_with_target(&target);
+                    Editor::rewrite_image_block(editor, &data, markdown, cx);
+                }
+                Err(err) => Editor::show_image_action_error(err, cx),
+            });
+        })
+        .detach();
     }
 
     /// 进入内嵌图片的源码编辑态（展开原始 base64 源串）。

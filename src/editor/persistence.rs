@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use rgpui::*;
 
-use super::Editor;
+use super::{BusyOperation, Editor};
 #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
@@ -185,7 +185,93 @@ impl Editor {
         cx.notify();
     }
 
-    /// 保存到已有路径：成功返回真，失败弹窗并返回假。
+    /// 在窗口弹出保存失败提示。
+    pub(super) fn show_save_failed_prompt(
+        window: &mut Window,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = cx.global::<I18nManager>().snapshot();
+        let ok = i18n.t("dialog_ok", &[]);
+        let title = i18n.t("message_save_failed", &[]);
+        let buttons = [ok.as_str()];
+        // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
+        let prompt = window.prompt(PromptLevel::Critical, &title, Some(&detail), &buttons, cx);
+        cx.spawn(async move |_, _| {
+            let _ = prompt.await;
+        })
+        .detach();
+    }
+
+    /// 保存到已有路径：序列化在 UI 线程完成，写盘交给后台线程，完成后回主线程应用状态。
+    ///
+    /// 写盘期间若又发生编辑，保留脏标记；此时即使有「保存后关闭」请求也先再存一次，
+    /// 避免关闭时丢掉写盘期间的修改。
+    pub(super) fn save_to_existing_path_async(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_saving() {
+            return;
+        }
+        let Some(window_handle) = window.window_handle().downcast::<Self>() else {
+            return;
+        };
+        let markdown = self.serialized_document_text(cx);
+        let executor = cx.background_executor().clone();
+        self.begin_busy(BusyOperation::Saving, cx);
+        let save_path = path.clone();
+        cx.spawn(async move |_this, cx| {
+            let write_text = markdown.clone();
+            let write_path = save_path.clone();
+            let result = executor
+                .spawn(async move { crate::atomic_file::write_text(&write_path, &write_text) })
+                .await;
+            let _ = window_handle.update(cx, move |this, window, cx| {
+                this.end_busy(BusyOperation::Saving, cx);
+                match result {
+                    Ok(_) => {
+                        let close_after_save = this.pending_close_after_save;
+                        let replace_after_save = this.pending_drop_replace_after_save;
+                        this.apply_successful_save(save_path.clone(), cx);
+                        // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
+                        let changed_during_write = this.serialized_document_text(cx) != markdown;
+                        if changed_during_write {
+                            this.document_dirty = true;
+                            this.pending_window_edited = true;
+                        }
+                        window.set_window_edited(false);
+                        if replace_after_save {
+                            this.replace_after_successful_save(window, cx);
+                        } else if close_after_save {
+                            if changed_during_write {
+                                // 写盘期间的修改还没落盘：排期再存一次，完成后再关闭。
+                                this.pending_save = true;
+                            } else {
+                                window.remove_window();
+                                crate::app_menu::resume_pending_application_quit(cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if this.pending_close_after_save {
+                            this.discard_pending_close_after_save(cx);
+                        }
+                        if this.pending_drop_replace_after_save {
+                            this.abort_pending_drop_replace_after_save(cx);
+                        }
+                        Self::show_save_failed_prompt(window, err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 同步保存到已有路径（仅性能基线测试使用）。
+    #[cfg(test)]
     pub(super) fn save_to_existing_path(
         &mut self,
         path: &Path,
@@ -200,18 +286,7 @@ impl Editor {
                 true
             }
             Err(err) => {
-                let detail = err.to_string();
-                let i18n = cx.global::<I18nManager>().snapshot();
-                let ok = i18n.t("dialog_ok", &[]);
-                let title = i18n.t("message_save_failed", &[]);
-                let buttons = [ok.as_str()];
-                // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                let prompt =
-                    window.prompt(PromptLevel::Critical, &title, Some(&detail), &buttons, cx);
-                cx.spawn(async move |_, _| {
-                    let _ = prompt.await;
-                })
-                .detach();
+                Self::show_save_failed_prompt(window, err.to_string(), cx);
                 false
             }
         }
@@ -246,73 +321,40 @@ impl Editor {
                         let _ = weak_editor_for_error
                             .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
                     }
-                    let detail = err.to_string();
-                    let _ = cx.update_window(
-                        window_handle,
-                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                            let i18n = cx.global::<I18nManager>().snapshot();
-                            let ok = i18n.t("dialog_ok", &[]);
-                            let title = i18n.t("message_save_failed", &[]);
-                            let buttons = [ok.as_str()];
-                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                            let prompt = window.prompt(
-                                PromptLevel::Critical,
-                                &title,
-                                Some(&detail),
-                                &buttons,
-                                cx,
-                            );
-                            cx.spawn(async move |_| {
-                                let _ = prompt.await;
-                            })
-                            .detach();
-                        },
-                    );
+                    show_save_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
 
             // 对话框结束后取「此刻」的文档，而不是弹框前的快照。
-            let Ok(markdown) = weak_editor.update(cx, |this, cx| this.serialized_document_text(cx))
-            else {
+            let Ok(markdown) = weak_editor.update(cx, |this, cx| {
+                this.begin_busy(BusyOperation::Saving, cx);
+                this.serialized_document_text(cx)
+            }) else {
                 return;
             };
 
-            let saved_path = match write_to_save_path(save_path, markdown.as_bytes(), "md") {
+            let write_markdown = markdown.clone();
+            let result = cx.background_executor().clone().spawn(async move {
+                write_to_save_path(save_path, write_markdown.as_bytes(), "md")
+            });
+            let saved_path = match result.await {
                 Ok(path) => path,
                 Err(err) => {
-                    if should_close_after_save {
-                        let _ = weak_editor_for_write_error
-                            .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
-                    }
-                    let detail = err.to_string();
-                    let _ = cx.update_window(
-                        window_handle,
-                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                            let i18n = cx.global::<I18nManager>().snapshot();
-                            let ok = i18n.t("dialog_ok", &[]);
-                            let title = i18n.t("message_save_failed", &[]);
-                            let buttons = [ok.as_str()];
-                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                            let prompt = window.prompt(
-                                PromptLevel::Critical,
-                                &title,
-                                Some(&detail),
-                                &buttons,
-                                cx,
-                            );
-                            cx.spawn(async move |_| {
-                                let _ = prompt.await;
-                            })
-                            .detach();
-                        },
-                    );
+                    let _ = weak_editor_for_write_error.update(cx, |this, cx| {
+                        this.end_busy(BusyOperation::Saving, cx);
+                        if should_close_after_save {
+                            this.discard_pending_close_after_save(cx);
+                        }
+                    });
+                    show_save_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
 
             let written = markdown.clone();
             let _ = weak_editor.update(cx, move |this, cx| {
+                this.end_busy(BusyOperation::Saving, cx);
                 this.apply_successful_save(saved_path, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 if this.serialized_document_text(cx) != written {
@@ -346,15 +388,8 @@ impl Editor {
                 self.save_document_via_prompt(window, cx);
                 return;
             }
-            let should_close_after_save = self.pending_close_after_save;
-            if self.save_to_existing_path(&path, window, cx) {
-                if should_close_after_save {
-                    window.remove_window();
-                    crate::app_menu::resume_pending_application_quit(cx);
-                }
-            } else if should_close_after_save {
-                self.discard_pending_close_after_save(cx);
-            }
+            // 写盘在后台线程完成；成功后按 pending_close_after_save 关闭窗口。
+            self.save_to_existing_path_async(path, window, cx);
             return;
         }
 
@@ -389,18 +424,12 @@ impl Editor {
             .t("export_toc_title", &[]);
         let (include_toc, dark) = export_html_options(cx);
         let base_dir = self.image_paste_root_dir().ok();
-        let html = markdown_to_standalone_html(
-            &markdown,
-            &title,
-            dark,
-            include_toc,
-            &toc_title,
-            base_dir.as_deref(),
-        );
         let (default_dir, _) = self.save_dialog_defaults();
         let suggested_name = format!("{title}.html");
         let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
         let window_handle = window.window_handle();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let save_path = match prompt.await {
                 Ok(Ok(Some(path))) => path,
@@ -410,7 +439,23 @@ impl Editor {
                     return;
                 }
             };
-            if let Err(err) = write_to_save_path(save_path, html.as_bytes(), "html") {
+            let _ = editor.update(cx, |this, cx| this.begin_busy(BusyOperation::Exporting, cx));
+            let result = executor
+                .spawn(async move {
+                    // HTML 生成与写盘都在后台完成：长文档/大图不再卡住界面。
+                    let html = markdown_to_standalone_html(
+                        &markdown,
+                        &title,
+                        dark,
+                        include_toc,
+                        &toc_title,
+                        base_dir.as_deref(),
+                    );
+                    write_to_save_path(save_path, html.as_bytes(), "html")
+                })
+                .await;
+            let _ = editor.update(cx, |this, cx| this.end_busy(BusyOperation::Exporting, cx));
+            if let Err(err) = result {
                 show_export_error(window_handle, err.to_string(), cx).await;
             }
         })
@@ -434,15 +479,28 @@ impl Editor {
             .t("export_toc_title", &[]);
         let (include_toc, dark) = export_html_options(cx);
         let base_dir = self.image_paste_root_dir().ok();
-        let html = markdown_to_standalone_html(
-            &markdown,
-            &title,
-            dark,
-            include_toc,
-            &toc_title,
-            base_dir.as_deref(),
-        );
-        cx.write_to_clipboard(ClipboardItem::new_string(html));
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        self.begin_busy(BusyOperation::Exporting, cx);
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let html = executor
+                .spawn(async move {
+                    markdown_to_standalone_html(
+                        &markdown,
+                        &title,
+                        dark,
+                        include_toc,
+                        &toc_title,
+                        base_dir.as_deref(),
+                    )
+                })
+                .await;
+            let _ = editor.update(cx, move |this, cx| {
+                this.end_busy(BusyOperation::Exporting, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(html));
+            });
+        })
+        .detach();
     }
 
     /// 复制当前文档的 Markdown 全文到剪贴板（渲染/源码模式各自按序列化文本复制）。
@@ -492,6 +550,7 @@ impl Editor {
         let window_handle = window.window_handle();
         let extension = format.extension();
         let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let save_path = match prompt.await {
                 Ok(Ok(Some(path))) => path,
@@ -501,6 +560,7 @@ impl Editor {
                     return;
                 }
             };
+            let _ = editor.update(cx, |this, cx| this.begin_busy(BusyOperation::Exporting, cx));
             // 渲染丢给后台执行器：这段排版在 UI 线程上会让窗口卡住。
             let rendered = executor
                 .spawn(async move { render_export_bytes(format, &markdown, &options) })
@@ -508,12 +568,19 @@ impl Editor {
             let bytes = match rendered {
                 Ok(bytes) => bytes,
                 Err(err) => {
+                    let _ =
+                        editor.update(cx, |this, cx| this.end_busy(BusyOperation::Exporting, cx));
                     let detail = export_error_detail(format, &err, &cjk_font_hint);
                     show_export_error(window_handle, detail, cx).await;
                     return;
                 }
             };
-            if let Err(err) = write_to_save_path(save_path, &bytes, extension) {
+            // 写盘同样放后台：大文件原子写含 fsync，不应占住 UI 线程。
+            let written = executor
+                .spawn(async move { write_to_save_path(save_path, &bytes, extension) })
+                .await;
+            let _ = editor.update(cx, |this, cx| this.end_busy(BusyOperation::Exporting, cx));
+            if let Err(err) = written {
                 show_export_error(window_handle, err.to_string(), cx).await;
             }
         })
@@ -982,6 +1049,28 @@ fn sanitize_export_events<'a>(
 /// 转义 HTML 标题中的特殊字符。
 fn html_escape(text: &str) -> String {
     crate::components::markdown::html::escape_html_text(text)
+}
+
+/// 在保存窗口上显示失败提示（异步任务用）。
+pub(super) async fn show_save_error(
+    window_handle: AnyWindowHandle,
+    detail: String,
+    cx: &mut AsyncApp,
+) {
+    let _ = cx.update_window(
+        window_handle,
+        move |_view: AnyView, window: &mut Window, cx: &mut App| {
+            let i18n = cx.global::<I18nManager>().snapshot();
+            let ok = i18n.t("dialog_ok", &[]);
+            let title = i18n.t("message_save_failed", &[]);
+            let buttons = [ok.as_str()];
+            let prompt = window.prompt(PromptLevel::Critical, &title, Some(&detail), &buttons, cx);
+            cx.spawn(async move |_| {
+                let _ = prompt.await;
+            })
+            .detach();
+        },
+    );
 }
 
 /// 在导出窗口上显示失败提示。

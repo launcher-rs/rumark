@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 use rgpui::*;
 
-use super::{Editor, ViewMode};
+use super::{BusyOperation, Editor, ViewMode};
 use crate::components::{Block, BlockKind, BlockRecord, PastedImageSource};
 use crate::i18n::I18nManager;
 
@@ -106,28 +106,61 @@ impl Editor {
 
     /// 把拖入的图片按粘贴管线插入文档（遵循图片粘贴偏好）。
     ///
-    /// 每张图片插在上一张之后：插入后落成独立图片段落并聚焦，
-    /// 下一张按该段落末尾的光标位置继续拆分，自然形成连续图片块。
+    /// 每张图片的读盘/编码/落盘在后台完成，插入仍按顺序逐张进行：
+    /// 插入后落成独立图片段落并聚焦，下一张按该段落末尾的光标位置继续拆分，
+    /// 自然形成连续图片块。
     pub(super) fn insert_dropped_images(
         &mut self,
         images: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for path in images {
-            let Some(block) = self.drop_image_target_block(window, cx) else {
-                return;
-            };
-            let (leading, trailing) = block.read(cx).paste_image_split();
-            self.handle_paste_image_request(
-                block,
-                &leading,
-                &PastedImageSource::LocalPath(path.clone()),
-                &trailing,
-                cx,
-            );
+        if images.is_empty() {
+            return;
         }
-        cx.notify();
+        let Some(window_handle) = window.window_handle().downcast::<Editor>() else {
+            return;
+        };
+        let images = images.to_vec();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            for path in images {
+                // 目标目录按当前文档状态在主线程解析（与逐张同步处理时的取值时机一致）。
+                let job = editor.update(cx, |this, _cx| {
+                    let behavior = Editor::current_image_paste_behavior();
+                    let root_dir = this.image_paste_root_dir()?;
+                    let source = PastedImageSource::LocalPath(path.clone());
+                    let target_dir = this.image_target_dir(behavior, &root_dir, &source)?;
+                    Ok::<_, anyhow::Error>((behavior, root_dir, target_dir, source))
+                });
+                let Ok(Ok((behavior, root_dir, target_dir, source))) = job else {
+                    return;
+                };
+                let computed = executor
+                    .spawn(async move {
+                        Editor::pasted_image_markdown_with(
+                            &source,
+                            behavior,
+                            &root_dir,
+                            &target_dir,
+                        )
+                    })
+                    .await;
+                let inserted = window_handle.update(cx, |editor, window, cx| {
+                    let Some(block) = editor.drop_image_target_block(window, cx) else {
+                        return false;
+                    };
+                    let (leading, trailing) = block.read(cx).paste_image_split();
+                    editor.finish_paste_image_request(block, &leading, computed, &trailing, cx);
+                    true
+                });
+                if !matches!(inserted, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 选取承接拖入图片的块。
@@ -228,7 +261,7 @@ impl Editor {
     /// 条件：未关联文件路径、无未保存修改，且文档仅含一个空根段落。
     /// 供「打开文件」优先复用当前空窗口，避免再新建一个与旧窗口完全重叠的窗口。
     pub(crate) fn is_blank_document(&self, cx: &App) -> bool {
-        if self.file_path.is_some() || self.document_dirty {
+        if self.file_path.is_some() || self.document_dirty || self.document_loading {
             return false;
         }
         match self.document.root_blocks() {
@@ -375,11 +408,8 @@ impl Editor {
         self.pending_drop_replace_after_save = true;
 
         if let Some(path) = self.file_path.clone() {
-            if self.save_to_existing_path(&path, window, cx) {
-                self.replace_after_successful_save(window, cx);
-            } else {
-                self.abort_pending_drop_replace_after_save(cx);
-            }
+            // 写盘在后台完成；成功后由保存回调执行挂起的拖放替换，失败则中止。
+            self.save_to_existing_path_async(path, window, cx);
             return;
         }
 
@@ -421,7 +451,11 @@ impl Editor {
     }
 
     /// 保存成功后执行挂起的拖放替换。
-    fn replace_after_successful_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn replace_after_successful_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drop_path) = self.pending_drop_replace_path.take() else {
             self.clear_pending_drop_replace_state(cx);
             return;
@@ -467,34 +501,14 @@ impl Editor {
                     let _ = weak_editor_for_error.update(cx, |this, cx| {
                         this.abort_pending_drop_replace_after_save(cx);
                     });
-                    let detail = err.to_string();
-                    let _ = cx.update_window(
-                        window_handle,
-                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                            let i18n = cx.global::<I18nManager>().snapshot();
-                            let ok = i18n.t("dialog_ok", &[]);
-                            let title = i18n.t("message_save_failed", &[]);
-                            let buttons = [ok.as_str()];
-                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                            let prompt = window.prompt(
-                                PromptLevel::Critical,
-                                &title,
-                                Some(&detail),
-                                &buttons,
-                                cx,
-                            );
-                            cx.spawn(async move |_| {
-                                let _ = prompt.await;
-                            })
-                            .detach();
-                        },
-                    );
+                    super::persistence::show_save_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
 
             // 对话框结束后取「此刻」的文档，而不是弹框前的快照。
             let Ok((markdown, written_fingerprint)) = weak_editor.update(cx, |this, cx| {
+                this.begin_busy(BusyOperation::Saving, cx);
                 (
                     this.serialized_document_text(cx),
                     this.derived_document(cx).fingerprint(),
@@ -503,44 +517,25 @@ impl Editor {
                 return;
             };
 
-            let saved_path = match super::persistence::write_to_save_path(
-                save_path,
-                markdown.as_bytes(),
-                "md",
-            ) {
+            let write_markdown = markdown.clone();
+            let written = cx.background_executor().clone().spawn(async move {
+                super::persistence::write_to_save_path(save_path, write_markdown.as_bytes(), "md")
+            });
+            let saved_path = match written.await {
                 Ok(path) => path,
                 Err(err) => {
                     let _ = weak_editor_for_write_error.update(cx, |this, cx| {
+                        this.end_busy(BusyOperation::Saving, cx);
                         this.abort_pending_drop_replace_after_save(cx);
                     });
-                    let detail = err.to_string();
-                    let _ = cx.update_window(
-                        window_handle,
-                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                            let i18n = cx.global::<I18nManager>().snapshot();
-                            let ok = i18n.t("dialog_ok", &[]);
-                            let title = i18n.t("message_save_failed", &[]);
-                            let buttons = [ok.as_str()];
-                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                            let prompt = window.prompt(
-                                PromptLevel::Critical,
-                                &title,
-                                Some(&detail),
-                                &buttons,
-                                cx,
-                            );
-                            cx.spawn(async move |_| {
-                                let _ = prompt.await;
-                            })
-                            .detach();
-                        },
-                    );
+                    super::persistence::show_save_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
 
             let prompted_path = drop_path.clone();
             let replace_result = weak_editor.update(cx, move |this, cx| {
+                this.end_busy(BusyOperation::Saving, cx);
                 this.apply_successful_save(saved_path, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 // 用内容指纹判断：无改动时命中派生缓存，切换视图模式也不会误判。
@@ -598,7 +593,7 @@ impl Editor {
     }
 
     /// 中止保存后替换流程并恢复焦点。
-    fn abort_pending_drop_replace_after_save(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn abort_pending_drop_replace_after_save(&mut self, cx: &mut Context<Self>) {
         self.pending_drop_replace_after_save = false;
         self.show_drop_replace_dialog = false;
         self.pending_drop_replace_path = None;
@@ -794,7 +789,21 @@ mod tests {
 
         editor.update_in(cx, |editor, window, cx| {
             editor.insert_dropped_images(std::slice::from_ref(&image_path), window, cx);
+        });
 
+        // 图片读盘/编码在后台线程完成，等待回主线程插入。
+        for _ in 0..50 {
+            cx.run_until_parked();
+            let inserted = editor.read_with(cx, |editor, cx| {
+                editor.serialized_document_text(cx).contains("![photo]")
+            });
+            if inserted {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        editor.update_in(cx, |editor, _window, cx| {
             // 标题保持原样，图片另起段落，不再把源码拼进标题。
             assert_eq!(
                 editor
