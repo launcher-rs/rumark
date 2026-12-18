@@ -505,6 +505,12 @@ impl Editor {
         } else {
             word_button.secondary()
         };
+        // 移动端窄屏：查询框占满剩余宽度，桌面保持固定 220px。
+        let query_input = if cfg!(target_os = "android") {
+            div().flex_1().min_w(px(120.0))
+        } else {
+            div().w(px(220.0))
+        };
         Some(
             div()
                 .w_full()
@@ -526,7 +532,7 @@ impl Editor {
                         .text_color(theme.muted_foreground)
                         .child(i18n.t("find_label", &[])),
                 )
-                .child(div().w(px(220.0)).child(Input::new(&query)))
+                .child(query_input.child(Input::new(&query)))
                 .child(
                     div()
                         .min_w(px(56.0))

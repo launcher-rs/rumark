@@ -8,7 +8,15 @@ use rgpui::*;
 
 use super::Block;
 use super::element;
-use crate::components::{BlockEvent, UndoKind};
+use crate::components::{BlockEvent, DeleteBack, Newline, UndoKind};
+
+/// Android 软键盘在块首按退格时由 `RgpuiInputConnection` 发来的哨兵字符。
+///
+/// 光标位于块首（偏移 0）时，原生 `deleteSurroundingText` 算出的删除范围为空，
+/// 框架不会回调 [`EntityInputHandler::replace_text_in_range`]，块首降级/合并、
+/// 空块删除等块级退格语义会被吞掉。Java 桥改发退格控制字符 `\u{0008}`，这里
+/// 转交给 [`Block::on_delete_back`]，与桌面 `DeleteBack` 动作保持一致。
+pub(crate) const IME_BLOCK_START_BACKSPACE: &str = "\u{0008}";
 
 impl EntityInputHandler for Block {
     /// 取指定范围的文本。
@@ -83,16 +91,33 @@ impl EntityInputHandler for Block {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.code_language_focus_handle.is_focused(_window) {
+        if self.code_language_focus_handle.is_focused(window) {
             let visible_range = range_utf16
                 .as_ref()
                 .map(|range| self.code_language_range_from_utf16(range))
                 .or(self.code_language_marked_range.clone())
                 .unwrap_or(self.code_language_selected_range.clone());
             self.replace_code_language_text_in_range(visible_range, new_text, None, false, cx);
+            return;
+        }
+
+        // 移动端软键盘回车：Android IME 把回车提交为文本 `"\n"`（不走 Keymap
+        // 的 `Newline` 动作），这里转交给块的回车处理，复用拆块、列表出层、
+        // 代码块换行等既有语义。`on_newline` 内部的文本替换已置位
+        // `newline_dispatch_active`，不会被再次转发。
+        if new_text == "\n" && range_utf16.is_none() && !self.newline_dispatch_active {
+            self.on_newline(&Newline, window, cx);
+            return;
+        }
+
+        // 移动端软键盘在块首按退格：IME 算出的删除范围为空，Java 桥改发哨兵字符
+        // `\u{0008}`，这里走块级退格处理（标题降级、列表出层、空块删除、并入
+        // 上一块）。`on_delete_back` 内部的替换传的是空串，不会再次命中本分支。
+        if new_text == IME_BLOCK_START_BACKSPACE && range_utf16.is_none() {
+            self.on_delete_back(&DeleteBack, window, cx);
             return;
         }
 

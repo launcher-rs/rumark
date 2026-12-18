@@ -6,6 +6,7 @@
 
 ## 1. 修复记录
 
+- **已完成** Android 移动端适配（真机验证）：平台基线（安全区、自绘顶栏、系统栏配色、私有目录、SAF 保存提交、启动不弹键盘）之上，新增 `src/editor/mobile.rs`：Android 走 `AppBar` 顶栏（文档标题 + 撤销/重做/保存）、底部工具条（菜单 + 格式/插入/段落/查找/视图）与 `BottomSheet` 弹层（应用菜单从 `cx.get_menus()` 扁平化，行内格式/插入/段落/视图复用既有 `on_*` 处理器），窄屏侧栏改覆盖层；`rumark_window_options` 在 Android 不注入 `TitleBar`。输入链：`Block::replace_text_in_range` 把 IME 提交的 `"\n"` 转发 `on_newline`（`newline_dispatch_active` 防重入），把 Java 桥在块首退格时改发的 `\u{0008}` 哨兵转发 `on_delete_back`（原生 `deleteSurroundingText` 在偏移 0 算出的删除范围为空，框架不会回调输入处理器）；`RgpuiInputConnection` 在选区 0..0 且非组合态时走哨兵。返回键：根容器 `track_focus(&root_focus)`，`DismissTransientUi` 关掉浮层才 `stop_propagation`，否则 `propagate` 交还框架 `back_key_action`。经验：rgpui 8fb0f937 起右键菜单全窗透明层带 `occlude`，菜单打开时点外部第一次只关菜单，`right_click_opens_exactly_one_context_menu` 已按新语义更新。真机联调补修（已推 rgpui feat/1.9.0）：触摸拖动滚动命中与增量（`cbd641f1`）、输入法 `sendKeyEvent` 只处理 ACTION_DOWN（`3382d62b`）、IME 拆块后帧渲染完补推快照（`68e93a58`）；`MobileMenus` 替代 `cx.get_menus()` 供菜单弹层读取；Java 桥块首判定改看 `marked` 区间为空；冷启动在 Android 聚焦 `root_focus` 让返回键动作可达。真机已验证：菜单弹层滚动、Gboard 提交/退格/回车/块首退格删空块、返回键关弹层→收键盘→退出、键盘避让不双重垫高。验证：fmt、桌面 clippy、`cargo test -p rumark` 1086 通过、`--no-default-features` check、wasm clippy、`cargo ndk check --lib` 全绿。
 - **已修复** 表格边框悬停抖动（issue #2）：悬停反馈不再改变表格布局，实机确认顶部 / 右侧 / 底部边框悬停稳定。
 - **已完成** rgpui 切 git 源码：四处依赖改用上游 `main`，`[patch.crates-io]` 统一 rgpui-extra 的依赖源，完整校验与最小构建通过。
 - **已修复** 两个对话框测试失败：测试初始化补上缺失的 `PendingApplicationQuit` global，全量测试通过。

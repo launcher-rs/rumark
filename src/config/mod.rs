@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
+#[cfg(not(target_os = "android"))]
 use directories::ProjectDirs;
 use serde_json::Value;
 
@@ -11,11 +12,13 @@ pub(crate) mod preferences;
 
 pub(crate) use preferences::{
     ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
-    PendingConfigRecovery, StartupOpenPreference, apply_configured_language,
-    apply_configured_theme, first_existing_recent_markdown_file, import_language_config_and_select,
-    import_theme_config_and_select, load_or_create_app_preferences, open_preferences_window,
-    read_app_preferences,
+    PendingConfigRecovery, apply_configured_language, apply_configured_theme,
+    import_language_config_and_select, import_theme_config_and_select,
+    load_or_create_app_preferences, open_preferences_window, read_app_preferences,
 };
+// 启动时恢复上次打开文件只存在于桌面启动流程；Android 始终打开空白文档。
+#[cfg(not(target_os = "android"))]
+pub(crate) use preferences::{StartupOpenPreference, first_existing_recent_markdown_file};
 
 /// 最近文件历史保留上限：菜单逐条列出，数量过多既占空间又难查找。
 pub(crate) const RECENT_LIMIT: usize = 10;
@@ -41,11 +44,18 @@ impl RumarkConfigDirs {
     /// 解析平台相关的应用配置目录。
     ///
     /// rgpui 目前不提供应用配置路径，因此用户导入的语言包与主题包
-    /// 存放在 `directories::ProjectDirs` 返回的系统位置下。
+    /// 存放在 `directories::ProjectDirs` 返回的系统位置下；
+    /// Android 上 `ProjectDirs` 不可用，改取入口登记的应用私有 files 目录。
     pub(crate) fn from_system() -> anyhow::Result<Self> {
-        let dirs = ProjectDirs::from("rs", "launcher", "Rumark")
+        #[cfg(target_os = "android")]
+        let root = crate::android_paths::config_root()
             .context("failed to resolve the Rumark config directory")?;
-        let root = dirs.config_dir().to_path_buf();
+        #[cfg(not(target_os = "android"))]
+        let root = {
+            let dirs = ProjectDirs::from("rs", "launcher", "Rumark")
+                .context("failed to resolve the Rumark config directory")?;
+            dirs.config_dir().to_path_buf()
+        };
         Ok(Self { root })
     }
 

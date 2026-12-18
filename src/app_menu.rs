@@ -23,8 +23,11 @@ use crate::editor::{Editor, read_error_detail, read_markdown_file};
 use crate::i18n::I18nManager;
 #[cfg(any(target_os = "macos", test))]
 use crate::i18n::I18nSnapshot;
+#[cfg(not(target_os = "android"))]
+use rgpui::WindowDecorations;
+#[cfg(not(target_os = "android"))]
 use rgpui::title_bar::TitleBar;
-use rgpui::{WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions};
+use rgpui::{WindowBackgroundAppearance, WindowBounds, WindowOptions};
 
 /// 所有窗口共用的选项基座：`TitleBar` 组件基座（透明标题栏 + 组件接管拖拽），
 /// 叠加应用标识、窗口几何、不透明背景与客户端装饰。
@@ -32,12 +35,25 @@ use rgpui::{WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowO
 /// `set_window_title` 设置。
 /// macOS 后端忽略装饰选项，故常置 Client 全平台统一。
 pub(crate) fn rumark_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    // Android 顶栏由应用自绘（移动端 AppBar），不注入桌面 TitleBar 选项；
+    // 桌面走框架 TitleBar 基座（透明标题栏 + 组件接管拖拽）。
+    #[cfg(target_os = "android")]
+    let mut options = rgpui::components::AppBar::window_options();
+    #[cfg(not(target_os = "android"))]
     let mut options = TitleBar::window_options();
     options.app_id = Some(RUMARK_APP_ID.to_string());
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options.window_background = WindowBackgroundAppearance::Opaque;
-    options.window_decorations = Some(WindowDecorations::Client);
-    options.titlebar = Some(TitleBar::title_bar_options());
+    #[cfg(not(target_os = "android"))]
+    {
+        options.window_decorations = Some(WindowDecorations::Client);
+        options.titlebar = Some(TitleBar::title_bar_options());
+    }
+    #[cfg(target_os = "android")]
+    {
+        options.window_decorations = None;
+        options.titlebar = None;
+    }
     options
 }
 
@@ -48,6 +64,17 @@ pub(crate) struct MenuState {
 }
 
 impl Global for MenuState {}
+
+/// Android 端自绘菜单弹层的数据源。
+///
+/// 平台层在 Android 上不保存原生菜单（`Platform::get_menus` 恒为 `None`），
+/// 因此 `install_menus` 把构建好的菜单转成 `OwnedMenu` 存到这里，
+/// 供 `editor::mobile` 的菜单弹层读取。桌面端不写入此全局，
+/// 定义在所有平台保留是为了 `editor::mobile` 能全平台编译。
+#[derive(Default)]
+pub(crate) struct MobileMenus(pub(crate) Vec<OwnedMenu>);
+
+impl Global for MobileMenus {}
 
 /// 正在逐窗处理的应用退出请求。
 #[derive(Default)]
@@ -1076,7 +1103,7 @@ fn build_menus(
     menus
 }
 
-/// 安装原生菜单。
+/// 安装原生菜单（Android 上改为登记到 `MobileMenus` 供自绘弹层使用）。
 pub(crate) fn install_menus(cx: &mut App) {
     let recent_files = recent_files_for_menu();
     let theme_entries = crate::theme::available_theme_catalog(cx);
@@ -1086,6 +1113,15 @@ pub(crate) fn install_menus(cx: &mut App) {
         cx.global::<I18nManager>(),
         &recent_files,
     );
+    #[cfg(target_os = "android")]
+    {
+        // Android 平台层不保存原生菜单，`set_menus` 之后 `get_menus()` 仍为 `None`；
+        // 把同一份菜单转成可共享的 `OwnedMenu` 存进全局，并刷新窗口让自绘菜单生效。
+        let owned = menus.into_iter().map(Menu::owned).collect::<Vec<_>>();
+        cx.set_global(MobileMenus(owned));
+        cx.refresh_windows();
+    }
+    #[cfg(not(target_os = "android"))]
     cx.set_menus(menus);
 }
 

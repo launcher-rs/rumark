@@ -1,0 +1,7 @@
+app/src/main/jniLibs/
+*.keystore
+keystore.properties
+local.properties
+.gradle/
+build/
+app/build/

@@ -5405,7 +5405,26 @@ async fn right_click_opens_exactly_one_context_menu(cx: &mut TestAppContext) {
         "right-clicking a block row should build exactly one menu"
     );
 
-    // 空白处右键仍应弹出追加语义菜单。
+    // 框架的右键菜单带全窗透明遮罩（occlude）：菜单打开时空白处第一次右键只
+    // 关闭已有菜单，下层视图收不到这次点击，不会在同一次点击里重建菜单。
+    super::MENU_BUILD_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_event(rgpui::MouseDownEvent {
+        button: rgpui::MouseButton::Right,
+        position: rgpui::point(rgpui::px(20.), rgpui::px(300.)),
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    redraw(cx);
+    assert_eq!(
+        super::MENU_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "clicking outside an open menu should dismiss it without rebuilding"
+    );
+
+    // 菜单关闭后，空白处右键弹出追加语义菜单。
     super::MENU_BUILD_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
     cx.simulate_event(rgpui::MouseDownEvent {
         button: rgpui::MouseButton::Right,

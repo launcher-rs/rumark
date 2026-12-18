@@ -14,6 +14,38 @@ use super::Editor;
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
 
+/// 把字节写入另存目标并在需要时提交（Android SAF 导出到用户选择的位置）。
+///
+/// 普通平台按本地路径原子写盘；Android SAF 目标先写临时文件、留一份应用私有
+/// 副本再 `commit()` 导出（提交成功后框架会删除临时文件）。返回应记到编辑器上的路径。
+pub(super) fn write_to_save_path(
+    save_path: SavePath,
+    contents: &[u8],
+    default_extension: &str,
+) -> anyhow::Result<PathBuf> {
+    let needs_commit = save_path.needs_commit();
+    let mut path = save_path.path().to_path_buf();
+    // 需要提交的目标由框架按建议文件名建好临时路径，改名会让 commit 找不到文件。
+    if !needs_commit && path.extension().is_none() {
+        path.set_extension(default_extension);
+    }
+    crate::atomic_file::write_bytes(&path, contents)
+        .with_context(|| format!("failed to write '{}'", path.display()))?;
+    if !needs_commit {
+        return Ok(path);
+    }
+    // 提交前先留副本：commit 成功后会删除临时文件，副本用于保留标题与建议文件名。
+    #[cfg(target_os = "android")]
+    let remembered = crate::android_paths::remember_saved_copy(&path);
+    save_path
+        .commit()
+        .with_context(|| format!("failed to export '{}'", path.display()))?;
+    #[cfg(target_os = "android")]
+    return Ok(remembered.unwrap_or(path));
+    #[cfg(not(target_os = "android"))]
+    Ok(path)
+}
+
 /// 统计文本中指定标记的最长连续长度。
 fn longest_marker_run(text: &str, marker: char) -> usize {
     let mut longest = 0usize;
@@ -200,8 +232,8 @@ impl Editor {
         let should_close_after_save = self.pending_close_after_save;
 
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut path = match prompt.await {
-                Ok(Ok(Some(path))) => path.into_path(),
+            let save_path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => {
                     if should_close_after_save {
                         let _ = weak_editor_for_cancel
@@ -240,50 +272,48 @@ impl Editor {
                 }
             };
 
-            if path.extension().is_none() {
-                path.set_extension("md");
-            }
-
             // 对话框结束后取「此刻」的文档，而不是弹框前的快照。
             let Ok(markdown) = weak_editor.update(cx, |this, cx| this.serialized_document_text(cx))
             else {
                 return;
             };
 
-            if let Err(err) = crate::atomic_file::write_text(&path, &markdown) {
-                if should_close_after_save {
-                    let _ = weak_editor_for_write_error
-                        .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
+            let saved_path = match write_to_save_path(save_path, markdown.as_bytes(), "md") {
+                Ok(path) => path,
+                Err(err) => {
+                    if should_close_after_save {
+                        let _ = weak_editor_for_write_error
+                            .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
+                    }
+                    let detail = err.to_string();
+                    let _ = cx.update_window(
+                        window_handle,
+                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
+                            let i18n = cx.global::<I18nManager>().snapshot();
+                            let ok = i18n.t("dialog_ok", &[]);
+                            let title = i18n.t("message_save_failed", &[]);
+                            let buttons = [ok.as_str()];
+                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
+                            let prompt = window.prompt(
+                                PromptLevel::Critical,
+                                &title,
+                                Some(&detail),
+                                &buttons,
+                                cx,
+                            );
+                            cx.spawn(async move |_| {
+                                let _ = prompt.await;
+                            })
+                            .detach();
+                        },
+                    );
+                    return;
                 }
-                let detail = err.to_string();
-                let _ = cx.update_window(
-                    window_handle,
-                    move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                        let i18n = cx.global::<I18nManager>().snapshot();
-                        let ok = i18n.t("dialog_ok", &[]);
-                        let title = i18n.t("message_save_failed", &[]);
-                        let buttons = [ok.as_str()];
-                        // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                        let prompt = window.prompt(
-                            PromptLevel::Critical,
-                            &title,
-                            Some(&detail),
-                            &buttons,
-                            cx,
-                        );
-                        cx.spawn(async move |_| {
-                            let _ = prompt.await;
-                        })
-                        .detach();
-                    },
-                );
-                return;
-            }
+            };
 
-            let path_for_state = path.clone();
             let written = markdown.clone();
             let _ = weak_editor.update(cx, move |this, cx| {
-                this.apply_successful_save(path_for_state, cx);
+                this.apply_successful_save(saved_path, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 if this.serialized_document_text(cx) != written {
                     this.document_dirty = true;
@@ -310,6 +340,12 @@ impl Editor {
             return;
         }
         if let Some(path) = self.file_path.clone() {
+            // Android 的 SAF 导入/保存副本只是应用私有副本：另存为让用户重新选择导出位置。
+            #[cfg(target_os = "android")]
+            if crate::android_paths::is_private_path(&path) {
+                self.save_document_via_prompt(window, cx);
+                return;
+            }
             let should_close_after_save = self.pending_close_after_save;
             if self.save_to_existing_path(&path, window, cx) {
                 if should_close_after_save {
@@ -366,18 +402,15 @@ impl Editor {
         let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
         let window_handle = window.window_handle();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut path = match prompt.await {
-                Ok(Ok(Some(path))) => path.into_path(),
+            let save_path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(err)) => {
                     show_export_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
-            if path.extension().is_none() {
-                path.set_extension("html");
-            }
-            if let Err(err) = crate::atomic_file::write_text(&path, &html) {
+            if let Err(err) = write_to_save_path(save_path, html.as_bytes(), "html") {
                 show_export_error(window_handle, err.to_string(), cx).await;
             }
         })
@@ -460,17 +493,14 @@ impl Editor {
         let extension = format.extension();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut path = match prompt.await {
-                Ok(Ok(Some(path))) => path.into_path(),
+            let save_path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(err)) => {
                     show_export_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
             };
-            if path.extension().is_none() {
-                path.set_extension(extension);
-            }
             // 渲染丢给后台执行器：这段排版在 UI 线程上会让窗口卡住。
             let rendered = executor
                 .spawn(async move { render_export_bytes(format, &markdown, &options) })
@@ -483,7 +513,7 @@ impl Editor {
                     return;
                 }
             };
-            if let Err(err) = crate::atomic_file::write_bytes(&path, &bytes) {
+            if let Err(err) = write_to_save_path(save_path, &bytes, extension) {
                 show_export_error(window_handle, err.to_string(), cx).await;
             }
         })

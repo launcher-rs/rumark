@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
+#[cfg(not(target_os = "android"))]
 use directories::ProjectDirs;
 
 /// 内存缓存最多保留的 SVG 份数。
@@ -76,6 +77,11 @@ pub(crate) fn svg_cache_dir(name: &str) -> Result<PathBuf> {
         return Ok(dir.clone());
     }
 
+    #[cfg(target_os = "android")]
+    let root = crate::android_paths::cache_root()
+        .map(|root| root.join("Rumark"))
+        .unwrap_or_else(|| std::env::temp_dir().join("Rumark"));
+    #[cfg(not(target_os = "android"))]
     let root = ProjectDirs::from("rs", "launcher", "Rumark")
         .map(|dirs| dirs.cache_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("Rumark"));

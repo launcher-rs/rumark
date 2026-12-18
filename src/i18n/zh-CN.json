@@ -434,5 +434,9 @@
   "web_find_word": "全词匹配",
   "web_find_readonly": "预览模式只读，切换到所见即所得或源码模式才能替换",
   "web_status_image_inserted": "图片已插入",
-  "web_insert_image": "插入图片"
+  "web_insert_image": "插入图片",
+  "mobile_menu_title": "菜单",
+  "mobile_format_title": "格式",
+  "mobile_view_title": "视图",
+  "mobile_untitled": "未命名"
 }

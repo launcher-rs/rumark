@@ -37,6 +37,11 @@ mod find;
 mod history;
 mod image_cache;
 mod image_menu;
+/// 移动端（Android）专属界面：顶栏、底部工具条与底部弹层。
+///
+/// 模块在全部平台编译以便桌面侧也能做类型检查，实际只在 Android 渲染路径调用。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod mobile;
 mod persistence;
 /// 文档读取入口：启动、菜单打开与拖放打开共用同一套 BOM / 编码处理。
 pub(crate) use persistence::{read_error_detail, read_markdown_file};
@@ -47,6 +52,7 @@ mod selection;
 mod source_map;
 mod status_bar;
 mod table_edit;
+#[cfg(not(target_os = "android"))]
 mod titlebar_menu;
 #[cfg(not(target_family = "wasm"))]
 mod update;
@@ -165,12 +171,16 @@ pub struct Editor {
     pending_reveal: Option<PendingReveal>,
     context_menu: Option<ContextMenuState>,
     /// 标题栏当前展开的菜单下标（同一时刻只允许一个）。
+    #[cfg(not(target_os = "android"))]
     titlebar_menu_open: Option<usize>,
     /// 展开中的标题栏下拉菜单实体。
+    #[cfg(not(target_os = "android"))]
     titlebar_menu_popup: Option<Entity<PopupMenu>>,
     /// 标题栏菜单的关闭订阅（丢弃菜单实体前释放）。
+    #[cfg(not(target_os = "android"))]
     titlebar_menu_subscription: Option<Subscription>,
     /// 展开标题栏菜单前的焦点，关闭后归还给文档。
+    #[cfg(not(target_os = "android"))]
     titlebar_menu_restore_focus: Option<FocusHandle>,
     table_insert_dialog: Option<TableInsertDialogState>,
     link_dialog: Option<LinkDialogState>,
@@ -215,6 +225,15 @@ pub struct Editor {
     status_stats_cache: RefCell<Option<status_bar::StatusStats>>,
     /// 本窗口的图片缓存：成功结果按 LRU 限量，失败结果到期后自动重试。
     image_cache: Entity<image_cache::BoundedImageCache>,
+    /// 编辑器根容器的焦点句柄。
+    ///
+    /// 移动端触摸开始会把当前输入框的焦点降级到最外层可聚焦祖先（而非清空），
+    /// 返回键映射的 Escape 也沿焦点路径派发；根容器持久化并挂上本句柄，
+    /// 触摸失焦后键盘快捷键与返回键才仍能路由到编辑器。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    root_focus: FocusHandle,
+    /// 移动端底部弹层当前内容（桌面端恒为 `None`）。
+    mobile_sheet: Option<mobile::MobileSheetKind>,
 }
 
 /// 从工作区搜索结果打开文档后要定位的匹配。
@@ -460,9 +479,13 @@ impl Editor {
             outline_tree_state: outline_tree_state.clone(),
             pending_reveal: None,
             context_menu: None,
+            #[cfg(not(target_os = "android"))]
             titlebar_menu_open: None,
+            #[cfg(not(target_os = "android"))]
             titlebar_menu_popup: None,
+            #[cfg(not(target_os = "android"))]
             titlebar_menu_subscription: None,
+            #[cfg(not(target_os = "android"))]
             titlebar_menu_restore_focus: None,
             table_insert_dialog: None,
             link_dialog: None,
@@ -495,17 +518,24 @@ impl Editor {
             fingerprint_cache: Cell::new(None),
             status_stats_cache: RefCell::new(None),
             image_cache,
+            root_focus: cx.focus_handle(),
+            mobile_sheet: None,
         };
         editor.rebuild_table_runtimes(cx);
         editor.rebuild_image_runtimes(cx);
         cx.subscribe(&outline_tree_state, Self::on_outline_tree_event)
             .detach();
         // 文档以 Mermaid 图开头时先展示图表预览，避免启动后自动进入源码编辑态。
-        editor.pending_focus = editor.first_focusable_entity_id(cx).filter(|entity_id| {
-            editor
-                .focusable_entity_by_id(*entity_id)
-                .is_some_and(|block| block.read(cx).kind() != BlockKind::MermaidBlock)
-        });
+        // Android 启动时不自动聚焦首块：否则系统软键盘会立刻弹出盖住半屏文档。
+        editor.pending_focus = if cfg!(target_os = "android") {
+            None
+        } else {
+            editor.first_focusable_entity_id(cx).filter(|entity_id| {
+                editor
+                    .focusable_entity_by_id(*entity_id)
+                    .is_some_and(|block| block.read(cx).kind() != BlockKind::MermaidBlock)
+            })
+        };
         editor.active_entity_id = editor.pending_focus;
         // 常规构造保留稳定快照初始化；大文档窗口先构造轻量占位符，成本很低。
         editor.refresh_stable_document_snapshot(cx);

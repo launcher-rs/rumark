@@ -211,6 +211,9 @@ pub struct Block {
     pub(crate) list_group_separator_candidate: bool,
     numbered_list_restart_requested: bool,
     quote_reparse_requested: bool,
+    /// 为真时表示正处在 [`Block::on_newline`] 内部（含其调用的内部文本替换），
+    /// 防止软键盘换行转发再次进入 `on_newline` 造成递归。
+    pub(super) newline_dispatch_active: bool,
 }
 
 /// 块的缓存独立图片呈现状态。
@@ -317,6 +320,7 @@ impl Block {
             list_group_separator_candidate: false,
             numbered_list_restart_requested: false,
             quote_reparse_requested: false,
+            newline_dispatch_active: false,
         };
         if !defer_code_highlight {
             block.sync_code_highlight();

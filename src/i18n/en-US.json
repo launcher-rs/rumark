@@ -434,5 +434,9 @@
   "web_find_word": "Whole word",
   "web_find_readonly": "Preview is read-only; switch to Live or Source to replace",
   "web_status_image_inserted": "Image inserted",
-  "web_insert_image": "Insert image"
+  "web_insert_image": "Insert image",
+  "mobile_menu_title": "Menu",
+  "mobile_format_title": "Format",
+  "mobile_view_title": "View",
+  "mobile_untitled": "Untitled"
 }

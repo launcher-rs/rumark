@@ -2644,12 +2644,12 @@ mod tests {
     use super::{Editor, ImageEmbedTooLarge, image_error_detail};
     use crate::components::{
         Block, BlockEvent, BlockKind, BlockRecord, CalloutVariant, Delete, DeleteBack,
-        ExitCodeBlock, InlineTextTree, Newline, PastedImageSource,
+        ExitCodeBlock, IME_BLOCK_START_BACKSPACE, InlineTextTree, Newline, PastedImageSource,
     };
     use crate::config::ImagePasteBehavior;
     use rgpui::{
-        App, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point,
-        TestAppContext, point, px, size,
+        App, AppContext, Bounds, Entity, EntityInputHandler, Modifiers, MouseButton,
+        MouseDownEvent, Pixels, Point, TestAppContext, point, px, size,
     };
 
     /// 切换勾选必须经 set_kind，否则内容版本号不递增、派生缓存读到旧文本。
@@ -3048,6 +3048,127 @@ mod tests {
             assert_eq!(visible[2].entity.read(cx).rendered_text(), "");
             assert_eq!(visible[2].entity.read(cx).render_depth, 1);
             assert_eq!(editor.document.markdown_text(cx), "- item\n  \n  ");
+        });
+    }
+
+    /// Android 软键盘回车走 IME `commitText("\n")`（不经 Keymap 的 `Newline`
+    /// 动作），块要把它当成回车处理：拆出下一块并把光标移过去。
+    #[rgpui::test]
+    async fn ime_commit_newline_on_paragraph_splits_block(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "hello".to_string(), None));
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let block = editor.document.visible_blocks()[0].entity.clone();
+                block.update(cx, |block, block_cx| {
+                    block.move_to(block.plain_len(), block_cx);
+                    <Block as EntityInputHandler>::replace_text_in_range(
+                        block, None, "\n", window, block_cx,
+                    );
+                });
+            });
+        });
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert_eq!(visible.len(), 2);
+            assert_eq!(visible[0].entity.read(cx).rendered_text(), "hello");
+            assert_eq!(visible[1].entity.read(cx).kind(), BlockKind::Paragraph);
+            assert_eq!(visible[1].entity.read(cx).rendered_text(), "");
+            assert_eq!(editor.document.markdown_text(cx), "hello\n\n");
+        });
+    }
+
+    /// Android 软键盘在块首按退格时 Java 桥发来哨兵字符，块要按 `DeleteBack`
+    /// 处理：标题降级为普通段落，而不是把控制字符写进正文。
+    #[rgpui::test]
+    async fn ime_block_start_backspace_downgrades_heading_to_paragraph(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "# Title".to_string(), None));
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let heading = editor.document.visible_blocks()[0].entity.clone();
+                heading.update(cx, |block, block_cx| {
+                    block.move_to(0, block_cx);
+                    <Block as EntityInputHandler>::replace_text_in_range(
+                        block,
+                        None,
+                        IME_BLOCK_START_BACKSPACE,
+                        window,
+                        block_cx,
+                    );
+                });
+            });
+        });
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].entity.read(cx).kind(), BlockKind::Paragraph);
+            assert_eq!(visible[0].entity.read(cx).rendered_text(), "Title");
+            assert_eq!(editor.document.markdown_text(cx), "Title");
+        });
+    }
+
+    /// 段首哨兵退格把当前块并入上一块，语义与桌面 `DeleteBack` 一致。
+    #[rgpui::test]
+    async fn ime_block_start_backspace_merges_paragraph_into_previous(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "first\n\nsecond".to_string(), None));
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let second = editor.document.visible_blocks()[1].entity.clone();
+                second.update(cx, |block, block_cx| {
+                    block.move_to(0, block_cx);
+                    <Block as EntityInputHandler>::replace_text_in_range(
+                        block,
+                        None,
+                        IME_BLOCK_START_BACKSPACE,
+                        window,
+                        block_cx,
+                    );
+                });
+            });
+        });
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].entity.read(cx).rendered_text(), "firstsecond");
+            assert_eq!(editor.document.markdown_text(cx), "firstsecond");
+        });
+    }
+
+    /// 空块上哨兵退格删除该块（`RequestDelete`），不会留下控制字符。
+    #[rgpui::test]
+    async fn ime_block_start_backspace_deletes_empty_block(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "first\n\n".to_string(), None));
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let empty = editor.document.visible_blocks()[1].entity.clone();
+                empty.update(cx, |block, block_cx| {
+                    block.move_to(0, block_cx);
+                    <Block as EntityInputHandler>::replace_text_in_range(
+                        block,
+                        None,
+                        IME_BLOCK_START_BACKSPACE,
+                        window,
+                        block_cx,
+                    );
+                });
+            });
+        });
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].entity.read(cx).rendered_text(), "first");
+            assert_eq!(editor.document.markdown_text(cx), "first");
         });
     }
 

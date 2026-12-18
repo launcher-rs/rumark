@@ -8,13 +8,18 @@ use rgpui::*;
 
 use super::{Editor, MountedRow};
 use crate::components::CalloutVariant;
+#[cfg(not(target_os = "android"))]
+use crate::components::NoRecentFiles;
 use crate::components::{
-    Block, BlockKind, FloatingHtmlImage, HtmlImageAlign, NoRecentFiles, update_entity_forgiving,
+    Block, BlockKind, FloatingHtmlImage, HtmlImageAlign, update_entity_forgiving,
 };
 use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
-use rgpui::menu::{ContextMenuExt, PopupMenu};
+use rgpui::menu::ContextMenuExt;
+#[cfg(not(target_os = "android"))]
+use rgpui::menu::PopupMenu;
 use rgpui::prelude::FluentBuilder as _;
+#[cfg(not(target_os = "android"))]
 use rgpui::title_bar::{TITLE_BAR_LEFT_PADDING, TitleBar};
 
 pub(crate) const GITHUB_URL: &str = "https://github.com/launcher-rs/rumark";
@@ -37,6 +42,35 @@ fn loading_pulse_opacity(delta: f32) -> f32 {
 /// 在浏览器中打开关于页的仓库链接。
 pub(crate) fn open_about_github_url(cx: &mut App) {
     cx.open_url(GITHUB_URL);
+}
+
+/// 同步 Android 状态栏/导航栏底色与文字深浅（只在明暗主题切换时调用 JNI）。
+#[cfg(target_os = "android")]
+fn sync_android_system_chrome(theme: &rgpui::Theme) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static LAST_DARK: AtomicU8 = AtomicU8::new(u8::MAX);
+
+    let dark = theme.is_dark();
+    let current = u8::from(dark);
+    if LAST_DARK.swap(current, Ordering::Relaxed) == current {
+        return;
+    }
+    let hex = |color: rgpui::Hsla| {
+        let rgb = color.to_rgb();
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (channel(rgb.r) << 16) | (channel(rgb.g) << 8) | channel(rgb.b)
+    };
+    let style = rgpui_android::SystemChromeStyle {
+        status_bar_color: Some(hex(theme.title_bar)),
+        status_bar_style: if dark {
+            rgpui_android::StatusBarContentStyle::Light
+        } else {
+            rgpui_android::StatusBarContentStyle::Dark
+        },
+        navigation_bar_color: Some(hex(theme.background)),
+    };
+    rgpui_android::set_system_chrome(&style);
 }
 
 /// 构造编辑器文本字体（含藏文回退字体）。
@@ -257,20 +291,24 @@ fn footnote_row_top_gap(previous: Option<RowSpacingInfo>, default_gap: f32) -> f
 }
 
 /// 判断目标系统是否支持窗内菜单（除 macOS 外均支持）。
+#[cfg(not(target_os = "android"))]
 fn supports_in_window_menu_for_target_os(target_os: &str) -> bool {
     target_os != "macos"
 }
 
 /// 判断当前系统是否支持窗内菜单。
+#[cfg(not(target_os = "android"))]
 fn supports_in_window_menu() -> bool {
     supports_in_window_menu_for_target_os(std::env::consts::OS)
 }
 
 /// 标题栏开头品牌槽的展示文本（将来有图标时在此槽位拼接图标 + 名称）。
+#[cfg(not(target_os = "android"))]
 const TITLEBAR_BRAND_LABEL: &str = "拾墨";
 
 /// 把原生菜单项逐项装入框架弹出菜单（递归处理子菜单）。
 /// 点击后经窗口标准分发路由到已注册的动作处理。
+#[cfg(not(target_os = "android"))]
 pub(super) fn push_owned_menu_items(
     mut menu: PopupMenu,
     items: &[OwnedMenuItem],
@@ -1281,6 +1319,13 @@ impl Render for Editor {
         // 工作区搜索命中打开的文档：载入完成后定位到匹配（大文档要等分批载入结束）。
         self.apply_pending_reveal(cx);
         self.apply_pending_focus(window, cx);
+        #[cfg(target_os = "android")]
+        if window.focused(cx).is_none() {
+            // Android 冷启动不聚焦块（避免拉起软键盘），但按键动作需要焦点路径才能
+            // 从根元素派发到 `on_dismiss_transient_ui`；根元素没有输入处理器，
+            // 聚焦它不会弹出软键盘。否则返回键未命中动作会被系统当成退出应用。
+            window.focus(&self.root_focus, cx);
+        }
         self.apply_pending_scroll_into_view(window, cx);
         if self.should_defer_large_document_refresh() {
             self.stable_snapshot_stale = true;
@@ -1301,6 +1346,8 @@ impl Render for Editor {
         self.sync_scroll_viewport(viewport_size, cx);
 
         let theme = rgpui::Theme::global(cx).clone();
+        #[cfg(target_os = "android")]
+        sync_android_system_chrome(&theme);
         let i18n = cx.global::<I18nManager>().snapshot();
         self.sync_window_title(window, &i18n);
 
@@ -1679,63 +1726,83 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_table_align_column_right_action))
             .on_action(cx.listener(Self::on_toggle_table_headers_action))
             .on_action(cx.listener(Self::on_find_action));
-        // 标题栏菜单只在非 macOS 绘制（与原生菜单二选一）。
-        let menus = supports_in_window_menu()
-            .then(|| cx.get_menus())
-            .flatten()
-            .filter(|m| !m.is_empty());
-        // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。
-        // 文档标题不在此显示（任务栏标题仍经 `set_window_title` 同步）。
-        // 有菜单时清零组件左内边距，改由内层菜单栏按框架左内边距对齐，
-        // 与无菜单分支的组件内边距同源（框架改动自动跟随）。
-        let titlebar = TitleBar::new();
-        let titlebar = if menus.is_none() {
-            titlebar
-        } else {
-            titlebar.pl(px(0.0))
+        // Android 状态栏/刘海/导航栏安全区：左右让位，上下由顶栏与状态栏包裹处理。
+        #[cfg(target_os = "android")]
+        let safe_area = window.safe_area_insets();
+        #[cfg(target_os = "android")]
+        let bottom_inset = super::mobile::bottom_safe_area(window);
+        #[cfg(target_os = "android")]
+        let base = base
+            .pl(safe_area.left)
+            .pr(safe_area.right)
+            // 根容器可聚焦：触摸开始会把焦点降级到最外层可聚焦祖先，返回键映射的
+            // Escape 也沿焦点路径派发；挂上焦点句柄后失焦时返回键仍能路由到编辑器。
+            .track_focus(&self.root_focus);
+        // 桌面走框架 TitleBar 组件（含最小化/最大化/关闭按钮与文字菜单）；
+        // Android 用移动端顶栏（菜单按钮 + 文档标题 + 撤销/重做/保存）。
+        #[cfg(target_os = "android")]
+        let base = base.child(self.render_mobile_top_bar(&theme, &i18n, window, cx));
+        #[cfg(not(target_os = "android"))]
+        let base = {
+            // 标题栏菜单只在非 macOS 绘制（与原生菜单二选一）。
+            let menus = supports_in_window_menu()
+                .then(|| cx.get_menus())
+                .flatten()
+                .filter(|m| !m.is_empty());
+            // 标题栏按钮收敛到 Small 高度（24px）：34px 栏内上下各留约 5px，
+            // 文字用标题栏专用 13px 覆盖 Small 默认 14px，比品牌小一档。
+            // 展开状态由编辑器统一持有，同一时刻只允许一个菜单展开。
+            let titlebar_menu_text_size = d.titlebar_menu_text_size;
+            let menu_buttons: Vec<AnyElement> = menus
+                .as_ref()
+                .map(|list| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(index, menu)| {
+                            self.render_titlebar_menu(index, menu, titlebar_menu_text_size, cx)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // 标题栏内容：开头品牌 + 左侧菜单按钮；窗口控制按钮由桌面 TitleBar 组件追加。
+            let titlebar_content = h_flex()
+                .w_full()
+                .h_full()
+                .items_center()
+                .gap(px(d.menu_bar_gap))
+                .pl(TITLE_BAR_LEFT_PADDING)
+                // 开头品牌槽位：将来有标题栏图标时在此拼接图标 + 名称。
+                // 品牌比菜单大一档（14px 加粗），与 13px 菜单形成层级。
+                // 行高与菜单统一为 1.0，避免中英文混排时基线差 1px；
+                // 右侧复用菜单间距再垫 4px，品牌-首菜单 8px、菜单间 4px。
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(d.titlebar_brand_text_size))
+                        .line_height(relative(1.0))
+                        .font_weight(rgpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.button_secondary_foreground)
+                        .pr(px(d.menu_bar_gap))
+                        .child(TITLEBAR_BRAND_LABEL),
+                )
+                .children(menu_buttons);
+            // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。
+            // 文档标题不在此显示（任务栏标题仍经 `set_window_title` 同步）。
+            // 有菜单时清零组件左内边距，改由内层菜单栏按框架左内边距对齐，
+            // 与无菜单分支的组件内边距同源（框架改动自动跟随）。
+            let titlebar = TitleBar::new();
+            let titlebar = if menus.is_none() {
+                titlebar
+            } else {
+                titlebar.pl(px(0.0))
+            };
+            base.child(titlebar.child(titlebar_content))
         };
-        // 标题栏按钮收敛到 Small 高度（24px）：34px 栏内上下各留约 5px，
-        // 文字用标题栏专用 13px 覆盖 Small 默认 14px，比品牌小一档。
-        // 展开状态由编辑器统一持有，同一时刻只允许一个菜单展开。
-        let titlebar_menu_text_size = d.titlebar_menu_text_size;
-        let menu_buttons: Vec<AnyElement> = menus
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .enumerate()
-                    .map(|(index, menu)| {
-                        self.render_titlebar_menu(index, menu, titlebar_menu_text_size, cx)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let base = base.child(
-            titlebar.child(
-                h_flex()
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .gap(px(d.menu_bar_gap))
-                    .pl(TITLE_BAR_LEFT_PADDING)
-                    // 开头品牌槽位：将来有标题栏图标时在此拼接图标 + 名称。
-                    // 品牌比菜单大一档（14px 加粗），与 13px 菜单形成层级。
-                    // 行高与菜单统一为 1.0，避免中英文混排时基线差 1px；
-                    // 右侧复用菜单间距再垫 4px，品牌-首菜单 8px、菜单间 4px。
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(d.titlebar_brand_text_size))
-                            .line_height(relative(1.0))
-                            .font_weight(rgpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.button_secondary_foreground)
-                            .pr(px(d.menu_bar_gap))
-                            .child(TITLEBAR_BRAND_LABEL),
-                    )
-                    .children(menu_buttons),
-            ),
-        );
         let workspace_width =
             self.workspace_effective_panel_width(f32::from(window.viewport_size().width));
+        // 窄屏（Android 手机竖屏）把侧栏改成覆盖层，不挤压正文。
+        let compact_layout =
+            cfg!(target_os = "android") && WindowSizeClass::from_window(window).is_compact();
         let is_resizing_workspace = self.workspace.resize_drag.is_some();
         let mut main_content = div()
             .w_full()
@@ -1752,8 +1819,9 @@ impl Render for Editor {
                 MouseButton::Left,
                 cx.listener(Self::on_workspace_panel_resize_up),
             );
-        if let Some(workspace_panel) =
-            self.render_workspace_panel(&theme, &i18n, workspace_width, window, cx)
+        if !compact_layout
+            && let Some(workspace_panel) =
+                self.render_workspace_panel(&theme, &i18n, workspace_width, window, cx)
         {
             // 侧边栏与正文之间的拖拽分隔条（8px 热区 + 1px 可见线，悬停/拖拽时高亮，双击恢复自动宽度）。
             let resize_handle = div()
@@ -1791,8 +1859,9 @@ impl Render for Editor {
             content_area
         };
         let main_content = main_content.child(content_area);
-        let main_content = if let Some(outline_panel) =
-            self.render_outline_sidebar(&theme, &i18n, workspace_width, cx)
+        let main_content = if !compact_layout
+            && let Some(outline_panel) =
+                self.render_outline_sidebar(&theme, &i18n, workspace_width, cx)
         {
             main_content.child(outline_panel)
         } else {
@@ -1804,8 +1873,48 @@ impl Render for Editor {
         } else {
             base
         };
+        #[cfg(target_os = "android")]
+        let base = base.child(self.render_mobile_bottom_toolbar(&theme, &i18n, cx));
         let base = if self.status_bar_enabled(cx) {
-            base.child(self.status_bar_element(&i18n, cx))
+            let bar = self.status_bar_element(&i18n, cx);
+            // Android 底部导航栏安全区：让出高度并铺同色底，状态栏不被手势条遮住。
+            #[cfg(target_os = "android")]
+            let bar = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .pb(bottom_inset)
+                .bg(theme.status_bar)
+                .child(bar)
+                .into_any_element();
+            base.child(bar)
+        } else {
+            #[cfg(target_os = "android")]
+            let base = if f32::from(bottom_inset) > 0.0 {
+                base.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .h(bottom_inset)
+                        .bg(theme.background),
+                )
+            } else {
+                base
+            };
+            base
+        };
+        // Android 窄屏：工作区/大纲以覆盖层展示，底部弹层提供触摸可用的菜单入口。
+        #[cfg(target_os = "android")]
+        let base = if compact_layout
+            && let Some(panel) = self.render_mobile_side_panel(&theme, &i18n, window, cx)
+        {
+            base.child(panel)
+        } else {
+            base
+        };
+        #[cfg(target_os = "android")]
+        let base = if let Some(sheet) = self.render_mobile_sheet(&theme, &i18n, window, cx) {
+            base.child(sheet)
         } else {
             base
         };

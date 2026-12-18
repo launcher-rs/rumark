@@ -493,11 +493,6 @@ impl Editor {
                 }
             };
 
-            let mut save_path = save_path.into_path();
-            if save_path.extension().is_none() {
-                save_path.set_extension("md");
-            }
-
             // 对话框结束后取「此刻」的文档，而不是弹框前的快照。
             let Ok((markdown, written_fingerprint)) = weak_editor.update(cx, |this, cx| {
                 (
@@ -508,36 +503,42 @@ impl Editor {
                 return;
             };
 
-            if let Err(err) = crate::atomic_file::write_text(&save_path, &markdown) {
-                let _ = weak_editor_for_write_error.update(cx, |this, cx| {
-                    this.abort_pending_drop_replace_after_save(cx);
-                });
-                let detail = err.to_string();
-                let _ = cx.update_window(
-                    window_handle,
-                    move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                        let i18n = cx.global::<I18nManager>().snapshot();
-                        let ok = i18n.t("dialog_ok", &[]);
-                        let title = i18n.t("message_save_failed", &[]);
-                        let buttons = [ok.as_str()];
-                        // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
-                        let prompt = window.prompt(
-                            PromptLevel::Critical,
-                            &title,
-                            Some(&detail),
-                            &buttons,
-                            cx,
-                        );
-                        cx.spawn(async move |_| {
-                            let _ = prompt.await;
-                        })
-                        .detach();
-                    },
-                );
-                return;
-            }
+            let saved_path = match super::persistence::write_to_save_path(
+                save_path,
+                markdown.as_bytes(),
+                "md",
+            ) {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = weak_editor_for_write_error.update(cx, |this, cx| {
+                        this.abort_pending_drop_replace_after_save(cx);
+                    });
+                    let detail = err.to_string();
+                    let _ = cx.update_window(
+                        window_handle,
+                        move |_view: AnyView, window: &mut Window, cx: &mut App| {
+                            let i18n = cx.global::<I18nManager>().snapshot();
+                            let ok = i18n.t("dialog_ok", &[]);
+                            let title = i18n.t("message_save_failed", &[]);
+                            let buttons = [ok.as_str()];
+                            // 对话框 future 必须轮询才会弹出：转交后台任务等待用户响应。
+                            let prompt = window.prompt(
+                                PromptLevel::Critical,
+                                &title,
+                                Some(&detail),
+                                &buttons,
+                                cx,
+                            );
+                            cx.spawn(async move |_| {
+                                let _ = prompt.await;
+                            })
+                            .detach();
+                        },
+                    );
+                    return;
+                }
+            };
 
-            let saved_path = save_path.clone();
             let prompted_path = drop_path.clone();
             let replace_result = weak_editor.update(cx, move |this, cx| {
                 this.apply_successful_save(saved_path, cx);

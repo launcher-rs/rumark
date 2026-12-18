@@ -1,0 +1,5 @@
+# rgpui CLI 项目配置（rumark）
+# 冷启动页关闭：release 首帧直接呈现，避免启动页带来的额外等待。
+# 白色 windowBackground 仍保留，覆盖系统建窗到首帧之间的空隙、防止黑屏。
+[android]
+splash = false

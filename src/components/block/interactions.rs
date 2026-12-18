@@ -301,7 +301,19 @@ impl Block {
     }
 
     /// 处理回车换行。
+    ///
+    /// 桌面端由 `Newline` 动作触发；Android 软键盘把回车提交为文本 `"\n"`
+    /// （见 [`Block::replace_text_in_range`]），同样转到这里，保证拆块、列表
+    /// 出层、代码块换行等语义与快捷键一致。内部调用替换文本期间置位
+    /// `newline_dispatch_active`，避免再次被当成软键盘回车转发。
     pub(crate) fn on_newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        self.newline_dispatch_active = true;
+        self.on_newline_inner(window, cx);
+        self.newline_dispatch_active = false;
+    }
+
+    /// 回车换行的实际分发（调用方保证不在嵌套转发中）。
+    fn on_newline_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 回车按特殊编辑器到富文本拆分的顺序处理：表格/源码/代码/引用类块保留本地换语义，普通渲染块发出编辑器级拆分请求。
         if self.is_table_cell() {
             cx.emit(BlockEvent::RequestTableCellMoveVertical { delta: 1 });

@@ -326,10 +326,12 @@ pub struct ThemeDimensions {
     /// 布局尺寸 `dialog_button_gap`。
     pub dialog_button_gap: f32,
     /// 布局尺寸 `menu_bar_gap`。
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub menu_bar_gap: f32,
     /// 标题栏开头品牌文字大小（目标：比窗内菜单大一档、加粗突出）。
     pub titlebar_brand_text_size: f32,
     /// 标题栏窗内菜单按钮文字大小（目标：比品牌小，比旧默认按钮小）。
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub titlebar_menu_text_size: f32,
     /// 布局尺寸 `menu_item_radius`。
     pub menu_item_radius: f32,

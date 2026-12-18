@@ -80,7 +80,7 @@ struct InsertMenuData {
 }
 
 /// 判断块类型是否支持段落/标题互转（叶子文本块；容器与结构块排除，避免丢内容）。
-fn can_convert_paragraph_kind(kind: &BlockKind) -> bool {
+pub(super) fn can_convert_paragraph_kind(kind: &BlockKind) -> bool {
     matches!(
         kind,
         BlockKind::Paragraph
@@ -130,8 +130,8 @@ impl Editor {
         }
     }
 
-    /// 关闭所有右键菜单与插入对话框浮层。
-    pub(super) fn dismiss_contextual_overlays(&mut self, cx: &mut Context<Self>) {
+    /// 关闭所有右键菜单与插入对话框浮层；返回是否真的关掉了某个浮层。
+    pub(super) fn dismiss_contextual_overlays(&mut self, cx: &mut Context<Self>) -> bool {
         let had_menu = self.context_menu.take().is_some();
         let had_dialog = self.table_insert_dialog.take().is_some();
         let had_link_dialog = self.link_dialog.take().is_some();
@@ -143,6 +143,7 @@ impl Editor {
         if had_menu || had_dialog || had_link_dialog || had_find_bar {
             cx.notify();
         }
+        had_menu || had_dialog || had_link_dialog || had_find_bar
     }
 
     /// 点击浮层空白处关闭右键菜单。
@@ -156,13 +157,26 @@ impl Editor {
     }
 
     /// 收到全局关闭浮层动作时关闭右键菜单。
+    ///
+    /// Android 上系统返回键映射为 Escape：只有真的关掉了浮层才消费事件
+    /// （`stop_propagation`），否则显式 `propagate` 让动作派发按未消费结束——
+    /// 框架的 `back_key_action` 才能继续收键盘或退出应用。
+    ///
+    /// 注意动作冒泡阶段默认 `propagate_event = false`，这里不显式放行就会把
+    /// 返回键永远吞掉，键盘收起后返回键也无法退出。
     pub(super) fn on_dismiss_transient_ui(
         &mut self,
         _: &DismissTransientUi,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_contextual_overlays(cx);
+        let dismissed = self.dismiss_contextual_overlays(cx);
+        let dismissed_mobile = self.dismiss_mobile_overlays(cx);
+        if dismissed || dismissed_mobile {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
     }
 
     /// 点击「表格」项：关闭菜单并打开表格插入对话框。
@@ -1504,6 +1518,26 @@ impl Editor {
         self.convert_kind_for_action(BlockKind::Paragraph, cx);
     }
 
+    /// 当前聚焦块（行内格式与段落菜单的作用目标）的语义类型。
+    pub(super) fn focused_format_kind(&self, cx: &App) -> Option<BlockKind> {
+        self.focused_format_block()
+            .map(|block| block.read(cx).kind())
+    }
+
+    /// 移动端「插入 Mermaid」入口：在当前聚焦块后插入默认 Mermaid 围栏块。
+    pub(super) fn mobile_insert_mermaid(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_dialog.is_some() || self.table_insert_dialog.is_some() {
+            return;
+        }
+        let target = self.action_insert_target();
+        self.insert_block_after_target(
+            target,
+            // 与解析路径、右键菜单保持同一类型，新插入的图表块可点击预览与编辑。
+            BlockRecord::mermaid("```mermaid\nflowchart TD\n    A --> B\n```"),
+            cx,
+        );
+    }
+
     /// 当前聚焦的可编辑块（右键菜单中行内格式的作用目标）。
     fn focused_format_block(&self) -> Option<Entity<Block>> {
         let id = self.active_entity_id?;
@@ -1512,7 +1546,7 @@ impl Editor {
 
     /// 对聚焦块应用行内格式：有选中走样式开关，无选中插入成对标记。
     /// 调用后关闭菜单并标脏。
-    fn apply_inline_format_to_focused_block(
+    pub(super) fn apply_inline_format_to_focused_block(
         &mut self,
         format: InlineFormat,
         cx: &mut Context<Self>,

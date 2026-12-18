@@ -16,6 +16,8 @@ pub(crate) use crate::components::markdown::image::*;
 pub use crate::components::markdown::inline::*;
 pub(crate) use crate::components::markdown::link::*;
 pub use editing::*;
+#[cfg(test)]
+pub(crate) use input::IME_BLOCK_START_BACKSPACE;
 pub use model::*;
 pub(crate) use table_axis_menu::TableAxisMenuState;
 
