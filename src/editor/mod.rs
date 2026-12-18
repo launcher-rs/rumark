@@ -248,6 +248,14 @@ pub struct Editor {
     root_focus: FocusHandle,
     /// 移动端底部弹层当前内容（桌面端恒为 `None`）。
     mobile_sheet: Option<mobile::MobileSheetKind>,
+    /// 移动端软键盘展开时、底部工具条上方的横向图标菜单当前内容。
+    mobile_quick_bar: Option<mobile::MobileSheetKind>,
+    /// 当前文档的持久化保存目标 URI（Android SAF）：首次另存成功后记住，
+    /// 后续保存直接写回该位置，不再反复弹系统另存对话框；桌面端恒为 `None`。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    document_uri: Option<String>,
+    /// 另存对话框是否正在等待用户选择：防止重复触发弹出多个系统对话框。
+    save_prompt_pending: bool,
 }
 
 /// 从工作区搜索结果打开文档后要定位的匹配。
@@ -535,6 +543,9 @@ impl Editor {
             image_cache,
             root_focus: cx.focus_handle(),
             mobile_sheet: None,
+            mobile_quick_bar: None,
+            document_uri: None,
+            save_prompt_pending: false,
         };
         editor.rebuild_table_runtimes(cx);
         editor.rebuild_image_runtimes(cx);

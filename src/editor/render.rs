@@ -1912,7 +1912,12 @@ impl Render for Editor {
             base
         };
         #[cfg(target_os = "android")]
-        let base = base.child(self.render_mobile_bottom_toolbar(&theme, &i18n, cx));
+        let base = base.when_some(
+            self.render_mobile_quick_bar(&theme, &i18n, window, cx),
+            |this, quick_bar| this.child(quick_bar),
+        );
+        #[cfg(target_os = "android")]
+        let base = base.child(self.render_mobile_bottom_toolbar(&theme, &i18n, window, cx));
         let base = if self.status_bar_enabled(cx) {
             let bar = self.status_bar_element(&i18n, cx);
             // Android 底部导航栏安全区：让出高度并铺同色底，状态栏不被手势条遮住。

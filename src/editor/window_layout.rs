@@ -93,7 +93,11 @@ impl Editor {
         let track_height = viewport_height.max(20.0);
         let content_height = viewport_height + max_scroll_y;
         let thumb_height = if max_scroll_y > 0.5 {
-            (track_height * (viewport_height / content_height)).clamp(28.0, track_height)
+            // 首帧或软键盘弹出/收起的布局过渡中视口高度可能极小（甚至取到 1px 下限），
+            // 此时 track_height 会小于最小滑块高度 28px；min 必须夹到 max 以内，
+            // 否则 f32::clamp 因 min > max 直接 panic，整帧渲染中断。
+            let min_thumb = 28.0_f32.min(track_height);
+            (track_height * (viewport_height / content_height)).clamp(min_thumb, track_height)
         } else {
             track_height
         };

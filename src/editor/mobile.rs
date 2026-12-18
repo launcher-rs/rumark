@@ -37,6 +37,88 @@ pub(super) enum MobileSheetKind {
 /// 弹层动作回调形状：与编辑器既有 `on_*` 处理器解耦，直接接收窗口与上下文。
 type MobileOp = fn(&mut Editor, &mut Window, &mut Context<Editor>);
 
+/// 软键盘是否展开（仅 Android 有系统软键盘状态；其它平台恒为 false）。
+///
+/// 优先看 Java 桥回传的高度；连续切换焦点时框架 hide/show 会让该值短暂归零，
+/// 此时用「窗口全高 - 可绘制视口高」兜底判断键盘是否仍在占位。
+#[cfg(target_os = "android")]
+fn soft_keyboard_visible(window: &Window) -> bool {
+    if rgpui_android::keyboard_height() > 0.0 {
+        return true;
+    }
+    let full = f32::from(window.bounds().size.height.max(px(1.0)));
+    let viewport = f32::from(window.viewport_size().height.max(px(1.0)));
+    full - viewport > 100.0
+}
+
+#[cfg(not(target_os = "android"))]
+fn soft_keyboard_visible(_window: &Window) -> bool {
+    false
+}
+
+/// 快捷栏按钮内容：短符号或内置图标，代替占宽度的中文文字。
+enum QuickGlyph {
+    Text(&'static str),
+    Icon(IconName),
+}
+
+/// 快捷栏动作点击：执行动作但不关闭快捷栏、不主动收起软键盘。
+fn mobile_quick_action_click(
+    editor: Entity<Editor>,
+    op: MobileOp,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
+    move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+        editor.update(cx, |editor, cx| {
+            op(editor, window, cx);
+            cx.notify();
+        });
+    }
+}
+
+/// 切换移动端分类面板：键盘展开时在工具条上方显示横向快捷栏（不打断输入），
+/// 否则打开底部弹层。
+fn open_mobile_category(
+    editor: &mut Editor,
+    kind: MobileSheetKind,
+    window: &Window,
+    cx: &mut Context<Editor>,
+) {
+    if soft_keyboard_visible(window) {
+        if editor.mobile_quick_bar != Some(kind) {
+            editor.mobile_quick_bar = Some(kind);
+            cx.notify();
+        }
+    } else {
+        editor.mobile_quick_bar = None;
+        editor.open_mobile_sheet(kind, cx);
+    }
+}
+
+/// 快捷栏按钮：符号/图标 + 无障碍标签与提示，触摸时保持输入焦点与软键盘。
+fn quick_bar_button(
+    id: usize,
+    glyph: QuickGlyph,
+    label: String,
+    selected: bool,
+    disabled: bool,
+    editor: &Entity<Editor>,
+    op: MobileOp,
+) -> AnyElement {
+    let button = match glyph {
+        QuickGlyph::Text(text) => Button::new(("mobile-quick-button", id)).label(text),
+        QuickGlyph::Icon(icon) => Button::new(("mobile-quick-button", id)).icon(icon),
+    };
+    button
+        .aria_label(label.clone())
+        .tooltip(label)
+        .ghost()
+        .selected(selected)
+        .disabled(disabled)
+        .keep_soft_keyboard()
+        .on_click(mobile_quick_action_click(editor.clone(), op))
+        .into_any_element()
+}
+
 /// 底部安全区高度：键盘展开时系统 `content_rect` 可能已经扣掉键盘高度，
 /// 再减一次键盘高度避免底部状态栏/弹层被重复垫高出一大片空白。
 pub(super) fn bottom_safe_area(window: &Window) -> Pixels {
@@ -69,20 +151,20 @@ fn op_open_menu_sheet(editor: &mut Editor, _window: &mut Window, cx: &mut Contex
     editor.open_mobile_sheet(MobileSheetKind::Menu, cx);
 }
 
-fn op_open_format_sheet(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Editor>) {
-    editor.open_mobile_sheet(MobileSheetKind::Format, cx);
+fn op_open_format_sheet(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    open_mobile_category(editor, MobileSheetKind::Format, window, cx);
 }
 
-fn op_open_insert_sheet(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Editor>) {
-    editor.open_mobile_sheet(MobileSheetKind::Insert, cx);
+fn op_open_insert_sheet(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    open_mobile_category(editor, MobileSheetKind::Insert, window, cx);
 }
 
-fn op_open_paragraph_sheet(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Editor>) {
-    editor.open_mobile_sheet(MobileSheetKind::Paragraph, cx);
+fn op_open_paragraph_sheet(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    open_mobile_category(editor, MobileSheetKind::Paragraph, window, cx);
 }
 
-fn op_open_view_sheet(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Editor>) {
-    editor.open_mobile_sheet(MobileSheetKind::View, cx);
+fn op_open_view_sheet(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    open_mobile_category(editor, MobileSheetKind::View, window, cx);
 }
 
 fn op_undo(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Editor>) {
@@ -350,19 +432,21 @@ fn push_owned_menu_sheet_items(
 }
 
 impl Editor {
-    /// 关闭移动端底部弹层，返回是否确实关闭了一个弹层。
+    /// 关闭移动端底部弹层/快捷栏，返回是否确实关闭了一个可见浮层。
     pub(super) fn dismiss_mobile_overlays(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.mobile_sheet.take().is_some() {
+        let had_sheet = self.mobile_sheet.take().is_some();
+        let had_quick_bar = self.mobile_quick_bar.take().is_some();
+        let closed_visible_overlay = had_sheet || had_quick_bar;
+        if closed_visible_overlay {
             cx.notify();
-            true
-        } else {
-            false
         }
+        closed_visible_overlay
     }
 
     /// 打开指定底部弹层（已打开其它弹层时直接切换）。
     fn open_mobile_sheet(&mut self, kind: MobileSheetKind, cx: &mut Context<Self>) {
-        if self.mobile_sheet != Some(kind) {
+        let had_quick_bar = self.mobile_quick_bar.take().is_some();
+        if self.mobile_sheet != Some(kind) || had_quick_bar {
             self.mobile_sheet = Some(kind);
             cx.notify();
         }
@@ -419,7 +503,9 @@ impl Editor {
                 Button::new("mobile-undo-button")
                     .icon(IconName::Undo2)
                     .aria_label(i18n.t("keys_undo", &[]))
+                    .tooltip(i18n.t("keys_undo", &[]))
                     .ghost()
+                    .keep_soft_keyboard()
                     .disabled(!can_undo)
                     .on_click(mobile_action_click(editor.clone(), op_undo)),
             )
@@ -427,7 +513,9 @@ impl Editor {
                 Button::new("mobile-redo-button")
                     .icon(IconName::Redo2)
                     .aria_label(i18n.t("keys_redo", &[]))
+                    .tooltip(i18n.t("keys_redo", &[]))
                     .ghost()
+                    .keep_soft_keyboard()
                     .disabled(!can_redo)
                     .on_click(mobile_action_click(editor.clone(), op_redo)),
             )
@@ -435,26 +523,54 @@ impl Editor {
                 Button::new("mobile-save-button")
                     .icon(IconName::Check)
                     .aria_label(i18n.t("menu_file_save", &[]))
+                    .tooltip(i18n.t("menu_file_save", &[]))
                     .ghost()
+                    .keep_soft_keyboard()
                     .on_click(mobile_action_click(editor.clone(), op_save)),
             )
             .into_any_element()
     }
 
-    /// 渲染 Android 底部工具条：菜单入口 + 格式/插入/段落/查找/视图。
+    /// 渲染 Android 底部工具条：菜单入口 + 格式/插入/段落/查找/视图图标按钮。
+    ///
+    /// 按钮只用图标（文字放进无障碍标签与提示），避免中文标签在窄屏占宽度；
+    /// 所有按钮带 `keep_soft_keyboard()`，点按时保持输入焦点与软键盘。
     pub(super) fn render_mobile_bottom_toolbar(
         &self,
         theme: &Theme,
         i18n: &I18nSnapshot,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let editor = cx.entity();
-        let entries: [(String, MobileOp); 5] = [
-            (i18n.t("mobile_format_title", &[]), op_open_format_sheet),
-            (i18n.t("context_insert", &[]), op_open_insert_sheet),
-            (i18n.t("context_paragraph", &[]), op_open_paragraph_sheet),
-            (i18n.t("find_label", &[]), op_find),
-            (i18n.t("mobile_view_title", &[]), op_open_view_sheet),
+        let keyboard_open = soft_keyboard_visible(window);
+        let active_quick_kind = self.mobile_quick_bar.unwrap_or(MobileSheetKind::Format);
+        let entries: [(IconName, String, MobileOp, Option<MobileSheetKind>); 5] = [
+            (
+                IconName::Palette,
+                i18n.t("mobile_format_title", &[]),
+                op_open_format_sheet,
+                Some(MobileSheetKind::Format),
+            ),
+            (
+                IconName::Plus,
+                i18n.t("context_insert", &[]),
+                op_open_insert_sheet,
+                Some(MobileSheetKind::Insert),
+            ),
+            (
+                IconName::ALargeSmall,
+                i18n.t("context_paragraph", &[]),
+                op_open_paragraph_sheet,
+                Some(MobileSheetKind::Paragraph),
+            ),
+            (IconName::Search, i18n.t("find_label", &[]), op_find, None),
+            (
+                IconName::LayoutDashboard,
+                i18n.t("mobile_view_title", &[]),
+                op_open_view_sheet,
+                Some(MobileSheetKind::View),
+            ),
         ];
         let mut bar = h_flex()
             .id("mobile-bottom-toolbar")
@@ -471,22 +587,298 @@ impl Editor {
         // 应用菜单（文件/语言/主题/帮助）入口：顶栏留给标题与撤销/重做/保存，
         // 菜单按钮放底部工具条左端，图标按钮在移动端自动撑到 44pt 命中区。
         if has_mobile_menus(cx) {
+            let label = i18n.t("mobile_menu_title", &[]);
             bar = bar.child(
                 Button::new("mobile-menu-button")
                     .icon(IconName::Menu)
-                    .aria_label(i18n.t("mobile_menu_title", &[]))
+                    .aria_label(label.clone())
+                    .tooltip(label)
                     .ghost()
+                    .keep_soft_keyboard()
                     .on_click(mobile_action_click(editor.clone(), op_open_menu_sheet)),
             );
         }
-        bar.children(entries.into_iter().enumerate().map(|(index, (label, op))| {
-            Button::new(("mobile-toolbar-button", index))
-                .label(label)
-                .ghost()
-                .on_click(mobile_action_click(editor.clone(), op))
-                .into_any_element()
-        }))
+        bar.children(entries.into_iter().enumerate().map(
+            |(index, (icon, label, op, quick_kind))| {
+                let selected =
+                    keyboard_open && quick_kind.is_some_and(|kind| kind == active_quick_kind);
+                Button::new(("mobile-toolbar-button", index))
+                    .icon(icon)
+                    .aria_label(label.clone())
+                    .tooltip(label)
+                    .ghost()
+                    .selected(selected)
+                    .keep_soft_keyboard()
+                    .on_click(mobile_action_click(editor.clone(), op))
+                    .into_any_element()
+            },
+        ))
         .into_any_element()
+    }
+
+    /// 渲染软键盘展开时位于底部工具条上方的横向快捷栏（类似 WPS 的图标工具行）。
+    ///
+    /// 只在键盘可见且未打开底部弹层时显示；内容随底部工具条选中的分类切换，
+    /// 默认展示行内格式。所有按钮都带 `keep_soft_keyboard()`，点按不会收起输入法。
+    pub(super) fn render_mobile_quick_bar(
+        &self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.mobile_sheet.is_some() || !soft_keyboard_visible(window) {
+            return None;
+        }
+        let kind = match self.mobile_quick_bar.unwrap_or(MobileSheetKind::Format) {
+            MobileSheetKind::Menu => MobileSheetKind::Format,
+            other => other,
+        };
+        let editor = cx.entity();
+        let items = self.mobile_quick_bar_items(kind, &editor, i18n, cx);
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id("mobile-quick-bar")
+                .w_full()
+                // `overflow_x_scrollbar()` 的包装器默认 `size_full()`：不给显式高度
+                // 会撑满整列，把底部工具条与状态栏挤出视口。
+                .h(px(48.0))
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .bg(theme.status_bar)
+                .border_t_1()
+                .border_color(theme.border)
+                .overflow_x_scrollbar()
+                .children(items)
+                .into_any_element(),
+        )
+    }
+
+    /// 按分类组装快捷栏图标按钮。
+    fn mobile_quick_bar_items(
+        &self,
+        kind: MobileSheetKind,
+        editor: &Entity<Editor>,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        match kind {
+            MobileSheetKind::Format => {
+                let format_kind = self.focused_format_kind(cx);
+                let has_focused_block = format_kind.is_some();
+                let can_format = format_kind.is_some_and(|kind| !kind.is_separator());
+                vec![
+                    quick_bar_button(
+                        0,
+                        QuickGlyph::Text("B"),
+                        i18n.t("keys_bold_selection", &[]),
+                        false,
+                        !can_format,
+                        editor,
+                        op_format_bold,
+                    ),
+                    quick_bar_button(
+                        1,
+                        QuickGlyph::Text("I"),
+                        i18n.t("keys_italic_selection", &[]),
+                        false,
+                        !can_format,
+                        editor,
+                        op_format_italic,
+                    ),
+                    quick_bar_button(
+                        2,
+                        QuickGlyph::Text("U"),
+                        i18n.t("keys_underline_selection", &[]),
+                        false,
+                        !can_format,
+                        editor,
+                        op_format_underline,
+                    ),
+                    quick_bar_button(
+                        3,
+                        QuickGlyph::Text("</>"),
+                        i18n.t("keys_code_selection", &[]),
+                        false,
+                        !can_format,
+                        editor,
+                        op_format_code,
+                    ),
+                    quick_bar_button(
+                        4,
+                        QuickGlyph::Icon(IconName::ExternalLink),
+                        i18n.t("keys_insert_link", &[]),
+                        false,
+                        !has_focused_block,
+                        editor,
+                        op_insert_link,
+                    ),
+                ]
+            }
+            MobileSheetKind::Insert => {
+                let entries: [(QuickGlyph, String, MobileOp); 13] = [
+                    (
+                        QuickGlyph::Text("▣"),
+                        i18n.t("insert_image", &[]),
+                        op_insert_image,
+                    ),
+                    (
+                        QuickGlyph::Icon(IconName::ExternalLink),
+                        i18n.t("insert_link", &[]),
+                        op_insert_link,
+                    ),
+                    (
+                        QuickGlyph::Text("▦"),
+                        i18n.t("context_table", &[]),
+                        op_insert_table,
+                    ),
+                    (
+                        QuickGlyph::Text("{ }"),
+                        i18n.t("insert_code_block", &[]),
+                        op_insert_code_block,
+                    ),
+                    (
+                        QuickGlyph::Text("∑"),
+                        i18n.t("insert_math", &[]),
+                        op_insert_math_block,
+                    ),
+                    (
+                        QuickGlyph::Text("◈"),
+                        i18n.t("insert_mermaid", &[]),
+                        op_insert_mermaid,
+                    ),
+                    (
+                        QuickGlyph::Text("—"),
+                        i18n.t("insert_separator", &[]),
+                        op_insert_separator,
+                    ),
+                    (
+                        QuickGlyph::Text("¶↑"),
+                        i18n.t("insert_paragraph_above", &[]),
+                        op_insert_paragraph_above,
+                    ),
+                    (
+                        QuickGlyph::Text("¶↓"),
+                        i18n.t("insert_paragraph_below", &[]),
+                        op_insert_paragraph_below,
+                    ),
+                    (
+                        QuickGlyph::Text(">"),
+                        i18n.t("insert_quote", &[]),
+                        op_insert_quote,
+                    ),
+                    (
+                        QuickGlyph::Text("•"),
+                        i18n.t("insert_bulleted_list", &[]),
+                        op_insert_bulleted_list,
+                    ),
+                    (
+                        QuickGlyph::Text("1."),
+                        i18n.t("insert_numbered_list", &[]),
+                        op_insert_numbered_list,
+                    ),
+                    (
+                        QuickGlyph::Text("☑"),
+                        i18n.t("insert_task_list", &[]),
+                        op_insert_task_list,
+                    ),
+                ];
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (glyph, label, op))| {
+                        quick_bar_button(index, glyph, label, false, false, editor, op)
+                    })
+                    .collect()
+            }
+            MobileSheetKind::Paragraph => {
+                let block_kind = self.focused_format_kind(cx);
+                let can_convert = block_kind.as_ref().is_some_and(can_convert_paragraph_kind);
+                let mut items = Vec::with_capacity(7);
+                for level in 1u8..=6 {
+                    let selected = block_kind == Some(BlockKind::Heading { level });
+                    let label = i18n.t(&format!("context_heading_{level}"), &[]);
+                    let glyph = match level {
+                        1 => "H1",
+                        2 => "H2",
+                        3 => "H3",
+                        4 => "H4",
+                        5 => "H5",
+                        _ => "H6",
+                    };
+                    items.push(quick_bar_button(
+                        level as usize - 1,
+                        QuickGlyph::Text(glyph),
+                        label,
+                        selected,
+                        !can_convert,
+                        editor,
+                        op_convert_heading(level),
+                    ));
+                }
+                items.push(quick_bar_button(
+                    6,
+                    QuickGlyph::Text("¶"),
+                    i18n.t("context_paragraph", &[]),
+                    block_kind == Some(BlockKind::Paragraph),
+                    !can_convert,
+                    editor,
+                    op_convert_paragraph,
+                ));
+                items
+            }
+            MobileSheetKind::View => {
+                let mode_label = match self.view_mode {
+                    super::ViewMode::Source => i18n.t("status_mode_rendered", &[]),
+                    super::ViewMode::Rendered => i18n.t("status_mode_source", &[]),
+                };
+                vec![
+                    quick_bar_button(
+                        0,
+                        QuickGlyph::Icon(IconName::Replace),
+                        mode_label,
+                        false,
+                        false,
+                        editor,
+                        op_toggle_view,
+                    ),
+                    quick_bar_button(
+                        1,
+                        QuickGlyph::Icon(IconName::Search),
+                        i18n.t("keys_find_in_document", &[]),
+                        false,
+                        false,
+                        editor,
+                        op_find,
+                    ),
+                    quick_bar_button(
+                        2,
+                        QuickGlyph::Icon(IconName::FolderOpen),
+                        i18n.t("status_files", &[]),
+                        self.workspace.is_open,
+                        false,
+                        editor,
+                        op_toggle_workspace,
+                    ),
+                    quick_bar_button(
+                        3,
+                        QuickGlyph::Icon(IconName::PanelLeft),
+                        i18n.t("status_outline", &[]),
+                        self.workspace.outline_panel_open,
+                        false,
+                        editor,
+                        op_toggle_outline,
+                    ),
+                ]
+            }
+            MobileSheetKind::Menu => Vec::new(),
+        }
     }
 
     /// 渲染当前打开的移动端底部弹层（无弹层时返回 `None`）。

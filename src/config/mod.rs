@@ -18,9 +18,11 @@ pub(crate) use preferences::{
     import_language_config_and_select, import_theme_config_and_select,
     load_or_create_app_preferences, open_preferences_window, read_app_preferences,
 };
-// 启动时恢复上次打开文件只存在于桌面启动流程；Android 始终打开空白文档。
+// 最近文件恢复在桌面与 Android 启动流程都用：桌面按启动偏好决定，
+// Android 始终优先恢复上次文档。
 #[cfg(not(target_os = "android"))]
-pub(crate) use preferences::{StartupOpenPreference, first_existing_recent_markdown_file};
+pub(crate) use preferences::StartupOpenPreference;
+pub(crate) use preferences::first_existing_recent_markdown_file;
 
 /// 最近文件历史保留上限：菜单逐条列出，数量过多既占空间又难查找。
 pub(crate) const RECENT_LIMIT: usize = 10;

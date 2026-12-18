@@ -6,6 +6,7 @@
 
 ## 1. 修复记录
 
+- **已完成** Android 真机三项反馈修复（工具条交互 / 保存 / 重启恢复）：rgpui feat/1.9.0 `ae8037ff` 新增 `InteractiveElement::keep_soft_keyboard()` 与 `SavePath::with_target()/target()`；rumark 侧修复 `scrollbar_geometry` 在极小视口 `clamp(28.0, 20.0)` 的 panic（含回归单测），底部工具条改为图标按钮并新增键盘展开时位于其上方的横向图标快捷栏（格式/插入/段落/视图分类切换，符号代替文字，点击保持输入焦点与键盘），另存结果带回 SAF URI 并以 `<uuid>.uri` 侧车持久化，二次保存直接写回原 URI 并同步私有副本，`src/lib.rs` 启动优先恢复最近文档且保存成功立即落盘最近文件，另存对话框挂起期间防重复弹框并配对 `end_busy`。真机 `ce091719f04ed022047e` 验收：键盘展开点「插入」不再退出、快捷栏切为插入符号且键盘保持、二次保存不再弹 SAF 且原文件被覆盖、杀进程重启恢复标题与内容且无白屏；已知边界：连续快速点两处正文时框架的 `keyboard_height` 会短暂归零，快捷栏可能暂时隐藏，重新聚焦/键盘高度恢复后重现。验证：fmt、桌面 clippy 0 warning、`cargo test` 1093 通过、`--no-default-features` check、wasm clippy、`cargo ndk check --lib`、release APK 安装与真机截图。
 - **已完成** 性能 backlog 收尾：① 保存写盘、HTML / PDF / DOCX 导出渲染与写盘、复制 HTML 全部移到后台执行，期间右上角显示进度提示（「正在保存…」/「正在导出…」），保存中防重复保存，写盘期间再编辑保留脏标记，待保存关闭与拖放替换的竞态照旧处理；② 粘贴图片、拖入图片的编码 / 落盘 / Markdown 生成，以及图片右键「内嵌为 base64」「还原为文件」都在后台完成（`ImagePasteBehavior::None` 的本地图原地引用仍保持早退，不复制不改名）；③ 启动与命令行 / 最近文件打开改为先出窗显示加载态，后台读盘后再载入，失败保留空文档并弹窗说明，大文档继续走分批载入；④ 最近文件历史改为内存即时更新 + 后台线程按 250ms 防抖合并写盘，移除 / 清空立即落盘，退出前 `flush_recent_files` 兜底。附带：Word 12 核对 `render-sample.docx` 样张——标题 1–6 均被识别（字号 20/17/15/13.5/12/11、粗体、OutlineLevel 1–6）、`Code Block`×138、`Quote`×30、7 张表边框启用（单线）且表头底纹 EDEDED、单元格上下 4pt / 左右 6pt 内边距、无目录，全部符合预期。验证：fmt、桌面 clippy、`cargo test -p rumark` 1092 通过、`--no-default-features` check 全绿。
 - **已完成** Android 移动端适配（真机验证）：平台基线（安全区、自绘顶栏、系统栏配色、私有目录、SAF 保存提交、启动不弹键盘）之上，新增 `src/editor/mobile.rs`：Android 走 `AppBar` 顶栏（文档标题 + 撤销/重做/保存）、底部工具条（菜单 + 格式/插入/段落/查找/视图）与 `BottomSheet` 弹层（应用菜单从 `cx.get_menus()` 扁平化，行内格式/插入/段落/视图复用既有 `on_*` 处理器），窄屏侧栏改覆盖层；`rumark_window_options` 在 Android 不注入 `TitleBar`。输入链：`Block::replace_text_in_range` 把 IME 提交的 `"\n"` 转发 `on_newline`（`newline_dispatch_active` 防重入），把 Java 桥在块首退格时改发的 `\u{0008}` 哨兵转发 `on_delete_back`（原生 `deleteSurroundingText` 在偏移 0 算出的删除范围为空，框架不会回调输入处理器）；`RgpuiInputConnection` 在选区 0..0 且非组合态时走哨兵。返回键：根容器 `track_focus(&root_focus)`，`DismissTransientUi` 关掉浮层才 `stop_propagation`，否则 `propagate` 交还框架 `back_key_action`。经验：rgpui 8fb0f937 起右键菜单全窗透明层带 `occlude`，菜单打开时点外部第一次只关菜单，`right_click_opens_exactly_one_context_menu` 已按新语义更新。真机联调补修（已推 rgpui feat/1.9.0）：触摸拖动滚动命中与增量（`cbd641f1`）、输入法 `sendKeyEvent` 只处理 ACTION_DOWN（`3382d62b`）、IME 拆块后帧渲染完补推快照（`68e93a58`）；`MobileMenus` 替代 `cx.get_menus()` 供菜单弹层读取；Java 桥块首判定改看 `marked` 区间为空；冷启动在 Android 聚焦 `root_focus` 让返回键动作可达。真机已验证：菜单弹层滚动、Gboard 提交/退格/回车/块首退格删空块、返回键关弹层→收键盘→退出、键盘避让不双重垫高。验证：fmt、桌面 clippy、`cargo test -p rumark` 1086 通过、`--no-default-features` check、wasm clippy、`cargo ndk check --lib` 全绿。
 - **已修复** 表格边框悬停抖动（issue #2）：悬停反馈不再改变表格布局，实机确认顶部 / 右侧 / 底部边框悬停稳定。
@@ -66,7 +67,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1092 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1093 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 git diff --check -- 'src/*.rs' 'AGENTS.md'    # 期望无输出
 ```

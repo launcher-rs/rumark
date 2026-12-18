@@ -14,16 +14,24 @@ use super::{BusyOperation, Editor};
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
 
+/// 另存结果：应记到编辑器上的本地路径，以及平台目标标识（Android SAF URI）。
+pub(super) struct SavedTarget {
+    pub(super) path: PathBuf,
+    pub(super) uri: Option<String>,
+}
+
 /// 把字节写入另存目标并在需要时提交（Android SAF 导出到用户选择的位置）。
 ///
 /// 普通平台按本地路径原子写盘；Android SAF 目标先写临时文件、留一份应用私有
-/// 副本再 `commit()` 导出（提交成功后框架会删除临时文件）。返回应记到编辑器上的路径。
+/// 副本再 `commit()` 导出（提交成功后框架会删除临时文件）。返回应记到编辑器上的
+/// 路径与 SAF URI（非 SAF 目标为 `None`）。
 pub(super) fn write_to_save_path(
     save_path: SavePath,
     contents: &[u8],
     default_extension: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<SavedTarget> {
     let needs_commit = save_path.needs_commit();
+    let target_uri = save_path.target().map(str::to_owned);
     let mut path = save_path.path().to_path_buf();
     // 需要提交的目标由框架按建议文件名建好临时路径，改名会让 commit 找不到文件。
     if !needs_commit && path.extension().is_none() {
@@ -32,18 +40,24 @@ pub(super) fn write_to_save_path(
     crate::atomic_file::write_bytes(&path, contents)
         .with_context(|| format!("failed to write '{}'", path.display()))?;
     if !needs_commit {
-        return Ok(path);
+        return Ok(SavedTarget {
+            path,
+            uri: target_uri,
+        });
     }
-    // 提交前先留副本：commit 成功后会删除临时文件，副本用于保留标题与建议文件名。
+    // 提交前先留副本：commit 成功后会删除临时文件，副本用于保留标题、重启恢复
+    // 与建议文件名；同时记下 SAF URI，下次保存直接写回该位置。
     #[cfg(target_os = "android")]
-    let remembered = crate::android_paths::remember_saved_copy(&path);
+    let remembered = crate::android_paths::remember_saved_copy(&path, target_uri.as_deref());
     save_path
         .commit()
         .with_context(|| format!("failed to export '{}'", path.display()))?;
     #[cfg(target_os = "android")]
-    return Ok(remembered.unwrap_or(path));
-    #[cfg(not(target_os = "android"))]
-    Ok(path)
+    let path = remembered.unwrap_or(path);
+    Ok(SavedTarget {
+        path,
+        uri: target_uri,
+    })
 }
 
 /// 统计文本中指定标记的最长连续长度。
@@ -173,8 +187,14 @@ impl Editor {
         }
     }
 
-    /// 应用保存成功后的状态（路径、脏标记、标题刷新）。
-    pub(super) fn apply_successful_save(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// 应用保存成功后的状态（路径、SAF 目标、脏标记、标题刷新与最近文件记录）。
+    pub(super) fn apply_successful_save(
+        &mut self,
+        path: PathBuf,
+        uri: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_uri = uri;
         self.file_path = Some(path);
         self.document_dirty = false;
         self.pending_window_edited = false;
@@ -182,6 +202,13 @@ impl Editor {
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
         self.sync_workspace_after_document_path_change(cx);
+        // 保存成功也写入最近文件：Android 重启后据此恢复上次编辑的文档。
+        if let Some(path) = self.file_path.clone() {
+            crate::app_menu::record_recent_file_from_editor(&path, cx);
+            // Android 进程随时可能被系统回收：立即落盘最近文件，避免防抖窗口内丢失。
+            #[cfg(target_os = "android")]
+            crate::config::flush_recent_files();
+        }
         cx.notify();
     }
 
@@ -203,17 +230,64 @@ impl Editor {
         .detach();
     }
 
-    /// 保存到已有路径：序列化在 UI 线程完成，写盘交给后台线程，完成后回主线程应用状态。
+    /// 后台写盘完成后的统一收尾：清理进度、应用保存结果或提示失败。
     ///
     /// 写盘期间若又发生编辑，保留脏标记；此时即使有「保存后关闭」请求也先再存一次，
     /// 避免关闭时丢掉写盘期间的修改。
+    fn finish_background_save(
+        &mut self,
+        window: &mut Window,
+        saved_path: PathBuf,
+        saved_uri: Option<String>,
+        written_markdown: String,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_busy(BusyOperation::Saving, cx);
+        match result {
+            Ok(()) => {
+                let close_after_save = self.pending_close_after_save;
+                let replace_after_save = self.pending_drop_replace_after_save;
+                self.apply_successful_save(saved_path, saved_uri, cx);
+                // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
+                let changed_during_write = self.serialized_document_text(cx) != written_markdown;
+                if changed_during_write {
+                    self.document_dirty = true;
+                    self.pending_window_edited = true;
+                }
+                window.set_window_edited(false);
+                if replace_after_save {
+                    self.replace_after_successful_save(window, cx);
+                } else if close_after_save {
+                    if changed_during_write {
+                        // 写盘期间的修改还没落盘：排期再存一次，完成后再关闭。
+                        self.pending_save = true;
+                    } else {
+                        window.remove_window();
+                        crate::app_menu::resume_pending_application_quit(cx);
+                    }
+                }
+            }
+            Err(err) => {
+                if self.pending_close_after_save {
+                    self.discard_pending_close_after_save(cx);
+                }
+                if self.pending_drop_replace_after_save {
+                    self.abort_pending_drop_replace_after_save(cx);
+                }
+                Self::show_save_failed_prompt(window, err.to_string(), cx);
+            }
+        }
+    }
+
+    /// 保存到已有路径：序列化在 UI 线程完成，写盘交给后台线程，完成后回主线程应用状态。
     pub(super) fn save_to_existing_path_async(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_saving() {
+        if self.is_saving() || self.save_prompt_pending {
             return;
         }
         let Some(window_handle) = window.window_handle().downcast::<Self>() else {
@@ -223,48 +297,75 @@ impl Editor {
         let executor = cx.background_executor().clone();
         self.begin_busy(BusyOperation::Saving, cx);
         let save_path = path.clone();
+        let written = markdown.clone();
         cx.spawn(async move |_this, cx| {
             let write_text = markdown.clone();
             let write_path = save_path.clone();
             let result = executor
-                .spawn(async move { crate::atomic_file::write_text(&write_path, &write_text) })
+                .spawn(async move {
+                    crate::atomic_file::write_text(&write_path, &write_text)
+                        .map_err(anyhow::Error::from)
+                })
                 .await;
             let _ = window_handle.update(cx, move |this, window, cx| {
-                this.end_busy(BusyOperation::Saving, cx);
-                match result {
-                    Ok(_) => {
-                        let close_after_save = this.pending_close_after_save;
-                        let replace_after_save = this.pending_drop_replace_after_save;
-                        this.apply_successful_save(save_path.clone(), cx);
-                        // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
-                        let changed_during_write = this.serialized_document_text(cx) != markdown;
-                        if changed_during_write {
-                            this.document_dirty = true;
-                            this.pending_window_edited = true;
-                        }
-                        window.set_window_edited(false);
-                        if replace_after_save {
-                            this.replace_after_successful_save(window, cx);
-                        } else if close_after_save {
-                            if changed_during_write {
-                                // 写盘期间的修改还没落盘：排期再存一次，完成后再关闭。
-                                this.pending_save = true;
-                            } else {
-                                window.remove_window();
-                                crate::app_menu::resume_pending_application_quit(cx);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if this.pending_close_after_save {
-                            this.discard_pending_close_after_save(cx);
-                        }
-                        if this.pending_drop_replace_after_save {
-                            this.abort_pending_drop_replace_after_save(cx);
-                        }
-                        Self::show_save_failed_prompt(window, err.to_string(), cx);
-                    }
-                }
+                this.finish_background_save(window, save_path, None, written, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 保存到已记住的 Android SAF 目标：直接写回原 URI，不再弹系统另存对话框。
+    ///
+    /// 同时刷新应用私有副本，使标题、工作区与重启恢复始终拿到最新内容。
+    #[cfg(target_os = "android")]
+    pub(super) fn save_to_android_uri_async(
+        &mut self,
+        uri: String,
+        cached_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_saving() || self.save_prompt_pending {
+            return;
+        }
+        let Some(window_handle) = window.window_handle().downcast::<Self>() else {
+            return;
+        };
+        let markdown = self.serialized_document_text(cx);
+        let executor = cx.background_executor().clone();
+        self.begin_busy(BusyOperation::Saving, cx);
+        let written = markdown.clone();
+        let save_uri = uri.clone();
+        cx.spawn(async move |_this, cx| {
+            let write_text = markdown.clone();
+            let cached = cached_path.clone();
+            let target_uri = save_uri.clone();
+            let result = executor
+                .spawn(async move {
+                    // 先更新应用私有副本（供标题与重启恢复），再写回 SAF 目标。
+                    crate::atomic_file::write_text(&cached, &write_text).map_err(|err| {
+                        anyhow::anyhow!("failed to write '{}': {err}", cached.display())
+                    })?;
+                    let uri_path = PathBuf::from(&target_uri);
+                    let receiver = rgpui_android::document_picker::write_file(
+                        &uri_path,
+                        write_text.into_bytes(),
+                    );
+                    receiver
+                        .await
+                        .map_err(|err| anyhow::anyhow!("failed to write '{target_uri}': {err}"))?
+                        .map_err(|err| anyhow::anyhow!("failed to write '{target_uri}': {err}"))
+                })
+                .await;
+            let _ = window_handle.update(cx, move |this, window, cx| {
+                this.finish_background_save(
+                    window,
+                    cached_path,
+                    Some(save_uri),
+                    written,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -281,7 +382,7 @@ impl Editor {
         let markdown = self.serialized_document_text(cx);
         match crate::atomic_file::write_text(path, &markdown) {
             Ok(_) => {
-                self.apply_successful_save(path.to_path_buf(), cx);
+                self.apply_successful_save(path.to_path_buf(), None, cx);
                 window.set_window_edited(false);
                 true
             }
@@ -297,7 +398,12 @@ impl Editor {
     /// 不在弹框前序列化：对话框期间文档可能继续被编辑，写盘前重新取当前
     /// 文本才能避免「保存旧内容却清掉脏标记」的静默丢数据。
     fn save_document_via_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_saving() || self.save_prompt_pending {
+            return;
+        }
         let (default_dir, suggested_name) = self.save_dialog_defaults();
+        // 标记另存对话框挂起：期间再触发保存（快捷键/按钮）不再重复弹框。
+        self.save_prompt_pending = true;
         let prompt = cx.prompt_for_new_path(&default_dir, suggested_name.as_deref());
         let weak_editor = cx.entity().downgrade();
         let weak_editor_for_cancel = weak_editor.clone();
@@ -310,17 +416,23 @@ impl Editor {
             let save_path = match prompt.await {
                 Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => {
-                    if should_close_after_save {
-                        let _ = weak_editor_for_cancel
-                            .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
-                    }
+                    let _ = weak_editor_for_cancel.update(cx, |this, cx| {
+                        this.save_prompt_pending = false;
+                        if should_close_after_save {
+                            this.discard_pending_close_after_save(cx);
+                        }
+                        cx.notify();
+                    });
                     return;
                 }
                 Ok(Err(err)) => {
-                    if should_close_after_save {
-                        let _ = weak_editor_for_error
-                            .update(cx, |this, cx| this.discard_pending_close_after_save(cx));
-                    }
+                    let _ = weak_editor_for_error.update(cx, |this, cx| {
+                        this.save_prompt_pending = false;
+                        if should_close_after_save {
+                            this.discard_pending_close_after_save(cx);
+                        }
+                        cx.notify();
+                    });
                     show_save_error(window_handle, err.to_string(), cx).await;
                     return;
                 }
@@ -338,14 +450,16 @@ impl Editor {
             let result = cx.background_executor().clone().spawn(async move {
                 write_to_save_path(save_path, write_markdown.as_bytes(), "md")
             });
-            let saved_path = match result.await {
-                Ok(path) => path,
+            let saved = match result.await {
+                Ok(saved) => saved,
                 Err(err) => {
                     let _ = weak_editor_for_write_error.update(cx, |this, cx| {
+                        this.save_prompt_pending = false;
                         this.end_busy(BusyOperation::Saving, cx);
                         if should_close_after_save {
                             this.discard_pending_close_after_save(cx);
                         }
+                        cx.notify();
                     });
                     show_save_error(window_handle, err.to_string(), cx).await;
                     return;
@@ -354,13 +468,15 @@ impl Editor {
 
             let written = markdown.clone();
             let _ = weak_editor.update(cx, move |this, cx| {
+                this.save_prompt_pending = false;
                 this.end_busy(BusyOperation::Saving, cx);
-                this.apply_successful_save(saved_path, cx);
+                this.apply_successful_save(saved.path, saved.uri, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 if this.serialized_document_text(cx) != written {
                     this.document_dirty = true;
                     this.pending_window_edited = true;
                 }
+                cx.notify();
             });
             let _ = cx.update_window(
                 window_handle,
@@ -382,11 +498,22 @@ impl Editor {
             return;
         }
         if let Some(path) = self.file_path.clone() {
-            // Android 的 SAF 导入/保存副本只是应用私有副本：另存为让用户重新选择导出位置。
             #[cfg(target_os = "android")]
-            if crate::android_paths::is_private_path(&path) {
-                self.save_document_via_prompt(window, cx);
-                return;
+            {
+                // 已记住 SAF 目标：直接覆盖写回原文档，不再弹系统另存对话框。
+                if let Some(uri) = self
+                    .document_uri
+                    .clone()
+                    .filter(|uri| uri.starts_with("content://"))
+                {
+                    self.save_to_android_uri_async(uri, path, window, cx);
+                    return;
+                }
+                // 没有 SAF 目标的私有副本（旧数据/内部导入）：另存为让用户选择导出位置。
+                if crate::android_paths::is_private_path(&path) {
+                    self.save_document_via_prompt(window, cx);
+                    return;
+                }
             }
             // 写盘在后台线程完成；成功后按 pending_close_after_save 关闭窗口。
             self.save_to_existing_path_async(path, window, cx);

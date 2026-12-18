@@ -92,6 +92,18 @@ fn scrollbar_geometry_and_inverse_mapping_stay_aligned() {
 }
 
 #[test]
+fn scrollbar_geometry_handles_tiny_viewport_without_panicking() {
+    // 首帧/键盘过渡时视口高度可能只有下限 1px：track_height 小于 28px 的滑块下限，
+    // clamp 的 min 不能大于 max，否则会 panic。
+    for viewport_height in [0.0, 1.0, 20.0, 27.9] {
+        let geometry = Editor::scrollbar_geometry(viewport_height, 120.0, 10.0);
+        assert!(geometry.track_height >= 20.0);
+        assert!(geometry.thumb_height <= geometry.track_height);
+        assert!(geometry.thumb_height > 0.0);
+    }
+}
+
+#[test]
 fn scrollbar_offset_mapping_clamps_to_track_bounds() {
     let geometry = Editor::scrollbar_geometry(300.0, 450.0, 0.0);
     assert_eq!(

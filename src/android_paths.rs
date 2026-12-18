@@ -59,15 +59,38 @@ pub(crate) fn is_private_path(path: &Path) -> bool {
         .any(|root| path.starts_with(root))
 }
 
-/// 把已写入的 SAF 临时文件复制到应用缓存，返回副本路径。
+/// 保存副本根目录：放在应用私有 `files` 目录下，避免系统清理缓存时把
+/// 用户刚保存的文档副本（重启恢复与最近文件列表的落点）一并删掉。
+fn saved_root() -> Option<PathBuf> {
+    Some(config_root()?.join("saved"))
+}
+
+/// 把已写入的 SAF 临时文件复制到应用私有目录，返回副本路径。
 ///
 /// 框架在 `SavePath::commit()` 成功后会删除临时文件；副本让文档标题、
-/// 工作区路径与再次「另存为」的建议文件名在导出后仍然可用。
-pub(crate) fn remember_saved_copy(source: &Path) -> Option<PathBuf> {
+/// 工作区路径与再次「另存为」的建议文件名在导出后仍然可用，同时作为
+/// 重启恢复的本地内容。若目标来自 SAF（`uri` 为 `Some`），在同级写一份
+/// `<uuid>.uri` 侧车文件记录目标 URI，恢复后再次保存可直接写回原位置。
+pub(crate) fn remember_saved_copy(source: &Path, uri: Option<&str>) -> Option<PathBuf> {
     let file_name = source.file_name()?;
-    let root = cache_root()?.join("saved");
-    let dir = root.join(uuid::Uuid::new_v4().to_string());
+    let id = uuid::Uuid::new_v4().to_string();
+    let root = saved_root()?;
+    let dir = root.join(&id);
     let target = dir.join(file_name);
     crate::atomic_file::copy_file(source, &target).ok()?;
+    if let Some(uri) = uri.filter(|uri| !uri.trim().is_empty()) {
+        let sidecar = root.join(format!("{id}.uri"));
+        let _ = crate::atomic_file::write_text(&sidecar, uri.trim());
+    }
     Some(target)
+}
+
+/// 读取保存副本记录的 SAF 目标 URI（无侧车或内容为空时返回 `None`）。
+pub(crate) fn saved_uri_for_path(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let id = dir.file_name()?.to_string_lossy();
+    let sidecar = saved_root()?.join(format!("{id}.uri"));
+    let text = std::fs::read_to_string(sidecar).ok()?;
+    let uri = text.trim();
+    (!uri.is_empty()).then(|| uri.to_string())
 }

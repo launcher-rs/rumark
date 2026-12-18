@@ -2,7 +2,7 @@
 //!
 //! 桌面入口在 `main.rs`（bin），Android NativeActivity 需要 `cdylib` 导出 `android_main`。
 //! 本文件只在 Android 目标编译：复用与桌面相同的模块集合和初始化顺序，
-//! 只是把「从命令行参数选文件」换成「打开一个空文档窗口」。
+//! 只是把「从命令行参数选文件」换成「恢复上次最近文档（没有则打开空文档）」。
 //!
 //! 生成方式：`rgpui android init --fix-cargo` 已为 Cargo.toml 补好 `[lib] cdylib`
 //! 与 Android 目标依赖；本文件是 docs/mobile/android-guide.md「已有项目接入」的落地示例。
@@ -26,7 +26,7 @@ mod text_offsets;
 mod theme;
 mod update;
 
-use app_menu::{init as init_app_menu, open_editor_window};
+use app_menu::{init as init_app_menu, open_editor_window, open_editor_window_loading};
 use components::init_with_keybindings as init_editor;
 
 /// Android NativeActivity 入口：初始化平台后复用桌面的全局注册与首窗口。
@@ -65,7 +65,15 @@ fn android_main(app: android_activity::AndroidApp) {
         rgpui::tree::init(cx);
         init_app_menu(cx);
 
-        // Android 没有命令行参数：直接打开空文档（后续可接 SAF 打开 .md）。
-        open_editor_window(cx, String::new(), None);
+        // Android 没有命令行参数：优先恢复上次编辑/保存的最近文档；
+        // 首次启动或上次文件已不存在时打开空文档。
+        if let Some(path) = config::first_existing_recent_markdown_file() {
+            open_editor_window_loading(cx, path);
+        } else {
+            open_editor_window(cx, String::new(), None);
+        }
     });
+
+    // 最近文件写入按防抖合并到后台：进程退出前把仍在防抖窗口内的记录落盘。
+    config::flush_recent_files();
 }

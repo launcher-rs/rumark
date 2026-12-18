@@ -315,7 +315,19 @@ impl Editor {
         self.document_loading = false;
         self.stable_snapshot_stale = was_deferred_load;
         self.last_document_edit = was_deferred_load.then(Instant::now);
+        // Android：保存副本旁边可能记录了原 SAF 目标 URI，载入时恢复它，
+        // 这样重启后再次保存仍直接写回用户此前选择的位置。
+        #[cfg(target_os = "android")]
+        let restored_uri = file_path
+            .as_deref()
+            .and_then(crate::android_paths::saved_uri_for_path);
         self.file_path = file_path;
+        #[cfg(target_os = "android")]
+        {
+            self.document_uri = restored_uri;
+        }
+        self.mobile_sheet = None;
+        self.mobile_quick_bar = None;
         self.view_mode = ViewMode::Rendered;
         self.document.replace_roots(roots, cx);
         self.table_cells.clear();
@@ -344,8 +356,15 @@ impl Editor {
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;
         self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-        self.pending_focus = self.first_focusable_entity_id(cx);
-        self.active_entity_id = self.pending_focus;
+        // Android 载入文档时不自动聚焦首块：避免启动恢复时系统软键盘立刻弹出
+        // 盖住内容；用户点按正文后再进入编辑态。
+        if cfg!(target_os = "android") {
+            self.pending_focus = None;
+            self.active_entity_id = None;
+        } else {
+            self.pending_focus = self.first_focusable_entity_id(cx);
+            self.active_entity_id = self.pending_focus;
+        }
 
         self.undo_history.clear();
         self.redo_history.clear();
@@ -521,8 +540,8 @@ impl Editor {
             let written = cx.background_executor().clone().spawn(async move {
                 super::persistence::write_to_save_path(save_path, write_markdown.as_bytes(), "md")
             });
-            let saved_path = match written.await {
-                Ok(path) => path,
+            let saved = match written.await {
+                Ok(saved) => saved,
                 Err(err) => {
                     let _ = weak_editor_for_write_error.update(cx, |this, cx| {
                         this.end_busy(BusyOperation::Saving, cx);
@@ -536,7 +555,7 @@ impl Editor {
             let prompted_path = drop_path.clone();
             let replace_result = weak_editor.update(cx, move |this, cx| {
                 this.end_busy(BusyOperation::Saving, cx);
-                this.apply_successful_save(saved_path, cx);
+                this.apply_successful_save(saved.path, saved.uri, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 // 用内容指纹判断：无改动时命中派生缓存，切换视图模式也不会误判。
                 if this.derived_document(cx).fingerprint() != written_fingerprint {
