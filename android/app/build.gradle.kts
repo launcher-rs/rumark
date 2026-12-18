@@ -56,7 +56,8 @@ android {
 
     sourceSets {
         getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs")
+            // cargo-ndk 输出的 .so 也统一放在仓库根 target/android 下。
+            jniLibs.srcDirs("../../target/android/jniLibs")
         }
     }
 }
