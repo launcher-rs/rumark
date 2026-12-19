@@ -14,7 +14,8 @@
 - 校验顺序：`cargo fmt --check` → `cargo clippy -p rumark --all-targets` → `cargo test -p rumark`
 - 推送前必须先执行 `cargo fmt --check` 和 `cargo clippy -p rumark --all-targets`；有格式错误、编译错误或 Clippy 警告时先修复，再推送。
 - 手动渲染回归：用 `docs/render-sample.md` 打开验证（覆盖 CommonMark + GFM 扩展、嵌套、边界用例）
-- Web 构建：日常开发在仓库根 `trunk build --no-default-features`（dev profile，快）；发布 `trunk build --release --cargo-profile size --no-default-features`（fat LTO + wasm-opt -Oz，约 20 分钟，产物最小）。`index.html` 的 `<link data-trunk>` 必须保留 `data-wasm-opt="z" data-wasm-opt-params="--all-features"`：trunk 0.22 自带的 wasm-opt 调用默认不带 feature flags，而 Rust std 的 `memory.copy` 需要 `--all-features` 才能通过校验，缺了会构建失败。不要把它改回 `data-wasm-opt="0"`（体积翻倍）或删掉 params（构建失败）。
+- Web 构建：日常开发在仓库根 `trunk build --no-default-features`（dev profile，快）；发布 `trunk build --release --cargo-profile size --no-default-features`（fat LTO + wasm-opt -Oz，约 20 分钟，产物最小）。也可用统一 CLI：`rgpui web doctor` / `rgpui web build --release --profile size`，参数会映射到 trunk。`index.html` 的 `<link data-trunk>` 必须保留 `data-wasm-opt="z" data-wasm-opt-params="--all-features"`：trunk 0.22 自带的 wasm-opt 调用默认不带 feature flags，而 Rust std 的 `memory.copy` 需要 `--all-features` 才能通过校验，缺了会构建失败。不要把它改回 `data-wasm-opt="0"`（体积翻倍）或删掉 params（构建失败）。
+- `[lib].name = "rumark_lib"` 不能改回与 bin 同名的 `rumark`：trunk 按 target.name 选 wasm artifact，同名会报 `found more than one target artifact`。改名时须同步 `AndroidManifest.xml` 的 `android.app.lib_name` 与 `RgpuiInputActivity.java` 的 `System.loadLibrary`；CLI 的 Android 构建按 `[lib].name` 定位 `librumark_lib.so`。
 - 待办与进度交接：`docs/TODO.md`（未提交状态、待决事项、待办任务、验证基线、已知陷阱）
 
 ## 依赖与 Feature 约定

@@ -10,6 +10,7 @@
 
 ### 新增
 
+- Windows / Android / Web 三端构建统一走 `rgpui` CLI：新增 `rgpui web doctor/build/run`；Windows 与 Android 支持任意 Cargo profile（发布包可用 `--profile size`）。库名改为 `rumark_lib` 以兼容 trunk，Android 加载路径同步更新，真机与三端构建均已验证。
 - Android launcher 图标改为 rumark 品牌铅笔图标（取自 `assets/rumark.svg`），不再使用 rgpui 默认菱形。
 - Android 软键盘展开时，底部工具条上方会自动出现一条横向图标快捷栏（格式 / 插入 / 段落 / 视图，用符号与图标代替文字）；点按工具条或快捷栏不再收起输入法，可边输入边连续套用格式。
 - Android 重启后自动恢复上次编辑或保存的文档；最近文件记录会在保存成功时立即落盘，避免进程被系统回收时丢失。

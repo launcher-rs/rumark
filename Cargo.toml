@@ -180,7 +180,8 @@ rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "f
 rgpui-macros = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
 
 [lib]
-name = "rumark"
+# 与 bin 同名会让 trunk 无法区分 wasm 产物；Android .so 名由 CLI 读此字段。
+name = "rumark_lib"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
