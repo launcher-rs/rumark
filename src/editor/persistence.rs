@@ -48,7 +48,11 @@ pub(super) fn write_to_save_path(
     // 提交前先留副本：commit 成功后会删除临时文件，副本用于保留标题、重启恢复
     // 与建议文件名；同时记下 SAF URI，下次保存直接写回该位置。
     #[cfg(target_os = "android")]
-    let remembered = crate::android_paths::remember_saved_copy(&path, target_uri.as_deref());
+    let remembered = crate::android_paths::remember_saved_copy(
+        &path,
+        target_uri.as_deref(),
+        save_path.display_name(),
+    );
     save_path
         .commit()
         .with_context(|| format!("failed to export '{}'", path.display()))?;

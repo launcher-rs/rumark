@@ -71,12 +71,21 @@ fn saved_root() -> Option<PathBuf> {
 /// 工作区路径与再次「另存为」的建议文件名在导出后仍然可用，同时作为
 /// 重启恢复的本地内容。若目标来自 SAF（`uri` 为 `Some`），在同级写一份
 /// `<uuid>.uri` 侧车文件记录目标 URI，恢复后再次保存可直接写回原位置。
-pub(crate) fn remember_saved_copy(source: &Path, uri: Option<&str>) -> Option<PathBuf> {
-    let file_name = source.file_name()?;
+pub(crate) fn remember_saved_copy(
+    source: &Path,
+    uri: Option<&str>,
+    display_name: Option<&str>,
+) -> Option<PathBuf> {
+    // 用户在系统另存框里改过的名字才是文档真实文件名；仅取末段，防路径穿越。
+    let file_name = display_name
+        .and_then(|name| Path::new(name).file_name())
+        .map(|name| name.to_os_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| source.file_name().map(|name| name.to_os_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
     let root = saved_root()?;
     let dir = root.join(&id);
-    let target = dir.join(file_name);
+    let target = dir.join(&file_name);
     crate::atomic_file::copy_file(source, &target).ok()?;
     if let Some(uri) = uri.filter(|uri| !uri.trim().is_empty()) {
         let sidecar = root.join(format!("{id}.uri"));

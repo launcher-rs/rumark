@@ -545,6 +545,21 @@ fn show_window_prompt(window: Option<AnyWindowHandle>, title: &str, detail: &str
     show_window_prompt_with_level(window, PromptLevel::Critical, title, detail, cx);
 }
 
+/// Android 单窗语义下 `active_window()` 恒为 None，从已开窗口里找编辑器根视图。
+fn fallback_editor_window(cx: &App) -> Option<AnyWindowHandle> {
+    #[cfg(target_os = "android")]
+    {
+        cx.windows()
+            .into_iter()
+            .find(|window| window.downcast::<Editor>().is_some())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = cx;
+        None
+    }
+}
+
 /// 对当前活动编辑器执行一次更新操作。
 ///
 /// 调用方处于动作分发中（窗口正被 take），同步 `update` 必失败
@@ -554,7 +569,10 @@ fn with_active_editor(
     cx: &mut App,
     update: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
 ) {
-    let Some(window) = cx.active_window() else {
+    // Android 平台 `active_window()` 恒为 None（单窗语义由应用上下文跟踪），
+    // 必须回退到已打开的编辑器窗口，否则另存为/导出/关于等菜单动作全部静默失效。
+    let window = cx.active_window().or_else(|| fallback_editor_window(cx));
+    let Some(window) = window else {
         return;
     };
     let Some(window) = window.downcast::<Editor>() else {

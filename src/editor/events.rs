@@ -1038,6 +1038,7 @@ impl Editor {
                 );
             }
             self.focus_block(new_paragraph.entity_id());
+            self.request_active_block_scroll_into_view(cx);
         } else {
             block.update(cx, |block, _cx| block.make_separator());
             let new_paragraph = Self::new_block(cx, BlockRecord::paragraph(String::new()));
@@ -1048,6 +1049,7 @@ impl Editor {
                 cx,
             );
             self.focus_block(new_paragraph.entity_id());
+            self.request_active_block_scroll_into_view(cx);
         }
 
         self.rebuild_image_runtimes(cx);
@@ -1114,6 +1116,7 @@ impl Editor {
         );
         self.rebuild_table_runtimes(cx);
         self.focus_block(new_paragraph.entity_id());
+        self.request_active_block_scroll_into_view(cx);
         self.mark_dirty(cx);
         self.finalize_pending_undo_capture(cx);
         cx.notify();
@@ -1159,6 +1162,7 @@ impl Editor {
         }
         self.rebuild_table_runtimes(cx);
         self.focus_block(new_paragraph.entity_id());
+        self.request_active_block_scroll_into_view(cx);
         self.mark_dirty(cx);
         self.finalize_pending_undo_capture(cx);
         cx.notify();
@@ -2052,6 +2056,7 @@ impl Editor {
                 );
                 self.rebuild_image_runtimes(cx);
                 self.focus_block(new_block.entity_id());
+                self.request_active_block_scroll_into_view(cx);
                 if current_kind.is_quote_container() {
                     self.normalize_rendered_quote_structure(cx);
                 }
@@ -2067,6 +2072,7 @@ impl Editor {
                 let created = self.ensure_callout_body_entry(&block, cx);
                 if let Some(body) = created {
                     self.focus_block(body.entity_id());
+                    self.request_active_block_scroll_into_view(cx);
                     self.rebuild_image_runtimes(cx);
                     if needs_body {
                         self.mark_dirty(cx);
@@ -2099,6 +2105,7 @@ impl Editor {
                 self.document
                     .insert_blocks_at(parent, insert_index, blocks, cx);
                 self.focus_block(new_quote.entity_id());
+                self.request_active_block_scroll_into_view(cx);
                 self.normalize_rendered_quote_structure(cx);
                 self.mark_dirty(cx);
                 self.finalize_pending_undo_capture(cx);
@@ -2124,6 +2131,7 @@ impl Editor {
                 self.document
                     .insert_blocks_at(parent, insert_index, blocks, cx);
                 self.focus_block(plain.entity_id());
+                self.request_active_block_scroll_into_view(cx);
                 self.rebuild_image_runtimes(cx);
                 self.mark_dirty(cx);
                 self.finalize_pending_undo_capture(cx);
@@ -5624,5 +5632,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回车创建新块后必须排期「布局后重试滚动」，否则新块还没有 last_bounds，
+    /// 一次性滚动会用到旧块的边界，光标落在视口外时页面不跟随。
+    #[rgpui::test]
+    async fn newline_requests_scroll_recheck_after_layout(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "first".to_string(), None));
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.pending_scroll_active_block_into_view = false;
+                editor.pending_scroll_recheck_after_layout = false;
+                let block = editor
+                    .document
+                    .first_root()
+                    .expect("root paragraph")
+                    .clone();
+                block.update(cx, |block, block_cx| {
+                    block.move_to(block.plain_len(), block_cx);
+                    block.on_newline(&Newline, window, block_cx);
+                });
+            });
+        });
+        editor.update(cx, |editor, _cx| {
+            assert!(editor.pending_scroll_active_block_into_view);
+            assert!(editor.pending_scroll_recheck_after_layout);
+        });
     }
 }
