@@ -75,7 +75,7 @@ use components::init_with_keybindings as init_editor;
 #[cfg(target_os = "macos")]
 use file_url::parse_file_url;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "gui"))]
 actions!(inspector_demo, [ToggleInspector]);
 
 /// Web 入口：直接交给 DOM 编辑器，与桌面主循环互不编译到对方目标。
@@ -263,16 +263,17 @@ fn main() {
         rgpui::tree::init(cx);
         init_app_menu(cx);
 
-        // 一行启用默认检查器面板（含 Div 布局展示注册）。
-        // 下面整个块仅调试版本编译：release 下无检查器代码、无 F12 绑定。
+        // 检查器（F12 调试面板）仅 GUI 构建启用；纯 TUI 不需要，连 action 一起裁掉。
         // F12 用全局动作 helper（全局绑定 + 打活动窗口 + spawn 延后更新），
         // 不依赖视图焦点链。
+        #[cfg(feature = "gui")]
+        {
+            cx.enable_default_inspector();
 
-        cx.enable_default_inspector();
-
-        cx.on_global_action(ToggleInspector, Some("f12"), |window, cx| {
-            window.toggle_inspector(cx);
-        });
+            cx.on_global_action(ToggleInspector, Some("f12"), |window, cx| {
+                window.toggle_inspector(cx);
+            });
+        }
 
         #[cfg(target_os = "macos")]
         cx.spawn(async move |cx| {
