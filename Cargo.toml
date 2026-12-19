@@ -57,11 +57,13 @@ default = ["gui", "code-highlight-core", "code-highlight-official", "code-highli
 gui = [
     "rgpui-platform/desktop",
     "rgpui-platform/font-kit",
+    "rgpui-platform/svg",
     "rgpui-platform/svg-raster-images",
     "rgpui/font-kit",
     "rgpui/wayland",
     "rgpui/x11",
     "rgpui/windows-manifest",
+    "rgpui/svg",
     "rgpui/svg-raster-images",
 ]
 # 导出功能按格式独立门控：最小构建用 `--no-default-features` 裁掉两者。
