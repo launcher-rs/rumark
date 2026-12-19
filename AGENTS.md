@@ -7,6 +7,8 @@
 ## 构建 / 运行 / 验证
 
 - 构建：`cargo build -p rumark`；运行：`cargo run -p rumark -- [FILES...]`（无参数打开空文档）
+- TUI：`cargo tui` 构建、`cargo tui-run -- [FILES...]` 运行，别名固定 `--bin rumark --no-default-features --features tui --target-dir target/tui`：关掉 rumark 的 GUI/导出/高亮默认 feature，也不启用 `rgpui-platform/desktop`，因此不会拉起 rgpui-windows / wgpu / X11 / Wayland 等桌面栈。小体积构建用 `cargo tui --profile size`；需要在 TUI 下保留 PDF/DOCX 导出或完整语法高亮时用 `cargo tui-full`（产物 `target/tui-full`）。等价 CLI：`rgpui tui build/run --bin rumark --no-default-features --features tui`，但 `rgpui tui run` 不能把文件参数透传给 rumark，带文件启动请用 `cargo tui-run -- [FILES...]` 或直接在终端运行 `target/tui/{debug,release,size}/rumark.exe [FILES...]`。启用 `tui` feature 后入口在编译期走 `rgpui_platform::tui_application()`（不读 `RGPUI_BACKEND`），release/size 也保持 console 子系统。产物隔离在 `target/tui/{debug,release,size}`，不要对默认 target 目录跑 `cargo build --features tui`，否则会覆盖 GUI 的 `target/{debug,release}/rumark.exe`；Cargo 无法按 feature 自动切 target-dir，所以靠别名/CLI 固定。
+- GUI 构建仍走默认 feature（含 `gui`）：`rgpui-platform/desktop` + `rgpui` 的 font-kit/wayland/x11/windows-manifest/svg-raster-images 由 `gui` feature 显式开启，`rgpui`/`rgpui-platform` 本身声明为 `default-features = false`。
 - 发布构建用默认 `release`（thin LTO）；打安装包用 `cargo build -p rumark --profile size`（体积最小，构建慢）
 - 常用参数：`--help/-h`、`--version/-v`、`--detach/-d`（仅 macOS 生效，其他平台忽略）
 - 测试：`cargo test -p rumark`（单元测试全在源码内 `#[cfg(test)]` 模块，无独立 `tests/` 目录）
@@ -75,6 +77,6 @@
 ## 平台与测试注意
 
 - 平台分支多用 `#[cfg(target_os = "macos")]`：`--detach` 重启自身、`on_open_urls` + 150ms 延迟启动窗口、`file_url`。非 macOS 改动后仍要在本机跑通测试，macOS 特有逻辑不要在 Windows/Linux 下强行验证。
-- `#[cfg(not(debug_assertions))] windows_subsystem = "windows"`：release 下 Windows 无控制台，`eprintln!` 调试信息看不到。
+- `#[cfg_attr(all(not(debug_assertions), not(feature = "tui")), windows_subsystem = "windows")]`：GUI release 下 Windows 无控制台，`eprintln!` 调试信息看不到；TUI 构建（`tui` feature）不设该属性，keep console 子系统以便终端接管输入输出。
 - 已知被裁功能：版本更新检查（不要“补回”，也不要加回 `semver`）。HTML 单文件导出、PDF/DOCX 导出仍在，导出产物里的原始 HTML 必须经 `components::markdown::html::sanitize_html_fragment` 清洗，别绕过它直接 `push_html`。Mermaid 导出统一走 `export/mermaid.rs`（HTML 内嵌 SVG data URI，PDF/DOCX 走 resvg 栅格化为 PNG），渲染失败回退等宽源码；新增导出格式时沿用该路径，别再让 Mermaid 退回 `Block::Code`。
 - 配置文件 `config.toml` 带 `version` 字段：解析失败时备份为 `config.toml.bak` 并重建默认配置，由 `PendingConfigRecovery` 在首个窗口弹窗告知；版本号高于当前实现时不得回写默认值。

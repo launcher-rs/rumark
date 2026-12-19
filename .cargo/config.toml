@@ -5,3 +5,12 @@
 # 仅扩大虚拟地址预留，不实际提交内存，release 同样无害。
 [target.'cfg(target_os = "windows")']
 rustflags = ["-C", "link-arg=/STACK:4194304"]
+
+# TUI 试验构建固定写入 target/tui：Cargo 的 target-dir 不能按 feature 自动切换，
+# 若直接对默认目录跑 `--features tui` 会覆盖 GUI 的 target/{debug,release} 产物。
+[alias]
+# TUI 默认走纯终端依赖图：关掉 rumark 的 GUI/导出/高亮默认 feature，且不启用 rgpui-platform/desktop。
+tui = "build --bin rumark --no-default-features --features tui --target-dir target/tui"
+tui-run = "run --bin rumark --no-default-features --features tui --target-dir target/tui"
+# 需要在 TUI 下验收 PDF/DOCX 导出或完整语法高亮时使用。
+tui-full = "build --bin rumark --features tui --target-dir target/tui-full"

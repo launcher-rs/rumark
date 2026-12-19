@@ -2,7 +2,12 @@
 //!
 //! 从命令行参数读取文件路径，每个文件打开一个窗口；无参数时创建单个空窗口。
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// 桌面端 release 走 Windows 图形子系统（无控制台）；启用 `tui` feature 时
+// 保持 console 子系统，终端才能继承标准输入输出。
+#![cfg_attr(
+    all(not(debug_assertions), not(feature = "tui")),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
@@ -156,6 +161,20 @@ FILES:
     }
 }
 
+/// 选择应用后端：编译期由 `tui` feature 决定，启用时整份二进制是终端版，
+/// 否则是桌面 GUI 版。
+#[cfg(not(target_family = "wasm"))]
+fn app_backend() -> Application {
+    #[cfg(feature = "tui")]
+    {
+        rgpui_platform::tui_application()
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        rgpui_platform::application()
+    }
+}
+
 /// 解析命令行参数并启动桌面应用主循环。
 #[cfg(not(target_family = "wasm"))]
 fn main() {
@@ -210,7 +229,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let open_file_requested = Arc::new(AtomicBool::new(false));
 
-    let app = rgpui_platform::application();
+    let app = app_backend();
 
     #[cfg(target_os = "macos")]
     {
