@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>拾墨 Rumark</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22256%22%20height%3D%22256%22%20viewBox%3D%220%200%20256%20256%22%3E%3Crect%20x%3D%2212%22%20y%3D%2212%22%20width%3D%22232%22%20height%3D%22232%22%20rx%3D%2252%22%20fill%3D%22%23153c46%22%2F%3E%3Cpath%20d%3D%22M54%20202%2078%20124%20151%2051%20205%20105%20132%20178Z%22%20fill%3D%22%23f4f8f5%22%2F%3E%3Cpath%20d%3D%22m151%2051%2054%2054-19%2019-54-54Z%22%20fill%3D%22%2369dbc2%22%2F%3E%3Cpath%20d%3D%22m54%20202%2065-65%22%20fill%3D%22none%22%20stroke%3D%22%23153c46%22%20stroke-width%3D%229%22%2F%3E%3Ccircle%20cx%3D%22122%22%20cy%3D%22134%22%20r%3D%2212%22%20fill%3D%22%23153c46%22%2F%3E%3C%2Fsvg%3E" />
     <link data-trunk rel="rust" data-bin="rumark" data-bindgen-target="web" data-cargo-no-default-features data-wasm-opt="z" data-wasm-opt-params="--all-features" />
@@ -12,6 +12,14 @@
           "Microsoft YaHei", sans-serif;
         font-size: 14px;
         color-scheme: light;
+        /* 安全区：刘海屏/手势条避让，JS 未运行时用 0 兜底 */
+        --sat: env(safe-area-inset-top, 0px);
+        --sab: env(safe-area-inset-bottom, 0px);
+        --sal: env(safe-area-inset-left, 0px);
+        --sar: env(safe-area-inset-right, 0px);
+        /* 工具栏/状态栏实际高度，由脚本测量后写入，窄屏工具栏可换行 */
+        --toolbar-h: 46px;
+        --status-h: 26px;
       }
 
       body[data-theme="dark"] {
@@ -60,15 +68,15 @@
 
       .toolbar {
         position: absolute;
-        top: 0;
+        top: var(--sat);
         right: 0;
         left: 0;
         z-index: 2;
         display: flex;
         align-items: center;
         gap: 12px;
-        height: 46px;
-        padding: 0 16px;
+        min-height: 46px;
+        padding: 0 calc(16px + var(--sar)) 0 calc(16px + var(--sal));
         border-bottom: 1px solid var(--border);
         background: var(--panel);
       }
@@ -119,9 +127,9 @@
 
       .workspace {
         position: absolute;
-        top: 46px;
+        top: calc(var(--sat) + var(--toolbar-h));
         right: 0;
-        bottom: 26px;
+        bottom: calc(var(--sab) + var(--status-h));
         left: 0;
         display: flex;
         min-height: 0;
@@ -418,7 +426,7 @@
         content: "松开以打开 Markdown 文件";
         position: absolute;
         z-index: 30;
-        inset: 46px 0 26px;
+        inset: calc(var(--sat) + var(--toolbar-h)) 0 calc(var(--sab) + var(--status-h));
         display: flex;
         align-items: center;
         justify-content: center;
@@ -438,8 +446,8 @@
       .draft-panel {
         position: absolute;
         z-index: 15;
-        top: 50px;
-        right: 16px;
+        top: calc(var(--sat) + var(--toolbar-h) + 4px);
+        right: calc(16px + var(--sar));
         display: flex;
         flex-direction: column;
         width: 320px;
@@ -868,14 +876,14 @@
       .statusbar {
         position: absolute;
         right: 0;
-        bottom: 0;
+        bottom: var(--sab);
         left: 0;
         z-index: 2;
         display: flex;
         align-items: center;
         gap: 18px;
-        height: 26px;
-        padding: 0 16px;
+        height: var(--status-h);
+        padding: 0 calc(16px + var(--sar)) 0 calc(16px + var(--sal));
         border-top: 1px solid var(--border);
         background: var(--panel);
         color: var(--muted);
@@ -887,21 +895,173 @@
       }
 
       @media (max-width: 900px) {
+        :root {
+          /* 脚本测量前的兜底值，避免窄屏工具栏换行后与正文重叠 */
+          --toolbar-h: 140px;
+        }
+
         .toolbar {
-          gap: 6px;
+          flex-wrap: wrap;
+          align-content: center;
+          gap: 4px 6px;
+          padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal));
+        }
+
+        .brand {
+          display: none;
+        }
+
+        .group {
+          flex-wrap: wrap;
+        }
+
+        .group.right {
+          margin-left: 0;
+        }
+
+        /* 触摸目标放大到 44px，避免手指点不中 */
+        .toolbar button,
+        .toolbar button.format {
+          min-width: 44px;
+          height: 44px;
           padding: 0 8px;
-          overflow-x: auto;
+          font-size: 13px;
         }
 
+        .tab-new {
+          width: 44px;
+        }
+
+        .tab-close {
+          width: 26px;
+          height: 26px;
+        }
+
+        /* 大纲改为抽屉覆盖，不挤压正文；默认收起由脚本设置 */
         .outline-pane {
-          width: 180px;
+          position: absolute;
+          z-index: 12;
+          top: 0;
+          bottom: 0;
+          left: 0;
+          width: min(280px, 82vw);
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
         }
 
+        /* iOS 聚焦字号 <16px 会自动放大页面，正文与所有输入框统一 16px */
         .doc {
-          padding: 32px 20px 120px;
+          padding: 24px 16px 140px;
+          font-size: 16px;
+        }
+
+        #source {
+          padding: 20px 16px;
+          font-size: 16px;
+        }
+
+        .find-bar input[type="text"],
+        .table-fields input,
+        .dialog input {
+          font-size: 16px;
+        }
+
+        .find-bar button {
+          min-height: 36px;
+          padding: 6px 10px;
+        }
+
+        .draft-item button {
+          height: 36px;
+        }
+
+        .dialog-actions button {
+          height: 44px;
+          padding: 0 14px;
+        }
+
+        .context-menu button {
+          padding: 12px 16px;
+          font-size: 14px;
+        }
+
+        /* 软键盘弹出时：正文区避让，弹窗贴可视视口顶部且可滚动 */
+        body.kb-open .workspace {
+          bottom: calc(var(--sab) + var(--status-h) + var(--kbh, 0px));
+        }
+
+        .dialog-backdrop {
+          top: var(--vvtop, 0px);
+          bottom: auto;
+          height: var(--vvh, 100%);
+        }
+
+        body.kb-open .dialog-backdrop {
+          align-items: flex-start;
+          padding-top: 16px;
+        }
+
+        body.kb-open .dialog {
+          max-height: calc(var(--vvh, 100%) - 32px);
+          overflow-y: auto;
         }
       }
     </style>
   </head>
-  <body data-theme="light"></body>
+  <body data-theme="light">
+    <script>
+      (function () {
+        var narrow = window.matchMedia("(max-width: 900px)");
+
+        function init() {
+          var root = document.getElementById("rumark-app");
+          if (!root) {
+            requestAnimationFrame(init);
+            return;
+          }
+          var toolbar = root.querySelector(".toolbar");
+          var statusbar = root.querySelector(".statusbar");
+
+          function measure() {
+            if (!toolbar || !statusbar) return;
+            document.documentElement.style.setProperty(
+              "--toolbar-h",
+              Math.ceil(toolbar.getBoundingClientRect().height) + "px"
+            );
+            document.documentElement.style.setProperty(
+              "--status-h",
+              Math.ceil(statusbar.getBoundingClientRect().height) + "px"
+            );
+          }
+          if (window.ResizeObserver) {
+            var ro = new ResizeObserver(measure);
+            if (toolbar) ro.observe(toolbar);
+            if (statusbar) ro.observe(statusbar);
+          }
+          measure();
+          window.addEventListener("resize", measure);
+
+          if (narrow.matches && root.getAttribute("data-outline") !== "hidden") {
+            root.setAttribute("data-outline", "hidden");
+          }
+        }
+        requestAnimationFrame(init);
+
+        var vv = window.visualViewport;
+        function syncViewport() {
+          if (!vv) return;
+          var height = Math.round(vv.height);
+          var keyboard = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+          document.documentElement.style.setProperty("--vvh", height + "px");
+          document.documentElement.style.setProperty("--vvtop", Math.round(vv.offsetTop) + "px");
+          document.documentElement.style.setProperty("--kbh", keyboard + "px");
+          document.body.classList.toggle("kb-open", keyboard > 140);
+        }
+        if (vv) {
+          vv.addEventListener("resize", syncViewport);
+          vv.addEventListener("scroll", syncViewport);
+          syncViewport();
+        }
+      })();
+    </script>
+  </body>
 </html>

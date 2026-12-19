@@ -10,6 +10,7 @@
 
 ### 新增
 
+- Web 版适配手机浏览器：工具栏按钮触摸目标放大到 44px，正文与输入框统一 16px 避免 iOS 聚焦时自动放大页面，窄屏工具栏自动换行、大纲改为可收起的抽屉；避开刘海与手势条安全区，软键盘弹出时正文区自动避让、弹窗贴可视视口顶部且可滚动。
 - Windows / Android / Web 三端构建统一走 `rgpui` CLI：新增 `rgpui web doctor/build/run`；Windows 与 Android 支持任意 Cargo profile（发布包可用 `--profile size`）。库名改为 `rumark_lib` 以兼容 trunk，Android 加载路径同步更新，真机与三端构建均已验证。
 - Android launcher 图标改为 rumark 品牌铅笔图标（取自 `assets/rumark.svg`），不再使用 rgpui 默认菱形。
 - Android 软键盘展开时，底部工具条上方会自动出现一条横向图标快捷栏（格式 / 插入 / 段落 / 视图，用符号与图标代替文字）；点按工具条或快捷栏不再收起输入法，可边输入边连续套用格式。
