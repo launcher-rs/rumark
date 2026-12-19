@@ -10,9 +10,9 @@ use rgpui::*;
 use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
-    CopyMarkdown, ExportDocx, ExportHtml, ExportPdf, InstallCliTool, NewWindow, NoRecentFiles,
-    OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs,
-    SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
+    CopyMarkdown, ExportDocx, ExportHtml, ExportPdf, InstallCliTool, NewDocument, NewWindow,
+    NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument,
+    SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -88,6 +88,26 @@ pub(crate) fn open_editor_window(
     markdown: String,
     file_path: Option<PathBuf>,
 ) -> WindowHandle<Editor> {
+    #[cfg(target_os = "android")]
+    {
+        // Android 平台只有一个原生窗口：再次 `cx.open_window` 会把同一个原生窗口
+        // 包装成第二个 Window<Editor> 实体（旧实体仍留在 `cx.windows()`，后续菜单
+        // 动作命中旧文档，导出/保存都作用在看不见的旧窗口上）。所以单窗口下改为
+        // 原位替换当前编辑器的文档，不再创建第二个窗口实体。
+        if let Some(handle) = single_editor_window(cx) {
+            let _ = handle.update(cx, move |editor, window, cx| {
+                window.activate_window();
+                if let Some(path) = file_path {
+                    editor.request_dropped_markdown_replace(path, window, cx);
+                } else if markdown.len() >= crate::editor::DEFERRED_LOAD_THRESHOLD {
+                    editor.defer_large_document_load(markdown, None, cx);
+                } else {
+                    editor.replace_document_from_markdown(markdown, None, cx);
+                }
+            });
+            return handle;
+        }
+    }
     let (initial_markdown, deferred_markdown) =
         if markdown.len() >= crate::editor::DEFERRED_LOAD_THRESHOLD {
             (
@@ -127,6 +147,18 @@ pub(crate) fn open_editor_window(
 ///
 /// 读取失败由编辑器侧弹窗说明原因并保持空文档，不关联原路径。
 pub(crate) fn open_editor_window_loading(cx: &mut App, file_path: PathBuf) -> WindowHandle<Editor> {
+    #[cfg(target_os = "android")]
+    {
+        // Android 单窗口：已有编辑器时在原窗口异步载入，避免叠出第二个窗口实体。
+        if let Some(handle) = single_editor_window(cx) {
+            let _ = handle.update(cx, move |editor, window, cx| {
+                window.activate_window();
+                let window_handle = window.window_handle();
+                editor.load_document_from_path_async(file_path, window_handle, cx);
+            });
+            return handle;
+        }
+    }
     let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
     let handle = cx
         .open_window(rumark_window_options(bounds), move |_window, cx| {
@@ -545,13 +577,20 @@ fn show_window_prompt(window: Option<AnyWindowHandle>, title: &str, detail: &str
     show_window_prompt_with_level(window, PromptLevel::Critical, title, detail, cx);
 }
 
+/// Android 单窗口下取唯一编辑器窗口（取最新一个，正常最多只有一个）。
+#[cfg(target_os = "android")]
+fn single_editor_window(cx: &App) -> Option<WindowHandle<Editor>> {
+    cx.windows()
+        .into_iter()
+        .rev()
+        .find_map(|window| window.downcast::<Editor>())
+}
+
 /// Android 单窗语义下 `active_window()` 恒为 None，从已开窗口里找编辑器根视图。
 fn fallback_editor_window(cx: &App) -> Option<AnyWindowHandle> {
     #[cfg(target_os = "android")]
     {
-        cx.windows()
-            .into_iter()
-            .find(|window| window.downcast::<Editor>().is_some())
+        single_editor_window(cx).map(|handle| handle.into())
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -733,11 +772,44 @@ fn request_close_editor_window(window: AnyWindowHandle, cx: &mut impl AppContext
         .is_ok()
 }
 
+/// 结束应用界面：Android 走 Java `finishAndRemoveTask` 让系统销毁 Activity，
+/// 由事件循环收到 `Destroy` 后自然退出；其它平台沿用 `cx.quit()`。
+///
+/// Android 上不能在 `App` 可变借用期间直接 `cx.quit()`：平台层的退出回调
+/// 会同步执行 `App::shutdown` 并再次 `borrow_mut()`，触发 RefCell 重入 panic。
+pub(crate) fn quit_application(cx: &mut App) {
+    #[cfg(target_os = "android")]
+    if finish_android_activity() {
+        return;
+    }
+    cx.quit();
+}
+
+/// 调 Java `RgpuiInputActivity.exitApp()` 结束当前任务与 Activity。
+#[cfg(target_os = "android")]
+fn finish_android_activity() -> bool {
+    use jni::{jni_sig, jni_str};
+
+    let result = rgpui_android::bridge::with_env(|env| {
+        let activity = rgpui_android::bridge::activity(env)?;
+        env.call_method(&activity, jni_str!("exitApp"), jni_sig!("()V"), &[])
+            .map_err(|err| format!("调用 exitApp 失败：{err}"))?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            log::error!("rumark: 结束 Android Activity 失败：{err}");
+            false
+        }
+    }
+}
+
 /// 请求关闭当前编辑器窗口。
 fn request_close_current_editor_window(cx: &mut App) {
     let candidates = current_window_candidates(cx);
     if candidates.is_empty() {
-        cx.quit();
+        quit_application(cx);
         return;
     }
 
@@ -786,7 +858,7 @@ fn continue_pending_application_quit(cx: &mut App) {
     }
 
     cx.update_global::<PendingApplicationQuit, _>(|pending, _cx| pending.0 = false);
-    cx.quit();
+    quit_application(cx);
 }
 
 /// 窗口保存或放弃后继续退出请求。
@@ -819,7 +891,16 @@ pub(crate) fn init_pending_application_quit_for_test(cx: &mut App) {
 
 /// 按当前应用状态执行应用菜单动作。
 pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
-    if action.as_any().is::<NewWindow>() {
+    if action.as_any().is::<NewDocument>() {
+        // 桌面端新建独立空白文档窗口；Android 单窗口，改成在当前窗口清空重建。
+        if cfg!(target_os = "android") {
+            with_active_editor(cx, |editor, window, cx| {
+                editor.request_new_document(window, cx)
+            });
+        } else {
+            open_editor_window(cx, String::new(), None);
+        }
+    } else if action.as_any().is::<NewWindow>() {
         open_editor_window(cx, String::new(), None);
     } else if action.as_any().is::<OpenFile>() {
         prompt_and_open_files(cx);
@@ -1009,6 +1090,7 @@ fn build_menus(
                 disabled: false,
                 name: i18n_manager.t("menu_file", &[]).into(),
                 items: vec![
+                    MenuItem::action(i18n_manager.t("menu_file_new_document", &[]), NewDocument),
                     MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
                     MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
                     MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
@@ -1050,6 +1132,7 @@ fn build_menus(
             disabled: false,
             name: i18n_manager.t("menu_file", &[]).into(),
             items: vec![
+                MenuItem::action(i18n_manager.t("menu_file_new_document", &[]), NewDocument),
                 MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
                 MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
                 MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
@@ -1321,17 +1404,27 @@ fn prompt_and_import_theme_config_with_error_window(
 /// 窗口全部关闭后退出应用。
 fn handle_window_closed(cx: &mut App, _: WindowId) {
     if cx.windows().is_empty() {
-        cx.quit();
+        quit_application(cx);
     }
 }
 
 /// 安装菜单状态、动作处理与原生菜单栏。
 pub(crate) fn init(cx: &mut App) {
+    #[cfg(target_os = "android")]
+    {
+        // 最后一窗被移除时框架默认自动 `cx.quit()`，在 Android 会在窗口更新借用中
+        // 重入 App::shutdown panic；关闭窗口后统一由 `handle_window_closed` 走
+        // Java `finishAndRemoveTask` 结束 Activity，由 Destroy 事件让事件循环退出。
+        cx.set_keep_alive_without_windows(true);
+    }
     cx.set_global(MenuState::default());
     cx.set_global(PendingApplicationQuit::default());
     let subscription = cx.on_window_closed(handle_window_closed);
     cx.global_mut::<MenuState>().window_closed_subscription = Some(subscription);
 
+    cx.on_action(|_: &NewDocument, cx| {
+        dispatch_menu_action(&NewDocument, cx);
+    });
     cx.on_action(|_: &NewWindow, cx| {
         dispatch_menu_action(&NewWindow, cx);
     });
@@ -1555,35 +1648,39 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(menu_names, vec!["File", "Language", "Theme", "Help"]);
 
-        // 新建窗口在 macOS 下归属文件操作，在其他平台仍为文件菜单首项。
+        // 新建文档居文件菜单首项，新建窗口紧随其后（macOS 归属文件操作）。
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[0]), "New Window");
+        assert_eq!(action_name(&menus[1].items[0]), "New Markdown Document");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[0]), "New Window");
+        assert_eq!(action_name(&menus[0].items[0]), "New Markdown Document");
+        #[cfg(target_os = "macos")]
+        assert_eq!(action_name(&menus[1].items[1]), "New Window");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[0].items[1]), "New Window");
 
         // 最近文件子菜单位置因平台而异。
         #[cfg(target_os = "macos")]
         assert_eq!(
-            submenu(&menus[1].items[3]).name.to_string(),
+            submenu(&menus[1].items[4]).name.to_string(),
             "Open Recent File"
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            submenu(&menus[0].items[3]).name.to_string(),
+            submenu(&menus[0].items[4]).name.to_string(),
             "Open Recent File"
         );
 
         // 关闭窗口与新建窗口同在文件菜单中。
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[1]), "Close Window");
+        assert_eq!(action_name(&menus[1].items[2]), "Close Window");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[1]), "Close Window");
+        assert_eq!(action_name(&menus[0].items[2]), "Close Window");
 
         // 偏好设置位置因平台而异。
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[0].items[0]), "Preferences");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[4]), "Preferences");
+        assert_eq!(action_name(&menus[0].items[5]), "Preferences");
 
         assert_eq!(
             action_name(&menus[LANGUAGE_MENU_INDEX].items[0]),
@@ -1607,12 +1704,12 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(
-            submenu(&menus[1].items[3]).name.to_string(),
+            submenu(&menus[1].items[4]).name.to_string(),
             i18n_manager.t("menu_file_recent", &[])
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            submenu(&menus[0].items[3]).name.to_string(),
+            submenu(&menus[0].items[4]).name.to_string(),
             i18n_manager.t("menu_file_recent", &[])
         );
 
@@ -1627,9 +1724,13 @@ mod tests {
         assert_eq!(menu_names, vec!["文件", "语言", "主题", "帮助"]);
 
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[0]), "新建窗口");
+        assert_eq!(action_name(&menus[1].items[0]), "新建 Markdown 文档");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[0]), "新建窗口");
+        assert_eq!(action_name(&menus[0].items[0]), "新建 Markdown 文档");
+        #[cfg(target_os = "macos")]
+        assert_eq!(action_name(&menus[1].items[1]), "新建窗口");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[0].items[1]), "新建窗口");
         assert_eq!(
             action_name(&menus[LANGUAGE_MENU_INDEX].items[0]),
             "✓ 简体中文"
@@ -1671,9 +1772,9 @@ mod tests {
 
         // macOS 下文件菜单序号为 1，其中打开最近文件为第 3 项；其他平台文件菜单序号为 0，同样第 3 项。
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[3]);
+        let recent_menu = submenu(&menus[1].items[4]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[3]);
+        let recent_menu = submenu(&menus[0].items[4]);
 
         assert_eq!(recent_menu.name.to_string(), "Open Recent File");
         assert_eq!(recent_menu.items.len(), 1);
@@ -1701,9 +1802,9 @@ mod tests {
         );
 
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[3]);
+        let recent_menu = submenu(&menus[1].items[4]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[3]);
+        let recent_menu = submenu(&menus[0].items[4]);
 
         assert_eq!(recent_menu.items.len(), 4);
         assert_eq!(action_name(&recent_menu.items[0]), r"C:\docs\one.md");
@@ -1742,9 +1843,9 @@ mod tests {
         );
 
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[3]);
+        let recent_menu = submenu(&menus[1].items[4]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[3]);
+        let recent_menu = submenu(&menus[0].items[4]);
 
         let label = action_name(&recent_menu.items[0]);
         assert!(label.chars().count() <= super::RECENT_MENU_LABEL_MAX_CHARS);

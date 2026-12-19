@@ -28,6 +28,8 @@ public final class RgpuiPathPicker extends Activity {
     private static final int PICK_FILES = 9010;
     private static final int PICK_DIR = 9011;
     private static final int PICK_CREATE = 9012;
+    /** 导入副本旁的源 SAF URI 侧车文件名：Rust 侧据此原地写回原文档。 */
+    private static final String SOURCE_URI_SIDECAR = ".rgpui-source-uri";
     private static Request pending;
     private Request request;
 
@@ -174,7 +176,9 @@ public final class RgpuiPathPicker extends Activity {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, request.multiple);
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                 code = PICK_FILES;
             }
             startActivityForResult(intent, code);
@@ -252,6 +256,17 @@ public final class RgpuiPathPicker extends Activity {
         } else if (data.getData() != null) {
             uris.add(data.getData());
         }
+        final int takeFlags = data.getFlags()
+                & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (takeFlags != 0) {
+            for (Uri uri : uris) {
+                try {
+                    getContentResolver().takePersistableUriPermission(uri, takeFlags);
+                } catch (Exception ignored) {
+                    // 部分 provider 不支持持久化授权，至少保留本次进程内的临时授权。
+                }
+            }
+        }
         new Thread(() -> {
             ArrayList<File> imported = new ArrayList<>();
             try {
@@ -263,7 +278,10 @@ public final class RgpuiPathPicker extends Activity {
                 for (File file : imported) {
                     file.delete();
                     File parent = file.getParentFile();
-                    if (parent != null) parent.delete();
+                    if (parent != null) {
+                        new File(parent, SOURCE_URI_SIDECAR).delete();
+                        parent.delete();
+                    }
                 }
                 request.complete(null, error);
             } finally {
@@ -282,9 +300,12 @@ public final class RgpuiPathPicker extends Activity {
         if (name == null) name = "attachment";
         name = name.replace('/', '_').replace('\\', '_').replace('\0', '_');
         if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "attachment";
-        File directory = new File(getCacheDir(), "rgpui-import-" + UUID.randomUUID());
+        // 放在应用私有 files 目录而不是 cache：用户打开的原文档副本要跨系统清理
+        // 缓存与进程重启保留，最近文件与再次保存才能一直命中同一份文件。
+        File directory = new File(getFilesDir(), "rgpui-import-" + UUID.randomUUID());
         if (!directory.mkdir()) throw new IOException("Could not create import directory");
         File file = new File(directory, name);
+        File sidecar = new File(directory, SOURCE_URI_SIDECAR);
         try (InputStream input = getContentResolver().openInputStream(uri);
              FileOutputStream output = new FileOutputStream(file)) {
             if (input == null) throw new IOException("Could not read selected document");
@@ -293,6 +314,15 @@ public final class RgpuiPathPicker extends Activity {
             while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
         } catch (Exception error) {
             file.delete();
+            sidecar.delete();
+            directory.delete();
+            throw error;
+        }
+        try (FileOutputStream output = new FileOutputStream(sidecar)) {
+            output.write(uri.toString().getBytes("UTF-8"));
+        } catch (Exception error) {
+            file.delete();
+            sidecar.delete();
             directory.delete();
             throw error;
         }

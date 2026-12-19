@@ -5,6 +5,11 @@
   "dialog_unsaved_save": "保存并关闭",
   "dialog_unsaved_discard": "放弃并关闭",
   "dialog_unsaved_cancel": "继续编辑",
+  "dialog_new_document_title": "新建 Markdown 文档？",
+  "dialog_new_document_message": "当前文档有未保存的更改。新建前保存可避免丢失最新编辑。",
+  "dialog_new_document_save": "保存并新建",
+  "dialog_new_document_discard": "放弃并新建",
+  "dialog_new_document_cancel": "继续编辑",
   "dialog_drop_replace_title": "替换当前文档？",
   "dialog_drop_replace_message": "当前文档有未保存的更改。替换前保存可避免丢失最新编辑。",
   "dialog_drop_replace_save": "保存并替换",
@@ -23,6 +28,7 @@
   "menu_help": "帮助",
   "menu_language_add_config": "添加语言配置",
   "menu_theme_add_config": "添加主题包",
+  "menu_file_new_document": "新建 Markdown 文档",
   "menu_file_new_window": "新建窗口",
   "menu_file_close_window": "关闭窗口",
   "menu_file_open": "打开文件",
@@ -149,6 +155,7 @@
   "keys_exit_code_block": "退出代码块",
   "keys_save_document": "保存文档",
   "keys_save_document_as": "另存为",
+  "keys_new_document": "新建 Markdown 文档",
   "keys_new_window": "新建窗口",
   "keys_open_file": "打开文件",
   "keys_quit_application": "退出应用",
@@ -440,5 +447,7 @@
   "mobile_menu_title": "菜单",
   "mobile_format_title": "格式",
   "mobile_view_title": "视图",
-  "mobile_untitled": "未命名"
+  "mobile_untitled": "未命名",
+  "mobile_enter_read_mode": "阅读模式",
+  "mobile_exit_read_mode": "编辑模式"
 }

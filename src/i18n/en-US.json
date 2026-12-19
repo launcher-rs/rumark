@@ -5,6 +5,11 @@
   "dialog_unsaved_save": "Save and Close",
   "dialog_unsaved_discard": "Discard and Close",
   "dialog_unsaved_cancel": "Keep Editing",
+  "dialog_new_document_title": "Create new Markdown document?",
+  "dialog_new_document_message": "This document has unsaved changes. Save before creating a new document to avoid losing your latest edits.",
+  "dialog_new_document_save": "Save and Create",
+  "dialog_new_document_discard": "Discard and Create",
+  "dialog_new_document_cancel": "Keep Editing",
   "dialog_drop_replace_title": "Replace current document?",
   "dialog_drop_replace_message": "This document has unsaved changes. Save before replacing it with the dropped file to avoid losing edits.",
   "dialog_drop_replace_save": "Save and Replace",
@@ -23,6 +28,7 @@
   "menu_help": "Help",
   "menu_language_add_config": "Add Language Config",
   "menu_theme_add_config": "Add Theme Config",
+  "menu_file_new_document": "New Markdown Document",
   "menu_file_new_window": "New Window",
   "menu_file_close_window": "Close Window",
   "menu_file_open": "Open File",
@@ -165,6 +171,7 @@
   "keys_exit_code_block": "Exit Code Block",
   "keys_save_document": "Save Document",
   "keys_save_document_as": "Save Document As",
+  "keys_new_document": "New Markdown Document",
   "keys_new_window": "New Window",
   "keys_open_file": "Open File",
   "keys_quit_application": "Quit Application",
@@ -440,5 +447,7 @@
   "mobile_menu_title": "Menu",
   "mobile_format_title": "Format",
   "mobile_view_title": "View",
-  "mobile_untitled": "Untitled"
+  "mobile_untitled": "Untitled",
+  "mobile_enter_read_mode": "Reading mode",
+  "mobile_exit_read_mode": "Edit mode"
 }

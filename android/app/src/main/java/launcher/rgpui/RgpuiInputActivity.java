@@ -142,6 +142,14 @@ public class RgpuiInputActivity extends NativeActivity {
                 });
     }
 
+    /** 退出应用（Rust 菜单「退出」调用：切 UI 线程结束 Activity 并移除任务）。 */
+    public void exitApp() {
+        runOnUiThread(
+                () -> {
+                    finishAndRemoveTask();
+                });
+    }
+
     private static native void nativeBatteryChanged(int level, int scale, int status);
 
     /** 软键盘高度（逻辑 dp，0 表示收起）。 */

@@ -10,9 +10,7 @@ use super::{Editor, MountedRow};
 use crate::components::CalloutVariant;
 #[cfg(not(target_os = "android"))]
 use crate::components::NoRecentFiles;
-use crate::components::{
-    Block, BlockKind, FloatingHtmlImage, HtmlImageAlign, update_entity_forgiving,
-};
+use crate::components::{Block, BlockKind, FloatingHtmlImage, HtmlImageAlign};
 use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
 use rgpui::menu::ContextMenuExt;
@@ -403,6 +401,11 @@ impl Editor {
 
     /// 应用挂起的焦点请求并聚焦对应块。
     fn apply_pending_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 阅读模式不把焦点交给块：块聚焦会拉起软键盘并允许键入。
+        if self.read_mode {
+            self.pending_focus = None;
+            return;
+        }
         if let Some(entity_id) = self.pending_focus.take()
             && let Some(block) = self.focusable_entity_by_id(entity_id)
         {
@@ -411,26 +414,33 @@ impl Editor {
         }
     }
 
-    /// 确保聚焦光标可见，必要时滚动视口，成功返回真。
-    ///
-    /// 查找栏内定位时焦点仍在输入框，没有聚焦的文档块；此时回退到
-    /// `active_entity_id`（最近一次定位的匹配块），否则滚动会被跳过。
-    fn ensure_focused_caret_visible(&mut self, window: &Window, cx: &App) -> bool {
-        let target = self.focused_edit_target(window, cx).or_else(|| {
+    /// 取当前应滚动跟随的块：优先已聚焦块，其次最近活动块（查找定位时焦点在输入框）。
+    fn active_scroll_target(&self, window: &Window, cx: &App) -> Option<Entity<Block>> {
+        self.focused_edit_target(window, cx).or_else(|| {
             self.active_entity_id
                 .and_then(|entity_id| self.focusable_entity_by_id(entity_id))
-        });
-        let Some(focused_block) = target else {
-            return false;
-        };
+        })
+    }
+
+    /// 确保指定块的聚焦光标可见，必要时滚动视口，成功返回真。
+    fn ensure_focused_caret_visible(
+        &mut self,
+        target: Entity<Block>,
+        _window: &Window,
+        cx: &App,
+    ) -> bool {
         let Some(active_bounds) =
-            focused_block.read_with(cx, |block, _cx| block.active_selection_or_cursor_bounds())
+            target.read_with(cx, |block, _cx| block.active_selection_or_cursor_bounds())
         else {
             return false;
         };
 
         let viewport = self.scroll_handle.bounds();
-        let padding = px(20.0);
+        if viewport.size.height <= px(0.0) {
+            return false;
+        }
+        // 移动端视口可能只有几行高：留白按视口四分之一封顶，避免上下边界交叉来回跳。
+        let padding = px(20.0).min(viewport.size.height / 4.0).max(px(0.0));
         let top_limit = viewport.top() + padding;
         let bottom_limit = viewport.bottom() - padding;
         let mut offset = self.scroll_handle.offset();
@@ -447,10 +457,20 @@ impl Editor {
         if changed {
             let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
             offset.y = offset.y.min(px(0.0)).max(-max_offset_y);
+            // 在本帧 render 内直接写共享偏移：render_window 随后按新偏移挂载行，
+            // prepaint 的 clamp/绘制也会同帧使用它；若改为仅请求下帧落地，本帧
+            // 仍按旧偏移取行，新块可能未挂载而出现空白闪屏。
             self.scroll_handle.set_offset(offset);
         }
 
         true
+    }
+
+    /// 请求下一帧重绘（平台按帧投递，不走 16ms 定时器），用于布局后重试滚动跟随。
+    ///
+    /// `render` 内直接 `cx.notify()` 会被吞掉：必须通过窗口的下一帧回调再通知。
+    fn request_scroll_recheck_frame(window: &Window) {
+        window.request_animation_frame();
     }
 
     /// 应用挂起的滚动到视口请求（含布局后重试）。
@@ -463,33 +483,37 @@ impl Editor {
             return;
         }
 
-        // 占位间隔会打乱按位置索引子项的滚动，故用聚焦块边界做像素换算，其恒挂载。
-        let has_bounds = self.ensure_focused_caret_visible(window, cx);
-        if self.pending_scroll_recheck_after_layout {
+        // 没有焦点块也没有活动块（Android 启动恢复/阅读模式）时直接收尾，
+        // 否则会每帧重排重绘。
+        let Some(target) = self.active_scroll_target(window, cx) else {
+            self.pending_scroll_active_block_into_view = false;
             self.pending_scroll_recheck_after_layout = false;
-            self.schedule_scroll_recheck(cx);
+            self.scroll_recheck_without_bounds = false;
+            return;
+        };
+
+        let has_bounds = self.ensure_focused_caret_visible(target, window, cx);
+        if self.pending_scroll_recheck_after_layout {
+            // 首次滚动用的是上一帧的块边界/视口；等本帧布局绘制完成后再校正一次。
+            self.pending_scroll_recheck_after_layout = false;
+            Self::request_scroll_recheck_frame(window);
             return;
         }
 
         if !has_bounds {
-            self.schedule_scroll_recheck(cx);
+            // 新建块首帧尚无 last_bounds：最多再等一帧；仍拿不到就放弃，避免持续重绘。
+            if self.scroll_recheck_without_bounds {
+                self.pending_scroll_active_block_into_view = false;
+                self.scroll_recheck_without_bounds = false;
+            } else {
+                self.scroll_recheck_without_bounds = true;
+                Self::request_scroll_recheck_frame(window);
+            }
             return;
         }
 
         self.pending_scroll_active_block_into_view = false;
-        self.scroll_recheck_task = None;
-    }
-
-    /// 请求下一帧重绘，让待滚动在目标块布局后重试。`render` 内调用 `cx.notify()` 会被吞掉，
-    /// 若无此延迟重试，下次刷新要等外部通知（如约半秒后的光标闪烁）。
-    fn schedule_scroll_recheck(&mut self, cx: &mut Context<Self>) {
-        self.scroll_recheck_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
-            // 借用冲突（标题栏拖拽等嵌套派发）时跳过，下次布局/通知再重试。
-            let _ = update_entity_forgiving(&this, cx, |_this, cx| cx.notify());
-        }));
+        self.scroll_recheck_without_bounds = false;
     }
 
     /// 同步挂起的保存请求。
@@ -548,16 +572,41 @@ impl Editor {
         }
     }
 
-    /// 同步滚动视口尺寸（变化时请求活动块进入视口）。
-    fn sync_scroll_viewport(&mut self, viewport_size: Size<Pixels>, cx: &mut Context<Self>) {
+    /// 同步滚动视口尺寸（变化时请求活动块进入视口并保证布局后还有一帧校正）。
+    fn sync_scroll_viewport(
+        &mut self,
+        viewport_size: Size<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.last_scroll_viewport_size {
             Some(previous) if Self::viewport_size_changed(previous, viewport_size) => {
                 self.last_scroll_viewport_size = Some(viewport_size);
                 self.request_active_block_scroll_into_view(cx);
+                Self::request_scroll_recheck_frame(window);
             }
             Some(_) => {}
             None => {
                 self.last_scroll_viewport_size = Some(viewport_size);
+            }
+        }
+    }
+
+    /// 检测窗口内容视口变化（Android 软键盘显隐会直接改变高度）。
+    ///
+    /// 滚动容器 bounds 在本帧布局完成后才更新，所以这里先请求下一帧，
+    /// 让下一帧按新视口重新执行滚动跟随，避免光标被键盘盖住后不再校正。
+    fn sync_window_viewport(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let current = window.viewport_size();
+        match self.last_window_viewport_size {
+            Some(previous) if Self::viewport_size_changed(previous, current) => {
+                self.last_window_viewport_size = Some(current);
+                self.request_active_block_scroll_into_view(cx);
+                Self::request_scroll_recheck_frame(window);
+            }
+            Some(_) => {}
+            None => {
+                self.last_window_viewport_size = Some(current);
             }
         }
     }
@@ -1364,6 +1413,7 @@ impl Render for Editor {
             // 聚焦它不会弹出软键盘。否则返回键未命中动作会被系统当成退出应用。
             window.focus(&self.root_focus, cx);
         }
+        self.sync_window_viewport(window, cx);
         self.apply_pending_scroll_into_view(window, cx);
         if self.should_defer_large_document_refresh() {
             self.stable_snapshot_stale = true;
@@ -1381,7 +1431,7 @@ impl Render for Editor {
 
         let viewport_bounds = self.scroll_handle.bounds();
         let viewport_size = viewport_bounds.size;
-        self.sync_scroll_viewport(viewport_size, cx);
+        self.sync_scroll_viewport(viewport_size, window, cx);
 
         let theme = rgpui::Theme::global(cx).clone();
         #[cfg(target_os = "android")]
@@ -1578,6 +1628,9 @@ impl Render for Editor {
             .overflow_y_scroll()
             .scrollbar_width(px(0.0))
             .track_scroll(&self.scroll_handle)
+            // 移动端在正文区触摸（含开始拖动滚动）时保持当前焦点与软键盘，
+            // 避免每次下滑都先收键盘、下一帧聚焦又拉起造成输入法闪烁。
+            .keep_soft_keyboard()
             .on_hover(cx.listener(Self::on_editor_hover))
             .capture_any_mouse_down(cx.listener(Self::on_editor_capture_mouse_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_editor_mouse_down))
@@ -1605,6 +1658,21 @@ impl Render for Editor {
             .bg(theme.background)
             .relative()
             .child(scroll_content);
+
+        // 阅读模式：正文上方覆盖一层只拦截鼠标、不拦截滚动的命中层，
+        // 点按不会聚焦块/改写选区/勾选任务框/触发块内编辑控件；
+        // 触摸拖动仍以滚轮事件穿透到正文滚动容器。滚动条画在覆盖层之后，仍可拖动。
+        let content_area = if self.read_mode {
+            content_area.child(
+                div()
+                    .id("editor-read-mode-overlay")
+                    .absolute()
+                    .inset_0()
+                    .block_mouse_except_scroll(),
+            )
+        } else {
+            content_area
+        };
 
         let content_area = if show_custom_scrollbar {
             let scrollbar_editor = editor.clone();

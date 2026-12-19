@@ -1833,6 +1833,7 @@ impl PreferencesWindow {
             ShortcutCommand::ExitCodeBlock => i18n.t("keys_exit_code_block", &[]),
             ShortcutCommand::SaveDocument => i18n.t("keys_save_document", &[]),
             ShortcutCommand::SaveDocumentAs => i18n.t("keys_save_document_as", &[]),
+            ShortcutCommand::NewDocument => i18n.t("keys_new_document", &[]),
             ShortcutCommand::NewWindow => i18n.t("keys_new_window", &[]),
             ShortcutCommand::OpenFile => i18n.t("keys_open_file", &[]),
             ShortcutCommand::QuitApplication => i18n.t("keys_quit_application", &[]),

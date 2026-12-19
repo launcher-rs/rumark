@@ -15,7 +15,7 @@ use crate::components::{
     BlockKind, CheckForUpdates, CloseWindow, ConvertParagraph, InlineFormat, InsertBulletedList,
     InsertCodeBlock, InsertImage, InsertLink, InsertMathBlock, InsertNumberedList,
     InsertParagraphAbove, InsertParagraphBelow, InsertQuote, InsertSeparator, InsertTable,
-    InsertTaskList, NewWindow, NoRecentFiles, OpenPreferences, QuitApplication,
+    InsertTaskList, NewWindow, NoRecentFiles, OpenPreferences,
 };
 use crate::i18n::I18nSnapshot;
 
@@ -187,6 +187,11 @@ fn op_toggle_view(editor: &mut Editor, _window: &mut Window, cx: &mut Context<Ed
     editor.toggle_view_mode_from_ui(cx);
 }
 
+/// 切换移动端编辑/阅读模式。
+fn op_toggle_read_mode(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    editor.toggle_read_mode_from_ui(window, cx);
+}
+
 fn op_toggle_workspace(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
     editor.toggle_workspace_drawer(window, cx);
 }
@@ -349,11 +354,13 @@ fn sheet_divider(theme: &Theme) -> AnyElement {
 
 /// 桌面专属菜单动作：Android 只有单窗口且没有桌面更新器/独立偏好窗口，
 /// 这些项在移动端菜单弹层里隐藏，避免点了无效或打开第二个窗口。
+///
+/// 退出应用不在此列：Android 退出会先走未保存确认，结束后由平台层调用
+/// `ANativeActivity_finish` 真正结束 Activity（而非只把任务退到后台）。
 fn is_desktop_only_menu_action(action: &dyn Action) -> bool {
     let any = action.as_any();
     any.is::<NewWindow>()
         || any.is::<CloseWindow>()
-        || any.is::<QuitApplication>()
         || any.is::<OpenPreferences>()
         || any.is::<CheckForUpdates>()
 }
@@ -432,6 +439,36 @@ fn push_owned_menu_sheet_items(
 }
 
 impl Editor {
+    /// 切换移动端阅读/编辑模式。
+    ///
+    /// 进入阅读模式时记录当前编辑焦点并收起软键盘，正文覆盖只允许滚动的
+    /// 拦截层，阅读/滑动不会聚焦块、改写选区或误触任务框等编辑控件；
+    /// 切回编辑模式时恢复原块焦点并重新滚动到光标处。
+    pub(super) fn toggle_read_mode_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_mode {
+            self.read_mode = false;
+            let restore = self
+                .read_mode_restore_focus
+                .take()
+                .filter(|id| self.focusable_entity_by_id(*id).is_some())
+                .or_else(|| self.first_focusable_entity_id(cx));
+            if let Some(id) = restore {
+                self.focus_block(id);
+            }
+        } else {
+            let focused = self.focused_edit_target_entity_id(window, cx);
+            self.read_mode_restore_focus = focused.or(self.active_entity_id).or(self.pending_focus);
+            self.read_mode = true;
+            self.pending_focus = None;
+            self.mobile_sheet = None;
+            self.mobile_quick_bar = None;
+            self.end_block_pointer_selection_sessions(cx);
+            self.clear_cross_block_selection(cx);
+            window.blur();
+        }
+        cx.notify();
+    }
+
     /// 关闭移动端底部弹层/快捷栏，返回是否确实关闭了一个可见浮层。
     pub(super) fn dismiss_mobile_overlays(&mut self, cx: &mut Context<Self>) -> bool {
         let had_sheet = self.mobile_sheet.take().is_some();
@@ -470,8 +507,8 @@ impl Editor {
         } else {
             base
         };
-        // 顶栏左右内边距 12×2 + 撤销/重做/保存三个 44pt 图标按钮 + 三个 12px 间距。
-        const RESERVED_WIDTH: f32 = 12.0 * 2.0 + 44.0 * 3.0 + 12.0 * 3.0;
+        // 顶栏左右内边距 12×2 + 阅读模式/撤销/重做/保存四个 44pt 图标按钮 + 四个 12px 间距。
+        const RESERVED_WIDTH: f32 = 12.0 * 2.0 + 44.0 * 4.0 + 12.0 * 4.0;
         const TITLE_FONT_SIZE: f32 = 16.0;
         let max_chars =
             (((viewport_width - RESERVED_WIDTH) / TITLE_FONT_SIZE).floor() as usize).clamp(6, 24);
@@ -484,7 +521,7 @@ impl Editor {
         }
     }
 
-    /// 渲染 Android 顶栏：文档标题 + 撤销/重做/保存图标按钮（菜单入口在底部工具条）。
+    /// 渲染 Android 顶栏：文档标题 + 编辑/阅读切换/撤销/重做/保存图标按钮（菜单入口在底部工具条）。
     pub(super) fn render_mobile_top_bar(
         &self,
         theme: &Theme,
@@ -494,11 +531,27 @@ impl Editor {
     ) -> AnyElement {
         let editor = cx.entity();
         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-        let can_undo = !self.undo_history.is_empty();
-        let can_redo = !self.redo_history.is_empty();
+        let can_undo = !self.undo_history.is_empty() && !self.read_mode;
+        let can_redo = !self.redo_history.is_empty() && !self.read_mode;
+        // 编辑态用书本图标进入阅读模式；阅读态用眼睛图标并高亮，点按切回编辑。
+        let (mode_icon, mode_label) = if self.read_mode {
+            (IconName::Eye, i18n.t("mobile_exit_read_mode", &[]))
+        } else {
+            (IconName::BookOpen, i18n.t("mobile_enter_read_mode", &[]))
+        };
         AppBar::new("android-app-bar")
             .bg(theme.title_bar)
             .title(self.mobile_document_title(i18n, viewport_width))
+            .action(
+                Button::new("mobile-mode-button")
+                    .icon(mode_icon)
+                    .aria_label(mode_label.clone())
+                    .tooltip(mode_label)
+                    .selected(self.read_mode)
+                    .ghost()
+                    .keep_soft_keyboard()
+                    .on_click(mobile_action_click(editor.clone(), op_toggle_read_mode)),
+            )
             .action(
                 Button::new("mobile-undo-button")
                     .icon(IconName::Undo2)
@@ -545,33 +598,37 @@ impl Editor {
         let editor = cx.entity();
         let keyboard_open = soft_keyboard_visible(window);
         let active_quick_kind = self.mobile_quick_bar.unwrap_or(MobileSheetKind::Format);
-        let entries: [(IconName, String, MobileOp, Option<MobileSheetKind>); 5] = [
-            (
+        // 阅读模式隐藏格式/插入/段落入口，只保留菜单、查找与视图，
+        // 避免阅读时误触块编辑动作。
+        let mut entries: Vec<(IconName, String, MobileOp, Option<MobileSheetKind>)> =
+            Vec::with_capacity(5);
+        if !self.read_mode {
+            entries.push((
                 IconName::Palette,
                 i18n.t("mobile_format_title", &[]),
                 op_open_format_sheet,
                 Some(MobileSheetKind::Format),
-            ),
-            (
+            ));
+            entries.push((
                 IconName::Plus,
                 i18n.t("context_insert", &[]),
                 op_open_insert_sheet,
                 Some(MobileSheetKind::Insert),
-            ),
-            (
+            ));
+            entries.push((
                 IconName::ALargeSmall,
                 i18n.t("context_paragraph", &[]),
                 op_open_paragraph_sheet,
                 Some(MobileSheetKind::Paragraph),
-            ),
-            (IconName::Search, i18n.t("find_label", &[]), op_find, None),
-            (
-                IconName::LayoutDashboard,
-                i18n.t("mobile_view_title", &[]),
-                op_open_view_sheet,
-                Some(MobileSheetKind::View),
-            ),
-        ];
+            ));
+        }
+        entries.push((IconName::Search, i18n.t("find_label", &[]), op_find, None));
+        entries.push((
+            IconName::LayoutDashboard,
+            i18n.t("mobile_view_title", &[]),
+            op_open_view_sheet,
+            Some(MobileSheetKind::View),
+        ));
         let mut bar = h_flex()
             .id("mobile-bottom-toolbar")
             .w_full()
@@ -627,7 +684,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.mobile_sheet.is_some() || !soft_keyboard_visible(window) {
+        if self.read_mode || self.mobile_sheet.is_some() || !soft_keyboard_visible(window) {
             return None;
         }
         let kind = match self.mobile_quick_bar.unwrap_or(MobileSheetKind::Format) {
@@ -897,17 +954,42 @@ impl Editor {
         let viewport_height = f32::from(window.viewport_size().height.max(px(1.0)));
         let sheet_height = (viewport_height * 0.62).clamp(220.0, 560.0);
         let bottom_inset = bottom_safe_area(window);
+        // 菜单弹层头部固定放「退出」按钮：软键盘展开时弹层变矮、列表需滚动，
+        // 退出入口仍应一眼可见、一点即达。
+        let mut sheet_actions = h_flex().items_center().gap(px(8.0));
+        if kind == MobileSheetKind::Menu {
+            let quit_editor = editor.clone();
+            sheet_actions = sheet_actions.child(
+                Button::new("mobile-sheet-quit")
+                    .label(i18n.t("menu_file_quit", &[]))
+                    .secondary()
+                    .compact()
+                    .on_click(
+                        move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                            quit_editor.update(cx, |editor, cx| {
+                                editor.mobile_sheet = None;
+                                cx.notify();
+                            });
+                            crate::app_menu::dispatch_menu_action(
+                                &crate::components::QuitApplication,
+                                cx,
+                            );
+                        },
+                    ),
+            );
+        }
+        let sheet_actions = sheet_actions.child(
+            Button::new("mobile-sheet-close")
+                .label(close_label)
+                .secondary()
+                .compact()
+                .on_click(mobile_action_click(close_editor.clone(), op_noop)),
+        );
         let sheet = BottomSheet::new()
             .size(BottomSheetSize::Custom)
             .height(px(sheet_height))
             .title(sheet_title(kind, i18n))
-            .actions(
-                Button::new("mobile-sheet-close")
-                    .label(close_label)
-                    .secondary()
-                    .compact()
-                    .on_click(mobile_action_click(close_editor.clone(), op_noop)),
-            )
+            .actions(sheet_actions)
             .content(
                 // 用 `overflow_y_scrollbar()`（`Scrollable` 包装）而不是裸 `overflow_y_scroll`：
                 // 前者由 `Scrollable` 维护受跟踪的滚动句柄并限制单轴滚动，触摸拖动才能滚动。
@@ -1200,3 +1282,110 @@ impl Editor {
 
 /// 占位动作：关闭弹层由点击闭包统一完成，无需额外逻辑。
 fn op_noop(_editor: &mut Editor, _window: &mut Window, _cx: &mut Context<Editor>) {}
+
+#[cfg(test)]
+mod tests {
+    use rgpui::{AppContext as _, TestAppContext};
+
+    use super::Editor;
+    use crate::components::{
+        BlockEvent, BlockKind, CloseWindow, NewDocument, NewWindow, OpenPreferences,
+        QuitApplication,
+    };
+
+    /// 与 `editor::tests` 一致的测试应用初始化。
+    fn init(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::i18n::init_with_language_id(cx, "en-US");
+            rgpui::theme::init(cx);
+            crate::components::init(cx);
+            crate::app_menu::init_pending_application_quit_for_test(cx);
+        });
+    }
+
+    /// 移动端菜单应显示退出与新建文档，隐藏多窗口/偏好等桌面专属动作。
+    #[test]
+    fn mobile_menu_keeps_quit_and_new_document_actions() {
+        assert!(
+            !super::is_desktop_only_menu_action(&QuitApplication),
+            "Android 菜单需要退出入口"
+        );
+        assert!(!super::is_desktop_only_menu_action(&NewDocument));
+        assert!(super::is_desktop_only_menu_action(&NewWindow));
+        assert!(super::is_desktop_only_menu_action(&CloseWindow));
+        assert!(super::is_desktop_only_menu_action(&OpenPreferences));
+    }
+
+    /// 进入阅读模式会记住编辑焦点、清空挂起焦点；切回编辑模式恢复原块焦点。
+    #[rgpui::test]
+    async fn read_mode_toggle_saves_and_restores_edit_focus(cx: &mut TestAppContext) {
+        init(cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "# Title\n\nbody".to_string(), None)
+        });
+        // 首帧渲染应用初始 pending_focus，让首块真正获焦。
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        let first_id =
+            editor.read_with(cx, |editor, _| editor.document.root_blocks()[0].entity_id());
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.toggle_read_mode_from_ui(window, cx);
+                assert!(editor.read_mode, "应进入阅读模式");
+                assert!(editor.pending_focus.is_none(), "进入阅读模式应清空挂起焦点");
+                assert_eq!(editor.read_mode_restore_focus, Some(first_id));
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.toggle_read_mode_from_ui(window, cx);
+                assert!(!editor.read_mode, "应切回编辑模式");
+                assert_eq!(editor.pending_focus, Some(first_id), "应恢复原块焦点");
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focused = editor.read(cx).focusable_entity_by_id(first_id).unwrap();
+            assert!(
+                focused.read(cx).focus_handle.is_focused(window),
+                "切回编辑模式后原块应重新获焦"
+            );
+        });
+    }
+
+    /// 阅读模式下块事件不聚焦、不修改任务勾选状态。
+    #[rgpui::test]
+    async fn read_mode_ignores_edit_block_events(cx: &mut TestAppContext) {
+        init(cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "- [ ] todo".to_string(), None));
+        let task = editor.read_with(cx, |editor, _| editor.document.root_blocks()[0].clone());
+        assert_eq!(
+            task.read_with(cx, |task, _cx| task.kind()),
+            BlockKind::TaskListItem { checked: false }
+        );
+
+        editor.update(cx, |editor, cx| {
+            editor.read_mode = true;
+            editor.pending_focus = None;
+            editor.on_block_event(task.clone(), &BlockEvent::ToggleTaskChecked, cx);
+            editor.on_block_event(task.clone(), &BlockEvent::RequestFocus, cx);
+            assert!(
+                editor.pending_focus.is_none(),
+                "阅读模式 RequestFocus 不应请求聚焦",
+            );
+            assert_eq!(
+                task.read(cx).kind(),
+                BlockKind::TaskListItem { checked: false },
+                "阅读模式不应切换任务勾选",
+            );
+            assert!(editor.serialized_document_text(cx).contains("[ ]"));
+        });
+    }
+}

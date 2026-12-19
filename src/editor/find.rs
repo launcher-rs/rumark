@@ -79,6 +79,9 @@ impl Editor {
         let replace = cx.new(|cx| InputState::new(window, cx).submit_on_enter(true));
         cx.subscribe(&query, Self::on_find_input_event).detach();
         cx.subscribe(&replace, Self::on_find_input_event).detach();
+        // 软键盘逐字输入（IME 组合串）只更新输入控件并 notify，不发
+        // `InputEvent::Change`；观察实体才能让计数/高亮随输入即时刷新。
+        cx.observe(&query, Self::on_find_query_changed).detach();
         self.find_bar = Some(FindBarState {
             query: query.clone(),
             replace,
@@ -150,6 +153,30 @@ impl Editor {
             }
             _ => {}
         }
+    }
+
+    /// 查询框内容变化后的重搜调度（含 IME 组合串更新）。
+    ///
+    /// 与 `search_key` 中已计算过的查询词一致时忽略：光标移动/选区变化也会
+    /// notify，不必因此反复排队全量扫描。
+    fn on_find_query_changed(&mut self, query: Entity<InputState>, cx: &mut Context<Self>) {
+        let Some(bar) = self.find_bar.as_ref() else {
+            return;
+        };
+        if bar.query.entity_id() != query.entity_id() {
+            return;
+        }
+        let value = query.read(cx).value().to_string();
+        let computed_query = bar.search_key.as_ref().map(|key| key.2.as_str());
+        if computed_query == Some(value.as_str()) {
+            return;
+        }
+        // Android 输入法逐字提交时每次都走这里；后台定时回调在空闲期可能
+        // 等不到下一拍输入唤醒，直接同步重算保证计数与高亮即时跟随。
+        #[cfg(target_os = "android")]
+        self.refresh_find_matches(cx);
+        #[cfg(not(target_os = "android"))]
+        self.schedule_find_matches_refresh(cx);
     }
 
     /// 取当前查询文本与匹配选项（查找栏关闭时返回空）。
@@ -345,6 +372,11 @@ impl Editor {
 
     /// 替换当前匹配：重算匹配后替换序号处区间，锚点留在原地以便连续替换。
     fn replace_current_find_match(&mut self, cx: &mut Context<Self>) {
+        // 阅读模式只读：即使有残留键盘事件也不能改写文档。
+        if self.read_mode {
+            cx.notify();
+            return;
+        }
         // 锚点取自 `bar.matches`：按钮与回车两条路径都可能赶在防抖执行前触发，
         // 未刷新时会替换到旧查询的匹配上，因此入口先确保命中是最新的。
         self.ensure_find_matches(cx);
@@ -381,6 +413,10 @@ impl Editor {
 
     /// 全部替换：从后向前应用全部匹配，一次撤销可整体还原。
     fn replace_all_find_matches(&mut self, cx: &mut Context<Self>) {
+        if self.read_mode {
+            cx.notify();
+            return;
+        }
         // 下面会按当前查询重算全量匹配，无需先刷新 `bar.matches`；只需取消
         // 残留的防抖任务，避免替换完成后再触发一次多余的重搜与跳转。
         if let Some(bar) = self.find_bar.as_mut() {
@@ -462,6 +498,10 @@ impl Editor {
     }
 
     /// 渲染底部查找栏（内容区与状态栏之间，无匹配时计数位显示提示）。
+    ///
+    /// 桌面保持单行紧凑布局；Android 窄屏拆成两行：首行始终是「输入框 + 计数 +
+    /// 上一个/下一个 + 关闭」便于随手关闭，次行放匹配选项与替换控件，
+    /// 阅读模式下隐藏替换控件只保留查找导航。
     pub(super) fn render_find_bar(
         &self,
         theme: &Theme,
@@ -505,12 +545,113 @@ impl Editor {
         } else {
             word_button.secondary()
         };
-        // 移动端窄屏：查询框占满剩余宽度，桌面保持固定 220px。
-        let query_input = if cfg!(target_os = "android") {
-            div().flex_1().min_w(px(120.0))
-        } else {
-            div().w(px(220.0))
-        };
+        if cfg!(target_os = "android") {
+            let mut query_row = h_flex().w_full().items_center().gap(px(6.0)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(80.0))
+                    .keep_soft_keyboard()
+                    .child(Input::new(&query)),
+            );
+            if !count.is_empty() {
+                query_row = query_row.child(
+                    div()
+                        .min_w(px(44.0))
+                        .flex_shrink_0()
+                        .text_size(px(t.dialog_body_size))
+                        .text_color(theme.muted_foreground)
+                        .child(count),
+                );
+            }
+            let query_row = query_row
+                .child(
+                    Button::new("find-prev")
+                        .icon(IconName::ArrowUp)
+                        .aria_label(prev_label.clone())
+                        .tooltip(prev_label)
+                        .secondary()
+                        .compact()
+                        .keep_soft_keyboard()
+                        .on_click(cx.listener(Self::on_find_prev)),
+                )
+                .child(
+                    Button::new("find-next")
+                        .icon(IconName::ArrowDown)
+                        .aria_label(next_label.clone())
+                        .tooltip(next_label)
+                        .secondary()
+                        .compact()
+                        .keep_soft_keyboard()
+                        .on_click(cx.listener(Self::on_find_next)),
+                )
+                .child(
+                    Button::new("find-close")
+                        .icon(IconName::Close)
+                        .aria_label(close_label.clone())
+                        .tooltip(close_label)
+                        .secondary()
+                        .compact()
+                        .keep_soft_keyboard()
+                        .on_click(cx.listener(Self::on_find_close)),
+                );
+            let mut replace_row = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.0))
+                .flex_wrap()
+                .child(
+                    case_button
+                        .keep_soft_keyboard()
+                        .on_click(cx.listener(Self::on_find_toggle_case)),
+                )
+                .child(
+                    word_button
+                        .keep_soft_keyboard()
+                        .on_click(cx.listener(Self::on_find_toggle_word)),
+                );
+            if !self.read_mode {
+                replace_row = replace_row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(90.0))
+                            .keep_soft_keyboard()
+                            .child(Input::new(&replace)),
+                    )
+                    .child(
+                        Button::new("find-replace")
+                            .label(replace_label)
+                            .secondary()
+                            .compact()
+                            .keep_soft_keyboard()
+                            .on_click(cx.listener(Self::on_find_replace)),
+                    )
+                    .child(
+                        Button::new("find-replace-all")
+                            .label(replace_all_label)
+                            .secondary()
+                            .compact()
+                            .keep_soft_keyboard()
+                            .on_click(cx.listener(Self::on_find_replace_all)),
+                    );
+            }
+            return Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(d.editor_padding))
+                    .py(px(6.0))
+                    .bg(theme.popover)
+                    .border_t(px(d.dialog_border_width))
+                    .border_color(theme.border)
+                    .child(query_row)
+                    .child(replace_row)
+                    .into_any_element(),
+            );
+        }
         Some(
             div()
                 .w_full()
@@ -532,7 +673,7 @@ impl Editor {
                         .text_color(theme.muted_foreground)
                         .child(i18n.t("find_label", &[])),
                 )
-                .child(query_input.child(Input::new(&query)))
+                .child(div().w(px(220.0)).child(Input::new(&query)))
                 .child(
                     div()
                         .min_w(px(56.0))
@@ -796,6 +937,52 @@ mod tests {
             assert_eq!(editor.find_bar.as_ref().unwrap().matches, before);
         });
 
+        cx.quit();
+    }
+
+    #[rgpui::test]
+    async fn find_query_observer_refreshes_on_ime_composition(cx: &mut TestAppContext) {
+        init(cx);
+        let handle = cx.update(|cx| {
+            cx.open_window(rgpui::WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut editor =
+                        Editor::from_markdown(cx, "alpha beta alpha".to_string(), None);
+                    editor.open_find_bar(window, cx);
+                    editor
+                })
+            })
+            .expect("test window should open")
+        });
+        let query = handle
+            .read_with(cx, |editor, _cx| {
+                editor
+                    .find_bar
+                    .as_ref()
+                    .expect("查找栏应已打开")
+                    .query
+                    .clone()
+            })
+            .expect("test window should be readable");
+
+        // `set_value` 只更新控件内容并 notify，不发 `InputEvent::Change`；
+        // 模拟 Android 软键盘组合串输入时也要即时触发重搜。
+        handle
+            .update(cx, |_editor, window, cx| {
+                query.update(cx, |state, cx| state.set_value("beta", window, cx));
+            })
+            .expect("test window should be updateable");
+        cx.executor().advance_clock(super::FIND_DEBOUNCE);
+        cx.run_until_parked();
+
+        handle
+            .update(cx, |editor, _window, _cx| {
+                let bar = editor.find_bar.as_ref().expect("查找栏应仍打开");
+                assert_eq!(bar.matches.len(), 1, "组合串更新后应刷新匹配计数");
+                assert_eq!(bar.matches[0], 6..10);
+                assert!(bar.search_key.is_some(), "重搜后应记录新的搜索键");
+            })
+            .expect("test window should be updateable");
         cx.quit();
     }
 
@@ -1065,5 +1252,35 @@ mod tests {
             Editor::apply_replacements_to_source(source, std::slice::from_ref(&out_of_bounds), "x"),
             source
         );
+    }
+
+    /// 阅读模式即使收到替换入口也不能改写文档。
+    #[rgpui::test]
+    async fn read_mode_ignores_find_replace_actions(cx: &mut TestAppContext) {
+        init(cx);
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let mut editor = Editor::from_markdown(cx, "alpha".to_string(), None);
+            let query =
+                cx.new(|cx| rgpui::input_ui::InputState::new(window, cx).default_value("alpha"));
+            let replace =
+                cx.new(|cx| rgpui::input_ui::InputState::new(window, cx).default_value("beta"));
+            editor.find_bar = Some(super::FindBarState {
+                query,
+                replace,
+                match_case: false,
+                whole_word: false,
+                matches: Vec::new(),
+                index: 0,
+                debounce_task: None,
+                search_key: None,
+            });
+            editor.read_mode = true;
+            editor
+        });
+        editor.update(cx, |editor, cx| {
+            editor.replace_all_find_matches(cx);
+            editor.replace_current_find_match(cx);
+            assert_eq!(editor.serialized_document_text(cx), "alpha");
+        });
     }
 }

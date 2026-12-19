@@ -197,7 +197,7 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         let dir = std::env::var("SystemRoot")
             .map(|root| format!("{root}\\Fonts"))
             .unwrap_or_else(|_| "C:\\Windows\\Fonts".to_string());
-        [
+        let mut candidates: Vec<(String, usize)> = [
             ("NotoSansSC-Regular.ttf", 0),
             ("NotoSansSC-Regular.otf", 0),
             ("NotoSansSC-VF.ttf", 0),
@@ -207,7 +207,18 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         ]
         .into_iter()
         .map(|(name, index)| (format!("{dir}\\{name}"), index))
-        .collect()
+        .collect();
+        // 用户级安装的字体落在 LocalAppData，不一定同步进系统字体目录。
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            for (name, index) in [
+                ("NotoSansSC-Regular.ttf", 0),
+                ("NotoSansSC-Regular.otf", 0),
+                ("NotoSansSC-VF.ttf", 0),
+            ] {
+                candidates.push((format!("{local}\\Microsoft\\Windows\\Fonts\\{name}"), index));
+            }
+        }
+        candidates
     }
     #[cfg(target_os = "macos")]
     {
@@ -221,7 +232,15 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         .map(|(path, index)| (path.to_string(), index))
         .collect()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        android_cjk_candidates()
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_os = "android")
+    ))]
     {
         [
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
@@ -233,6 +252,28 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         .map(|(path, index)| (path.to_string(), index))
         .collect()
     }
+}
+
+/// Android 系统字体目录的中文字体候选（与 Linux 路径不同，Android 为只读 `/system/fonts`）。
+///
+/// AOSP 的 `NotoSansCJK-Regular.ttc` 是字体集合，面顺序为 JP/KR/SC/TC（再往后是 Mono），
+/// 简体中文面固定在下标 2；单独的 `NotoSansSC` 文件与旧版 `DroidSansFallback` 用下标 0。
+#[cfg(any(target_os = "android", test))]
+fn android_cjk_candidates() -> Vec<(String, usize)> {
+    [
+        ("/system/fonts/NotoSansSC-Regular.ttf", 0),
+        ("/system/fonts/NotoSansSC-Regular.otf", 0),
+        ("/system/fonts/NotoSansCJKsc-Regular.otf", 0),
+        ("/system/fonts/NotoSansCJK-Regular.ttc", 2),
+        ("/system/fonts/NotoSerifCJKsc-Regular.otf", 0),
+        ("/system/fonts/NotoSerifCJK-Regular.ttc", 2),
+        ("/system/fonts/DroidSansFallbackFull.ttf", 0),
+        ("/system/fonts/DroidSansFallback.ttf", 0),
+        ("/product/fonts/NotoSansCJK-Regular.ttc", 2),
+    ]
+    .into_iter()
+    .map(|(path, index)| (path.to_string(), index))
+    .collect()
 }
 
 /// 文档是否含中文字符（含全角标点与日文假名，排版同按等宽处理）。
@@ -1346,6 +1387,23 @@ mod tests {
         let bytes = render_pdf_bytes(markdown, &test_options()).expect("渲染成功");
         assert!(bytes.starts_with(b"%PDF"));
         assert!(bytes.len() < 2_000_000, "子集化失效？体积：{}", bytes.len());
+    }
+
+    #[test]
+    fn android_candidates_pick_simplified_chinese_collection_face() {
+        let candidates = super::android_cjk_candidates();
+        let main = candidates
+            .iter()
+            .find(|(path, _)| path == "/system/fonts/NotoSansCJK-Regular.ttc")
+            .expect("应包含 AOSP 中文字体集合");
+        // AOSP NotoSansCJK 集合顺序为 JP/KR/SC/TC，简体中文面在下标 2。
+        assert_eq!(main.1, 2);
+        assert!(
+            candidates.iter().any(|(path, index)| path
+                == "/system/fonts/DroidSansFallbackFull.ttf"
+                && *index == 0),
+            "旧设备应回退 DroidSansFallback"
+        );
     }
 
     #[test]

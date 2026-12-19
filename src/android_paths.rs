@@ -94,6 +94,11 @@ pub(crate) fn remember_saved_copy(
     Some(target)
 }
 
+/// 读取导入副本记录的源 SAF URI 侧车文件名（与 Java `RgpuiPathPicker` 一致）。
+const SOURCE_URI_SIDECAR: &str = ".rgpui-source-uri";
+/// 文件选择器导入副本的目录名前缀（位于应用私有 files 目录下）。
+const IMPORT_DIR_PREFIX: &str = "rgpui-import-";
+
 /// 读取保存副本记录的 SAF 目标 URI（无侧车或内容为空时返回 `None`）。
 pub(crate) fn saved_uri_for_path(path: &Path) -> Option<String> {
     let dir = path.parent()?;
@@ -102,4 +107,32 @@ pub(crate) fn saved_uri_for_path(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(sidecar).ok()?;
     let uri = text.trim();
     (!uri.is_empty()).then(|| uri.to_string())
+}
+
+/// 解析当前本地路径对应的原 SAF 文档 URI。
+///
+/// 两类私有副本需要识别：另存成功后保留的 `saved/<uuid>/<name>` 副本
+/// 记录在 `<saved>/<uuid>.uri`；系统文件选择器打开的已有文档副本放在
+/// `files/rgpui-import-<uuid>/`，其源 URI 写在同一目录的隐藏侧车里。
+/// 拿到 URI 后保存可直接写回原位置，而不再弹出系统另存对话框。
+pub(crate) fn document_uri_for_path(path: &Path) -> Option<String> {
+    saved_uri_for_path(path).or_else(|| import_source_uri(path))
+}
+
+/// 读取文件选择器导入目录中的源 SAF URI 侧车。
+fn import_source_uri(path: &Path) -> Option<String> {
+    if !is_private_path(path) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let dir_name = parent.file_name()?.to_str()?;
+    if !dir_name.starts_with(IMPORT_DIR_PREFIX) {
+        return None;
+    }
+    let text = std::fs::read_to_string(parent.join(SOURCE_URI_SIDECAR)).ok()?;
+    let uri = text.trim();
+    // 只接受 SAF 文档 URI，避免异常侧车内容把普通路径当 URI 写入。
+    uri.starts_with("content://")
+        .then(|| uri.to_string())
+        .filter(|uri| uri.len() > "content://".len())
 }

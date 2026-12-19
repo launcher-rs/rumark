@@ -20,6 +20,43 @@ pub(super) struct SavedTarget {
     pub(super) uri: Option<String>,
 }
 
+/// 保存动作的去向判定结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveDestination<'a> {
+    /// Android 已有 SAF 目标：原地写回该 URI（不弹系统另存框）。
+    AndroidUri(&'a str),
+    /// Android 私有目录副本（无源 URI）：弹另存框导出到用户位置。
+    AndroidPrivateCopy,
+    /// 普通本地已有路径：后台直接覆盖写盘。
+    ExistingPath,
+    /// 新建文档尚无路径：首次保存弹另存框选择位置。
+    NewFilePrompt,
+}
+
+/// 判定保存去向（纯函数，便于覆盖 Android 分支的回归测试）。
+///
+/// 已有 `content://` 源 URI 的文档必须原地写回；只有无 URI 的私有副本与
+/// 尚无路径的新文档才弹另存框。非 Android 平台忽略 URI 与私有路径概念。
+fn plan_save_destination<'a>(
+    file_path: Option<&Path>,
+    document_uri: Option<&'a str>,
+    android: bool,
+    private_path: bool,
+) -> SaveDestination<'a> {
+    if file_path.is_none() {
+        return SaveDestination::NewFilePrompt;
+    }
+    if android {
+        if let Some(uri) = document_uri.filter(|uri| uri.starts_with("content://")) {
+            return SaveDestination::AndroidUri(uri);
+        }
+        if private_path {
+            return SaveDestination::AndroidPrivateCopy;
+        }
+    }
+    SaveDestination::ExistingPath
+}
+
 /// 把字节写入另存目标并在需要时提交（Android SAF 导出到用户选择的位置）。
 ///
 /// 普通平台按本地路径原子写盘；Android SAF 目标先写临时文件、留一份应用私有
@@ -252,6 +289,7 @@ impl Editor {
             Ok(()) => {
                 let close_after_save = self.pending_close_after_save;
                 let replace_after_save = self.pending_drop_replace_after_save;
+                let new_document_after_save = self.pending_new_document_after_save;
                 self.apply_successful_save(saved_path, saved_uri, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 let changed_during_write = self.serialized_document_text(cx) != written_markdown;
@@ -260,7 +298,15 @@ impl Editor {
                     self.pending_window_edited = true;
                 }
                 window.set_window_edited(false);
-                if replace_after_save {
+                if new_document_after_save {
+                    if changed_during_write {
+                        // 写盘期间的修改还没落盘：排期再存一次，完成后再新建。
+                        self.pending_save = true;
+                    } else {
+                        self.reset_to_blank_new_document(cx);
+                        window.set_window_edited(false);
+                    }
+                } else if replace_after_save {
                     self.replace_after_successful_save(window, cx);
                 } else if close_after_save {
                     if changed_during_write {
@@ -278,6 +324,9 @@ impl Editor {
                 }
                 if self.pending_drop_replace_after_save {
                     self.abort_pending_drop_replace_after_save(cx);
+                }
+                if self.pending_new_document_after_save {
+                    self.abort_pending_new_document_after_save(cx);
                 }
                 Self::show_save_failed_prompt(window, err.to_string(), cx);
             }
@@ -415,6 +464,7 @@ impl Editor {
         let weak_editor_for_write_error = weak_editor.clone();
         let window_handle = window.window_handle();
         let should_close_after_save = self.pending_close_after_save;
+        let should_new_document_after_save = self.pending_new_document_after_save;
 
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let save_path = match prompt.await {
@@ -425,6 +475,9 @@ impl Editor {
                         if should_close_after_save {
                             this.discard_pending_close_after_save(cx);
                         }
+                        if should_new_document_after_save {
+                            this.abort_pending_new_document_after_save(cx);
+                        }
                         cx.notify();
                     });
                     return;
@@ -434,6 +487,9 @@ impl Editor {
                         this.save_prompt_pending = false;
                         if should_close_after_save {
                             this.discard_pending_close_after_save(cx);
+                        }
+                        if should_new_document_after_save {
+                            this.abort_pending_new_document_after_save(cx);
                         }
                         cx.notify();
                     });
@@ -463,6 +519,9 @@ impl Editor {
                         if should_close_after_save {
                             this.discard_pending_close_after_save(cx);
                         }
+                        if should_new_document_after_save {
+                            this.abort_pending_new_document_after_save(cx);
+                        }
                         cx.notify();
                     });
                     show_save_error(window_handle, err.to_string(), cx).await;
@@ -474,11 +533,21 @@ impl Editor {
             let _ = weak_editor.update(cx, move |this, cx| {
                 this.save_prompt_pending = false;
                 this.end_busy(BusyOperation::Saving, cx);
+                let new_document_after_save = this.pending_new_document_after_save;
                 this.apply_successful_save(saved.path, saved.uri, cx);
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
-                if this.serialized_document_text(cx) != written {
+                let changed_during_write = this.serialized_document_text(cx) != written;
+                if changed_during_write {
                     this.document_dirty = true;
                     this.pending_window_edited = true;
+                }
+                if new_document_after_save {
+                    if changed_during_write {
+                        // 写盘期间的修改还没落盘：排期再存一次，完成后再新建。
+                        this.pending_save = true;
+                    } else {
+                        this.reset_to_blank_new_document(cx);
+                    }
                 }
                 cx.notify();
             });
@@ -497,34 +566,48 @@ impl Editor {
     }
 
     /// 保存文档：有路径直接写，无路径走另存弹框。
+    ///
+    /// Android 上已有文档若恢复出原 SAF URI（系统文件选择器导入的源文档，或
+    /// 另存成功时记录的目标），直接原地覆盖写回，不再弹系统另存对话框；
+    /// 只有没有源 URI 的私有副本（旧缓存/无侧车数据）才退回另存弹框，
+    /// 新建文档（无路径）首次保存仍走系统另存弹框选择位置。
     pub(crate) fn save_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.document_loading {
             return;
         }
-        if let Some(path) = self.file_path.clone() {
-            #[cfg(target_os = "android")]
-            {
-                // 已记住 SAF 目标：直接覆盖写回原文档，不再弹系统另存对话框。
-                if let Some(uri) = self
-                    .document_uri
-                    .clone()
-                    .filter(|uri| uri.starts_with("content://"))
-                {
-                    self.save_to_android_uri_async(uri, path, window, cx);
-                    return;
+        #[cfg(target_os = "android")]
+        let private_path = self
+            .file_path
+            .as_deref()
+            .is_some_and(crate::android_paths::is_private_path);
+        #[cfg(not(target_os = "android"))]
+        let private_path = false;
+        match plan_save_destination(
+            self.file_path.as_deref(),
+            self.document_uri.as_deref(),
+            cfg!(target_os = "android"),
+            private_path,
+        ) {
+            SaveDestination::AndroidUri(uri) => {
+                #[cfg(target_os = "android")]
+                if let Some(path) = self.file_path.clone() {
+                    self.save_to_android_uri_async(uri.to_string(), path, window, cx);
                 }
-                // 没有 SAF 目标的私有副本（旧数据/内部导入）：另存为让用户选择导出位置。
-                if crate::android_paths::is_private_path(&path) {
-                    self.save_document_via_prompt(window, cx);
-                    return;
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = uri;
                 }
             }
-            // 写盘在后台线程完成；成功后按 pending_close_after_save 关闭窗口。
-            self.save_to_existing_path_async(path, window, cx);
-            return;
+            SaveDestination::AndroidPrivateCopy | SaveDestination::NewFilePrompt => {
+                self.save_document_via_prompt(window, cx);
+            }
+            SaveDestination::ExistingPath => {
+                if let Some(path) = self.file_path.clone() {
+                    // 写盘在后台线程完成；成功后按 pending_close_after_save 关闭窗口。
+                    self.save_to_existing_path_async(path, window, cx);
+                }
+            }
         }
-
-        self.save_document_via_prompt(window, cx);
     }
 
     /// 另存文档：始终弹框选择路径。
@@ -1224,11 +1307,61 @@ async fn show_export_error(window_handle: AnyWindowHandle, detail: String, cx: &
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        NonUtf8Document, code_fence_markdown, collect_export_headings, html_escape,
-        markdown_to_standalone_html, read_error_detail, read_markdown_file, safe_code_fence,
-        safe_code_fence_with_info, slugify_heading, strip_inline_markdown,
+        NonUtf8Document, SaveDestination, code_fence_markdown, collect_export_headings,
+        html_escape, markdown_to_standalone_html, plan_save_destination, read_error_detail,
+        read_markdown_file, safe_code_fence, safe_code_fence_with_info, slugify_heading,
+        strip_inline_markdown,
     };
+
+    /// 已有 Android 文档恢复出源 SAF URI 时必须原地写回，不能弹另存框。
+    #[test]
+    fn android_existing_document_with_source_uri_saves_in_place() {
+        let path = Path::new("/data/user/0/app/files/rgpui-import-1/doc.md");
+        let plan = plan_save_destination(
+            Some(path),
+            Some("content://com.android.providers.downloads.documents/document/42"),
+            true,
+            true,
+        );
+        assert_eq!(
+            plan,
+            SaveDestination::AndroidUri(
+                "content://com.android.providers.downloads.documents/document/42"
+            )
+        );
+    }
+
+    /// 只有无源 URI 的私有副本才退回另存对话框；新建文档首次保存也弹框。
+    #[test]
+    fn android_private_copy_without_uri_and_new_document_prompt() {
+        let private_path = Path::new("/data/user/0/app/files/rgpui-import-old/doc.md");
+        assert_eq!(
+            plan_save_destination(Some(private_path), None, true, true),
+            SaveDestination::AndroidPrivateCopy
+        );
+        // 非 content:// 的脏数据不算有效 SAF 目标。
+        assert_eq!(
+            plan_save_destination(Some(private_path), Some("file:///tmp/doc.md"), true, true),
+            SaveDestination::AndroidPrivateCopy
+        );
+        assert_eq!(
+            plan_save_destination(None, None, true, false),
+            SaveDestination::NewFilePrompt
+        );
+    }
+
+    /// 普通本地已有路径直接后台覆盖写盘。
+    #[test]
+    fn desktop_existing_path_saves_without_prompt() {
+        let path = Path::new("/home/user/notes.md");
+        assert_eq!(
+            plan_save_destination(Some(path), None, false, false),
+            SaveDestination::ExistingPath
+        );
+    }
 
     #[test]
     fn safe_code_fence_is_longer_than_any_inner_backtick_run() {

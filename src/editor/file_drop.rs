@@ -279,12 +279,15 @@ impl Editor {
     ) -> Result<()> {
         let markdown = super::read_markdown_file(path)?;
         self.replace_document_from_markdown(markdown, Some(path.to_path_buf()), cx);
-        crate::app_menu::record_recent_file_from_editor(path, cx);
+        // 载入时可能把导入缓存路径换成稳定的私有副本，最近文件要记录最终路径。
+        if let Some(effective) = self.file_path.clone() {
+            crate::app_menu::record_recent_file_from_editor(&effective, cx);
+        }
         Ok(())
     }
 
     /// 用给定 Markdown 文本重建文档并重置编辑器状态。
-    pub(super) fn replace_document_from_markdown(
+    pub(crate) fn replace_document_from_markdown(
         &mut self,
         markdown: String,
         file_path: Option<PathBuf>,
@@ -315,12 +318,12 @@ impl Editor {
         self.document_loading = false;
         self.stable_snapshot_stale = was_deferred_load;
         self.last_document_edit = was_deferred_load.then(Instant::now);
-        // Android：保存副本旁边可能记录了原 SAF 目标 URI，载入时恢复它，
+        // Android：保存副本及文件选择器导入副本旁记录着原 SAF 目标 URI，载入时恢复，
         // 这样重启后再次保存仍直接写回用户此前选择的位置。
         #[cfg(target_os = "android")]
         let restored_uri = file_path
             .as_deref()
-            .and_then(crate::android_paths::saved_uri_for_path);
+            .and_then(crate::android_paths::document_uri_for_path);
         self.file_path = file_path;
         #[cfg(target_os = "android")]
         {
@@ -328,6 +331,9 @@ impl Editor {
         }
         self.mobile_sheet = None;
         self.mobile_quick_bar = None;
+        // 新载入的文档回到编辑模式，避免恢复文件后停在只读阅读态。
+        self.read_mode = false;
+        self.read_mode_restore_focus = None;
         self.view_mode = ViewMode::Rendered;
         self.document.replace_roots(roots, cx);
         self.table_cells.clear();
@@ -346,6 +352,9 @@ impl Editor {
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
         self.show_unsaved_changes_dialog = false;
+        self.show_new_document_dialog = false;
+        self.pending_new_document_after_save = false;
+        self.new_document_restore_focus = None;
         self.clear_pending_drop_replace_state(cx);
         self.dismiss_contextual_overlays(cx);
         self.table_axis_preview = None;

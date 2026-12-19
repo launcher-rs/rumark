@@ -42,6 +42,7 @@ mod image_menu;
 /// 模块在全部平台编译以便桌面侧也能做类型检查，实际只在 Android 渲染路径调用。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod mobile;
+mod new_document;
 mod persistence;
 /// 文档读取入口：启动、菜单打开与拖放打开共用同一套 BOM / 编码处理。
 pub(crate) use persistence::{read_error_detail, read_markdown_file};
@@ -134,6 +135,8 @@ pub struct Editor {
     active_entity_id: Option<EntityId>,
     pending_scroll_active_block_into_view: bool,
     pending_scroll_recheck_after_layout: bool,
+    /// 目标块暂时没有绘制边界时的重试标记：只多等一帧，避免空转重绘。
+    scroll_recheck_without_bounds: bool,
     pending_save: bool,
     pending_save_as: bool,
     pending_open_link: Option<PendingLinkOpen>,
@@ -147,6 +150,8 @@ pub struct Editor {
     file_path: Option<PathBuf>,
     scroll_handle: ScrollHandle,
     last_scroll_viewport_size: Option<Size<Pixels>>,
+    /// 上一帧窗口内容视口尺寸：键盘弹出/收起会改变它，需在布局完成后补一帧滚动跟随。
+    last_window_viewport_size: Option<Size<Pixels>>,
     /// 上一帧文档树修订号，用于只在结构变化后刷新高度缓存。
     prev_render_tree_revision: Option<u64>,
     /// 按行缓存的占用高度（行高加尾部 gap），以行首块为键。与滚动无关，
@@ -173,6 +178,12 @@ pub struct Editor {
     pending_close_after_save: bool,
     /// 关闭对话框取消时要恢复的焦点目标。
     close_dialog_restore_focus: Option<EntityId>,
+    /// 脏文档新建时是否正显示确认框。
+    show_new_document_dialog: bool,
+    /// 为真时，下次保存成功后把当前窗口清空为新建空白文档。
+    pending_new_document_after_save: bool,
+    /// 新建确认框取消/失败时要恢复的焦点目标。
+    new_document_restore_focus: Option<EntityId>,
     pending_drop_replace_path: Option<PathBuf>,
     show_drop_replace_dialog: bool,
     pending_drop_replace_after_save: bool,
@@ -212,7 +223,6 @@ pub struct Editor {
     scrollbar_fade_task: Option<Task<()>>,
     /// 挂起的滚动进入视口重试完成后短暂强制重绘（目标块尚无实测
     /// 边界时），让滚动在下一帧落定，而不必等光标闪烁。
-    scroll_recheck_task: Option<Task<()>>,
     scrollbar_drag: Option<ScrollbarDrag>,
     undo_history: Vec<UndoEntry>,
     redo_history: Vec<UndoEntry>,
@@ -248,6 +258,10 @@ pub struct Editor {
     root_focus: FocusHandle,
     /// 移动端底部弹层当前内容（桌面端恒为 `None`）。
     mobile_sheet: Option<mobile::MobileSheetKind>,
+    /// 移动端阅读模式：正文覆盖只允许滚动的交互层，避免阅读时误触编辑。
+    read_mode: bool,
+    /// 进入阅读模式前的编辑焦点，切回编辑模式时恢复。
+    read_mode_restore_focus: Option<EntityId>,
     /// 移动端软键盘展开时、底部工具条上方的横向图标菜单当前内容。
     mobile_quick_bar: Option<mobile::MobileSheetKind>,
     /// 当前文档的持久化保存目标 URI（Android SAF）：首次另存成功后记住，
@@ -457,6 +471,12 @@ impl Editor {
 
         let outline_tree_state = cx.new(|cx| TreeState::new(cx));
         let image_cache = cx.new(|_cx| image_cache::BoundedImageCache::new());
+        #[cfg(target_os = "android")]
+        let document_uri = file_path
+            .as_deref()
+            .and_then(crate::android_paths::document_uri_for_path);
+        #[cfg(not(target_os = "android"))]
+        let document_uri = None;
 
         let mut document = DocumentTree::new(roots);
         document.rebuild_metadata_and_snapshot(cx);
@@ -468,6 +488,7 @@ impl Editor {
             active_entity_id: None,
             pending_scroll_active_block_into_view: true,
             pending_scroll_recheck_after_layout: true,
+            scroll_recheck_without_bounds: false,
             pending_save: false,
             pending_save_as: false,
             pending_open_link: None,
@@ -480,6 +501,7 @@ impl Editor {
             file_path,
             scroll_handle: ScrollHandle::new(),
             last_scroll_viewport_size: None,
+            last_window_viewport_size: None,
             prev_render_tree_revision: None,
             row_stride_cache: HashMap::new(),
             row_stride_index: window_layout::StrideIndex::default(),
@@ -494,6 +516,9 @@ impl Editor {
             show_unsaved_changes_dialog: false,
             pending_close_after_save: false,
             close_dialog_restore_focus: None,
+            show_new_document_dialog: false,
+            pending_new_document_after_save: false,
+            new_document_restore_focus: None,
             pending_drop_replace_path: None,
             show_drop_replace_dialog: false,
             pending_drop_replace_after_save: false,
@@ -522,7 +547,6 @@ impl Editor {
             scrollbar_hovered: false,
             scrollbar_visible_until: Instant::now(),
             scrollbar_fade_task: None,
-            scroll_recheck_task: None,
             scrollbar_drag: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
@@ -543,8 +567,10 @@ impl Editor {
             image_cache,
             root_focus: cx.focus_handle(),
             mobile_sheet: None,
+            read_mode: false,
+            read_mode_restore_focus: None,
             mobile_quick_bar: None,
-            document_uri: None,
+            document_uri,
             save_prompt_pending: false,
         };
         editor.rebuild_table_runtimes(cx);
@@ -629,11 +655,14 @@ impl Editor {
             };
             let load_path = path.clone();
             let _ = editor.update(cx, move |this, cx| {
-                crate::app_menu::record_recent_file_from_editor(&load_path, cx);
                 if markdown.len() >= DEFERRED_LOAD_THRESHOLD {
                     this.defer_large_document_load(markdown, Some(load_path), cx);
                 } else {
                     this.replace_document_from_markdown(markdown, Some(load_path), cx);
+                    // 记录实际生效的路径（Android 私有副本等），保证重启恢复命中同一份。
+                    if let Some(effective) = this.file_path.clone() {
+                        crate::app_menu::record_recent_file_from_editor(&effective, cx);
+                    }
                 }
             });
         })
@@ -751,6 +780,10 @@ impl Editor {
             Arc::from(source),
             cx,
         );
+        // 大型文档分批载入完成后再记最近文件，确保记录的是最终生效的路径。
+        if let Some(effective) = self.file_path.clone() {
+            crate::app_menu::record_recent_file_from_editor(&effective, cx);
+        }
         true
     }
 }

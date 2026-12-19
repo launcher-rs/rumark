@@ -291,6 +291,8 @@ impl Editor {
         self.pending_focus = Some(entity_id);
         self.active_entity_id = Some(entity_id);
         self.pending_scroll_active_block_into_view = true;
+        // 新插入块聚焦时首帧还没有布局边界，需等布局后再校正一次。
+        self.pending_scroll_recheck_after_layout = true;
     }
 
     /// 重置块光标到指定偏移并清除选区状态。
@@ -1910,6 +1912,18 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if self.document_loading {
+            return;
+        }
+        // 阅读模式只保留链接/脚注跳转等只读导航事件，忽略聚焦、输入、勾选、
+        // 拆分/合并等一切可能修改文档或抢走焦点的块事件。
+        if self.read_mode
+            && !matches!(
+                event,
+                BlockEvent::RequestOpenLink { .. }
+                    | BlockEvent::RequestJumpToFootnoteDefinition { .. }
+                    | BlockEvent::RequestJumpToFootnoteBackref { .. }
+            )
+        {
             return;
         }
         if let BlockEvent::PrepareUndo { kind } = event {
