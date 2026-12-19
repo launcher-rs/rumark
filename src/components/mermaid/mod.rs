@@ -179,6 +179,7 @@ fn render_mermaid_to_svg_cached_with(
 }
 
 /// 调用底层渲染器渲染原始 SVG。
+#[cfg(feature = "mermaid-render")]
 fn render_mermaid_raw(source: &str) -> anyhow::Result<String> {
     if !looks_like_supported_mermaid_source(source) {
         return Err(anyhow::anyhow!("unsupported Mermaid diagram"));
@@ -192,11 +193,22 @@ fn render_mermaid_raw(source: &str) -> anyhow::Result<String> {
     Ok(svg)
 }
 
+/// 未启用 `mermaid-render` 时（纯 TUI）不渲染 SVG：返回错误让显示层回退为源码文本。
+/// Text 模式本就不显示图片，避免为此编入整个 mermaid-renderer 排版栈。
+#[cfg(not(feature = "mermaid-render"))]
+fn render_mermaid_raw(source: &str) -> anyhow::Result<String> {
+    let _ = source;
+    Err(anyhow::anyhow!(
+        "Mermaid rendering is disabled: enable the `mermaid-render` feature"
+    ))
+}
+
 /// 导出路径用：把 Mermaid 源码渲染为固定像素尺寸的 SVG。
 ///
 /// 复用基础 SVG 缓存（与编辑器展示同源），再把根标签上的 `width="100%"` /
 /// `style` 等易失写法重写为 viewBox 对应的明确像素尺寸；HTML 内嵌与 PDF /
 /// DOCX 栅格化都以此为准，避免两张图在不同导出格式里尺寸口径不一致。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn render_mermaid_svg_for_export(source: &str) -> anyhow::Result<String> {
     let path = mermaid_base_cache_path(&mermaid_cache_key(source))?;
     let base_svg = render_mermaid_to_svg_cached_with(source, &path, render_mermaid_raw)?;
@@ -206,6 +218,7 @@ pub(crate) fn render_mermaid_svg_for_export(source: &str) -> anyhow::Result<Stri
 
 /// 渲染 Mermaid，并额外返回布局供回归用例检查。
 /// 状态图的正交折线圆角由 Mermaid 渲染库直接输出（见 launcher-rs/mermaid-renderer）。
+#[cfg(feature = "mermaid-render")]
 fn render_mermaid_svg_with_layout(
     source: &str,
     options: &mermaid_renderer::RenderOptions,
@@ -224,7 +237,7 @@ fn render_mermaid_svg_with_layout(
 }
 
 /// 判断两个轴对齐矩形是否相交。
-#[cfg(test)]
+#[cfg(all(test, feature = "mermaid-render"))]
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
@@ -533,6 +546,7 @@ fn mermaid_cache_file_path(kind: &str, key: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// 判断是否为受支持的 Mermaid 源码。
+#[cfg(feature = "mermaid-render")]
 fn looks_like_supported_mermaid_source(source: &str) -> bool {
     let mut in_frontmatter = false;
     for line in source.lines() {
@@ -571,7 +585,7 @@ fn looks_like_supported_mermaid_source(source: &str) -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mermaid-render"))]
 mod tests {
     use super::*;
     use std::collections::HashMap;

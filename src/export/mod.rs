@@ -674,7 +674,9 @@ fn block_text_fallback(block: &Block) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, Block, ExportFormat, Inline, collect_headings, inline_text, parse_blocks};
+    #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+    use super::ExportFormat;
+    use super::{Align, Block, Inline, collect_headings, inline_text, parse_blocks};
 
     #[test]
     fn export_format_extensions_match_dialog_defaults() {

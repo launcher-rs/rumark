@@ -6,10 +6,17 @@
 use base64::Engine as _;
 
 /// 把 Mermaid 源码渲染为导出用 SVG（明确像素尺寸）。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn render_svg(source: &str) -> Option<String> {
     crate::components::mermaid::render_mermaid_svg_for_export(source)
         .ok()
         .filter(|svg| svg.contains("<svg"))
+}
+
+/// 未启用 `mermaid-render` 时（纯 TUI）返回 `None`：调用方回退为源码文本。
+#[cfg(not(feature = "mermaid-render"))]
+pub(crate) fn render_svg(_source: &str) -> Option<String> {
+    None
 }
 
 /// 把 SVG 编码为可直接放进 `<img src>` 的 data URI。
@@ -54,7 +61,7 @@ pub(crate) fn svg_to_png_bytes(svg: &str, scale: f32) -> Option<Vec<u8>> {
     pixmap.encode_png().ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mermaid-render"))]
 mod tests {
     use base64::Engine as _;
 
