@@ -113,8 +113,8 @@ tui-full = ["tui", "rgpui-platform/tui"]
 # 注意 rgpui 在 wasm 下由下方 target 段以 default-features=false 提供（i18n 层需要）。
 base64 = "0.23"
 uuid = "1.23"
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", default-features = false }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", default-features = false }
+rgpui = { version = "1.9.0", default-features = false }
+rgpui-platform = { version = "1.9.0", default-features = false }
 schemars = "1"
 toml = "1"
 url = "2"
@@ -130,6 +130,7 @@ directories = "6"
 sys-locale = "0.3"
 # rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
 # 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
+# 其对 rgpui 的要求是 >=1.8.3,<2，与发布版 1.9.0 自动复用同一 crate，无需 patch。
 rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
 # 检查更新：解压 GitHub Release 的单文件 zip 包（原先仅测试用，现正式构建也需要）。
@@ -138,7 +139,7 @@ zip = "2"
 # Web 端 DOM 所见即所得编辑器与 i18n 层的浏览器绑定，只在 wasm 目标启用。
 [target.'cfg(target_family = "wasm")'.dependencies]
 # i18n 层基于 rgpui 通用管理器（无平台特性），沿用原 rumark-core 的引入方式。
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", default-features = false }
+rgpui = { version = "1.9.0", default-features = false }
 console_error_panic_hook = "0.1.7"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -159,8 +160,8 @@ winreg = "0.56"
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", features = ["test-support"] }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0", features = ["test-support"] }
+rgpui = { version = "1.9.0", features = ["test-support"] }
+rgpui-platform = { version = "1.9.0", features = ["test-support"] }
 
 # dev crate 一级优化：避免布局/文本测量/逐帧重绘这些热路径在 opt-level 0 下一塌糊涂。
 # opt-level 1 比 2 编译更小更快，日常足够用了。
@@ -199,12 +200,6 @@ lto = true
 codegen-units = 1
 strip = true
 
-# 统一 rgpui 系列依赖到同一 git 源，避免 rgpui-extra 传递依赖拉入 crates.io 版本造成双版本类型冲突。
-[patch.crates-io]
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-rgpui-macros = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
-
 [lib]
 # 与 bin 同名会让 trunk 无法区分 wasm 产物；Android .so 名由 CLI 读此字段。
 name = "rumark_lib"
@@ -212,7 +207,7 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [target.'cfg(target_os = "android")'.dependencies]
-rgpui-android = { git = "https://github.com/launcher-rs/rgpui.git", branch = "feat/1.9.0" }
+rgpui-android = "1.9.0"
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 jni = "0.22"

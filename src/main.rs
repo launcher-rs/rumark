@@ -162,8 +162,8 @@ FILES:
 }
 
 /// 选择应用后端：编译期由 `tui` feature 决定，启用时整份二进制是终端版，
-/// 否则是桌面 GUI 版。
-#[cfg(not(target_family = "wasm"))]
+/// 否则是桌面 GUI 版。两种后端都没选时只编译校验用入口，不构建平台。
+#[cfg(all(not(target_family = "wasm"), any(feature = "gui", feature = "tui")))]
 fn app_backend() -> Application {
     #[cfg(feature = "tui")]
     {
@@ -175,8 +175,18 @@ fn app_backend() -> Application {
     }
 }
 
+/// 未选后端（`--no-default-features`）时的入口：仅用于最小编译校验，
+/// 真正运行需启用默认 `gui` feature 或 `--features tui`。
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(feature = "gui", feature = "tui"))
+))]
+fn main() {
+    eprintln!("rumark 需要构建后端：请使用默认 `gui` feature 或 `--features tui`。");
+}
+
 /// 解析命令行参数并启动桌面应用主循环。
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), any(feature = "gui", feature = "tui")))]
 fn main() {
     // 框架及其平台后端的诊断日志：不调用则 `log` 输出全部静默丢弃。
     // 默认只留 error，`RUST_LOG=debug` 等可提高；release 下 Windows 无
