@@ -1,5 +1,8 @@
-# 持续集成：push / PR / 手动触发，只做静态检查（fmt + clippy）。
-# 编译、冒烟与单测在本地按 CONTRIBUTING 的校验顺序跑，CI 不重复。
+# 持续集成：push / PR / 手动触发。
+#   lint    静态检查（fmt + clippy）
+#   tui     纯文本 TUI 构建（独立 target/tui，不覆盖桌面产物）
+#   android Android arm64-v8a 库检查（cargo-ndk）
+# 单测与桌面冒烟仍按 CONTRIBUTING 在本地跑；Android 真机无法在 CI 覆盖。
 name: ci
 
 on:
@@ -51,3 +54,53 @@ jobs:
       - name: 静态检查（cargo clippy --all-targets -- -D warnings）
         shell: bash
         run: cargo clippy --all-targets -- -D warnings
+
+  # TUI：用项目别名构建纯文本终端版，验证 no-default-features + tui feature 的依赖裁剪。
+  tui:
+    name: tui build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tui
+
+      - name: 构建纯文本 TUI（cargo tui）
+        shell: bash
+        run: cargo tui
+
+  # Android：只检查 Rust 侧能否交叉编译到 arm64（不跑 Gradle / 真机）。
+  # 产物由本地 rgpui android build 生成，CI 不打包 APK。
+  android:
+    name: android check (arm64-v8a)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 Android target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 NDK 与 cargo-ndk
+        shell: bash
+        run: |
+          sdkmanager "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: 检查 Android 库（cargo ndk check --lib）
+        shell: bash
+        run: cargo ndk -t arm64-v8a check --lib
