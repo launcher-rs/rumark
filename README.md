@@ -4,41 +4,89 @@
 [![Release](https://img.shields.io/github/v/release/launcher-rs/rumark?label=Release)](https://github.com/launcher-rs/rumark/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE-APACHE)
 
-基于 `rgpui` 的块式 Markdown 编辑器：所见即所得渲染编辑与 Markdown 源码编辑两种模式，原生桌面 UI。
+基于 [`rgpui`](https://crates.io/crates/rgpui) 1.9.0 的块式 Markdown 编辑器：渲染态所见即所得编辑与 Markdown 源码编辑两种模式。同一套文档模型覆盖 Windows / macOS / Linux 桌面、Android、Web/WASM 与纯文本终端（TUI）。
+
+> 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；macOS / Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` 与 `clippy`。
 
 ## 快速开始
 
-前置要求：Windows 环境、Rust 2024 edition 工具链与 Cargo，以及 `rgpui` 所需的平台原生构建依赖。
+前置要求：Rust 2024 edition（≥ 1.85）、Cargo，以及 `rgpui` 桌面后端的平台原生构建依赖。Web 构建另需 `wasm32-unknown-unknown` target 与 `trunk`；Android 与打包构建使用 `rgpui` CLI。
 
 ```sh
 cargo run -p rumark -- [FILES...]
 ```
 
-- 不带参数打开空文档；可一次打开多个 Markdown 文件。
-- 常用参数：`--help/-h`、`--version/-v`。
+- 不带参数打开空文档；传入多个文件时各开一个窗口。
+- 常用参数：`--help/-h`、`--version/-v`、`--detach/-d`（仅 macOS 生效）。
 - 渲染回归验证：用 `docs/render-sample.md` 打开（覆盖 CommonMark + GFM 扩展、嵌套与边界用例）。
+
+### 其他形态
+
+```sh
+# 桌面发布构建 / 安装包体积档
+cargo build -p rumark --release
+cargo build -p rumark --profile size
+rgpui windows build --release
+
+# 纯文本 TUI（产物隔离在 target/tui，需图形协议时用 cargo tui-graphics）
+cargo tui
+cargo tui-run -- [FILES...]
+
+# Web / WASM（独立 DOM 编辑器，产物在 dist/）
+trunk build --no-default-features
+rgpui web doctor
+rgpui web build --release --profile size
+
+# Android（产物在 target/android/）
+rgpui android build --profile size
+rgpui android build --release
+```
 
 ## 特性
 
+### 桌面端
+
 - **块模型**：Markdown 结构表示为可编辑块，结构清晰、可控、可扩展，无预览窗同步循环。
-- **原生 UI**：基于 `rgpui` 的桌面原生渲染。
 - **双编辑模式**：渲染态所见即所得编辑 + Markdown 源码编辑。
-- **主题与语言包**：支持导入自定义主题 / 语言配置（`.json` / `.jsonc`）。缺失字段回退到内置主题（`rumark` / `rumark-light`）与内置英文文案。
+- **工作区与大纲**：侧栏文件树、跨文件搜索与结果定位、文档大纲跳转。
+- **查找替换**：支持区分大小写、全词匹配与逐个 / 全部替换。
+- **主题与语言包**：支持导入自定义主题 / 语言配置（`.json` / `.jsonc`）；缺失字段回退到内置主题（`rumark` / `rumark-light`）与内置中英文文案。
 - **导出与分享**：导出单文件 HTML / PDF / Word，或把 HTML、Markdown 直接复制到剪贴板。
-- **单文件便携**：编译后为单个可执行文件，免安装；当前仅在 Windows 上发布与验证。
+- **Windows 集成**：右键菜单与文件关联登记、内嵌应用图标、单文件便携可执行文件。
+
+### Android 端
+
+- 触摸优先界面：顶栏文档操作、底部工具条与弹层菜单，窄屏侧栏改为覆盖层。
+- 软键盘友好：键盘上方横向快捷符号栏、点按工具条不收输入法、输入法组合串实时查找。
+- 文件保存走系统文档选择器（SAF），二次保存写回原文件；配置与缓存使用应用私有目录。
+- 支持中文 PDF 导出、阅读模式、最近文档恢复与新建文档。
+
+### Web 端
+
+- 浏览器原生 DOM 所见即所得编辑器（不依赖 `rgpui` canvas），支持块级 Markdown 双向映射。
+- 多文档 tab、浏览器本地草稿、源码 / 预览分栏与同步滚动、标题大纲跳转。
+- 查找替换、表格插入与增删行列、本地图片以 `data:` URI 内嵌。
+- 移动端适配：安全区避让、软键盘避让、触摸目标放大、大纲抽屉。
+
+### TUI 端
+
+- 默认纯文本构建，不拉桌面栈与终端图形协议；`cargo tui-full` 可在终端下保留 PDF / DOCX 导出与完整语法高亮。
 
 ## 工作区与默认打开方式
 
-- 点击底部状态栏「工作区」或按 `Ctrl+W`，展开文件树与文档大纲；再次点击或按键收起。标题栏不再单独放置工作区菜单。
-- Windows：打开「文件 → 偏好设置 → 文件」，两个按钮都只写当前用户、无需管理员权限：
-  - 「添加到右键菜单」：在资源管理器中右键 `.md` / `.markdown` 文件，选择「用 Rumark 打开」。
-  - 「在 Windows 中设置…」：登记打开能力后打开系统设置，由你在其中把 `.md` / `.markdown` 关联到 Rumark；程序不会自动抢占默认应用。
-  - 移动 EXE 后需要重新点击对应按钮登记。
-- Windows 构建会内嵌多尺寸应用图标，无需在 EXE 旁额外放置图标文件；已固定的任务栏快捷方式若显示旧图标，可取消固定后重新固定。
+桌面端点击底部状态栏「工作区」或按 `Ctrl+W`，展开文件树与文档大纲；再次点击或按键收起。标题栏不再单独放置工作区菜单。
+
+Windows：打开「文件 → 偏好设置 → 文件」，两个按钮都只写当前用户、无需管理员权限：
+
+- 「添加到右键菜单」：在资源管理器中右键 `.md` / `.markdown` 文件，选择「用 Rumark 打开」。
+- 「在 Windows 中设置…」：登记打开能力后打开系统设置，由你在其中把 `.md` / `.markdown` 关联到 Rumark；程序不会自动抢占默认应用。
+- 移动 EXE 后需要重新点击对应按钮登记。
+
+Windows 构建会内嵌多尺寸应用图标，无需在 EXE 旁额外放置图标文件；已固定的任务栏快捷方式若显示旧图标，可取消固定后重新固定。
 
 ## 导出与分享
 
-窗口左上角品牌名右侧的菜单按钮（或应用菜单「文件」）里，导出项集中在「文件 → 导出」子菜单：
+桌面端窗口左上角品牌名右侧的菜单按钮（或应用菜单「文件」）里，导出项集中在「文件 → 导出」子菜单；Android 端在应用菜单中提供同等入口：
 
 - **导出 → HTML**：生成单文件 HTML（内嵌样式、可选目录，图片按相对路径引用），经另存框落盘。
 - **导出 → PDF / Word（DOCX）**：纯 Rust 渲染后另存；PDF 缺中文字体时会弹窗提示。
@@ -56,8 +104,9 @@ cargo test -p rumark
 ```
 
 - 最小编译验证：`cargo check -p rumark --no-default-features`。
+- Web：`cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features` 与 `trunk build --no-default-features`。
 - 单测聚焦：`cargo test -p rumark <模块路径::测试名>`。
-- 本仓是 cargo workspace（唯一成员是根包 rumark）；Mermaid 渲染库已拆分为独立仓 [launcher-rs/mermaid-renderer](https://github.com/launcher-rs/mermaid-renderer)，以 crates.io 版本依赖引入，其回归测试在该仓用 `cargo test` 单独运行。
+- 本仓是单 crate；根 `Cargo.toml` 中的显式 `[workspace]` 仅用于固定 `resolver = "3"`，没有 workspace 成员。Mermaid 渲染库已拆分为独立仓 [launcher-rs/mermaid-renderer](https://github.com/launcher-rs/mermaid-renderer)，以 crates.io 版本依赖引入，其回归测试在该仓用 `cargo test` 单独运行。
 
 ## 参考
 
