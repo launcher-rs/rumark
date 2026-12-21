@@ -4,31 +4,41 @@
 [![Release](https://img.shields.io/github/v/release/launcher-rs/rumark?label=Release)](https://github.com/launcher-rs/rumark/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE-APACHE)
 
-基于 [`rgpui`](https://crates.io/crates/rgpui) 1.9.0 的块式 Markdown 编辑器：渲染态所见即所得编辑与 Markdown 源码编辑两种模式。同一套文档模型覆盖 Windows / macOS / Linux 桌面、Android、Web/WASM 与纯文本终端（TUI）。
+基于 [`rgpui`](https://crates.io/crates/rgpui) 1.9.0 的块式 Markdown 编辑器：渲染态所见即所得编辑与 Markdown 源码编辑两种模式。同一套文档模型覆盖 Windows / Linux 桌面、Android、Web/WASM 与纯文本终端（TUI）。
 
-> 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；macOS / Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` 与 `clippy`。
+> 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` / `clippy`、TUI 构建、Android 库检查和 Web 部署。
 
 ## 快速开始
 
-前置要求：Rust 2024 edition（≥ 1.85）、Cargo，以及 `rgpui` 桌面后端的平台原生构建依赖。Web 构建另需 `wasm32-unknown-unknown` target 与 `trunk`；Android 与打包构建使用 `rgpui` CLI。
+前置要求：Rust 2024 edition（≥ 1.85）、Cargo。桌面端需要 `rgpui` 桌面后端的平台原生依赖；Web 构建另需 `wasm32-unknown-unknown` target 与 `trunk`；Android 打包与 Windows 安装包使用 `rgpui` CLI。
 
 ```sh
 cargo run -p rumark -- [FILES...]
 ```
 
 - 不带参数打开空文档；传入多个文件时各开一个窗口。
-- 常用参数：`--help/-h`、`--version/-v`、`--detach/-d`（仅 macOS 生效）。
+- 常用参数：`--help/-h`、`--version/-v`。
 - 渲染回归验证：用 `docs/render-sample.md` 打开（覆盖 CommonMark + GFM 扩展、嵌套与边界用例）。
 
-### 其他形态
+### 平台与构建差异
+
+| 平台 | 入口 / 产物 | 构建命令 | CI 覆盖 | 主要差异 |
+| :--- | :--- | :--- | :--- | :--- |
+| Windows 桌面 | 单文件 EXE / 安装包；带右键菜单、文件关联与内嵌图标 | `rgpui windows build --release`；临时验证可用 `cargo build -p rumark --release` | `fmt` + `clippy`，不产出安装包 | 唯一提供 Windows 系统集成与发布包的桌面形态 |
+| Linux 桌面 | 从源码编译的可执行文件 | `cargo build -p rumark --release`（需 X11 / Wayland / ALSA / udev 等原生依赖） | 同 `lint` job，仅静态检查，不产出 Linux 包 | 不做安装包和系统集成，依赖本机桌面库 |
+| Android | arm64 APK | `rgpui android build --profile size` / `rgpui android build --release` | `cargo ndk -t arm64-v8a check --lib`，不打包 APK、不跑真机 | 触摸优先 UI、SAF 文件保存，无桌面工作区文件树 |
+| Web / WASM | GitHub Pages 站点，独立 DOM 编辑器 | `trunk build --no-default-features`；发布见下方 CI 命令 | `lint` 全绿后仅 `main` push 自动部署 Pages | 不走 `rgpui` canvas；Mermaid 为按需 chunk；有 tab / 草稿 / 源码分栏 |
+| TUI | 终端纯文本程序，产物隔离在 `target/tui` | `cargo tui` / `cargo tui-run -- [FILES...]` | `cargo tui` 构建 | 不编 GUI / 导出 / 高亮；表格、图片与公式显示弱，不建议作为主力 |
 
 ```sh
-# 桌面发布构建 / 安装包体积档
-cargo build -p rumark --release
-cargo build -p rumark --profile size
+# Windows 桌面发布包
 rgpui windows build --release
 
-# 纯文本 TUI（产物隔离在 target/tui，需图形协议时用 cargo tui-graphics）
+# Linux 桌面源码构建（需桌面原生依赖）
+cargo build -p rumark --release
+cargo build -p rumark --profile size
+
+# 纯文本 TUI（需终端图形协议时用 cargo tui-graphics）
 cargo tui
 cargo tui-run -- [FILES...]
 
@@ -36,6 +46,9 @@ cargo tui-run -- [FILES...]
 trunk build --no-default-features
 rgpui web doctor
 rgpui web build --release --profile size
+# CI 发布命令（Pages 子路径必须带完整 public-url）
+trunk build --release --cargo-profile size --no-default-features \
+  --public-url "https://launcher-rs.github.io/rumark/"
 
 # Android（产物在 target/android/）
 rgpui android build --profile size
@@ -110,7 +123,7 @@ cargo test -p rumark
 ```
 
 - 最小编译验证：`cargo check -p rumark --no-default-features`。
-- Web：`cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features` 与 `trunk build --no-default-features`。
+- Web：`cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings`、`cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings` 与 `trunk build --no-default-features`。
 - 单测聚焦：`cargo test -p rumark <模块路径::测试名>`。
 - 本仓是单 crate；根 `Cargo.toml` 中的显式 `[workspace]` 仅用于固定 `resolver = "3"`，没有 workspace 成员。Mermaid 渲染库已拆分为独立仓 [launcher-rs/mermaid-renderer](https://github.com/launcher-rs/mermaid-renderer)，以 crates.io 版本依赖引入，其回归测试在该仓用 `cargo test` 单独运行。
 

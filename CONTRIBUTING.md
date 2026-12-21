@@ -5,7 +5,7 @@
 ## 开发环境
 
 - **Rust**：2024 edition，最低 1.85（含 `let` chains 语法）
-- **平台**：Windows / macOS / Linux 桌面、Android、Web/WASM 与终端 TUI
+- **平台**：Windows / Linux 桌面、Android、Web/WASM 与终端 TUI
 - **框架**：[rgpui](https://crates.io/crates/rgpui) 1.9.0（crates.io 正式版，非 git / path 依赖）
 - **其他工具**：Web 构建需 `wasm32-unknown-unknown` target 与 `trunk`；Android 与打包构建使用 `rgpui` CLI
 
