@@ -7,8 +7,9 @@
 let ready;
 
 // Trunk 会把被 wasm-bindgen 引用的模块放到 snippets/<hash>/ 下，
-// 而 mermaid_wasm.js 在站点根目录，因此这里从 snippet 目录回退三层。
-const MERMAID_MODULE_URL = new URL("../../../mermaid_wasm.js", import.meta.url).href;
+// 而 mermaid_wasm.js 在站点根（Pages 下是 /rumark/），从 snippet 目录回退两层。
+// 注意不要写成三层：本地根站点访问时多余 ../ 会被浏览器夹掉，Pages 子路径却会跨过 /rumark/。
+const MERMAID_MODULE_URL = new URL("../../mermaid_wasm.js", import.meta.url).href;
 
 export async function renderMermaid(source) {
   if (!ready) {
@@ -19,6 +20,7 @@ export async function renderMermaid(source) {
       })
       .catch((error) => {
         ready = null;
+        console.error("Mermaid chunk 加载失败:", error);
         throw error;
       });
   }

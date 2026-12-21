@@ -154,16 +154,31 @@ fn apply_mermaid_result(
             set_attr(preview, "data-mermaid-state", "ok");
         }
         Err(err) => {
-            let message = err.as_string().unwrap_or_else(|| "未知错误".to_string());
+            let message = js_error_message(&err);
             clear(preview);
             append(
                 preview,
-                &text(&document(), &format!("Mermaid 语法错误：{message}")),
+                &text(&document(), &format!("Mermaid 渲染失败：{message}")),
             );
             set_attr(block, "data-mermaid-state", "error");
             set_attr(preview, "data-mermaid-state", "error");
         }
     }
+}
+
+/// 动态 import 失败时 JS 抛出的通常是 Error 对象而不是字符串，单独取 message，
+/// 避免页面上只显示「未知错误」而看不出是路径 / 网络 / 语法哪一类问题。
+fn js_error_message(err: &JsValue) -> String {
+    if let Some(message) = err.as_string() {
+        return message;
+    }
+    if let Some(error) = err.dyn_ref::<js_sys::Error>() {
+        return error.message().into();
+    }
+    js_sys::Reflect::get(err, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .unwrap_or_else(|| "未知错误".to_string())
 }
 
 /// 把普通代码块（例如输入 ```mermaid 后由快捷键生成的块）升级成
