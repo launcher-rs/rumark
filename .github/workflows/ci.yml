@@ -162,11 +162,16 @@ jobs:
         shell: bash
         run: trunk build --release --cargo-profile size --no-default-features --public-url "https://launcher-rs.github.io/rumark/"
 
+      # 产物名带 run_attempt：重跑失败 job 时不会在同一次 run 里留下两个
+      # github-pages artifact（deploy-pages 看到多个会直接失败）。
       - name: 上传 Pages 产物
         uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: dist
 
       - name: 部署到 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
