@@ -113,7 +113,9 @@ tui-full = ["tui", "rgpui-platform/tui"]
 # 注意 rgpui 在 wasm 下由下方 target 段以 default-features=false 提供（i18n 层需要）。
 base64 = "0.23"
 uuid = "1.23"
-rgpui = { version = "1.9.0", default-features = false }
+# bundled-themes：把 rgpui 内置的 37 套主题（Catppuccin / Gruvbox / Tokyo Night 等）
+# 编入二进制并注册到 ThemeRegistry，主题菜单与偏好设置下拉会自动列出，无需逐个内置。
+rgpui = { version = "1.9.0", default-features = false, features = ["bundled-themes"] }
 rgpui-platform = { version = "1.9.0", default-features = false }
 schemars = "1"
 toml = "1"

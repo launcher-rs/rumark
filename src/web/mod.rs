@@ -832,31 +832,46 @@ impl WebApp {
         self.set_theme(&theme);
     }
 
+    /// Web 端内置主题循环顺序，与 index.html 的 `body[data-theme]` 选择器一一对应。
+    const WEB_THEMES: [&str; 4] = ["light", "dark", "sepia", "nord"];
+
     fn set_theme(&mut self, theme: &str) {
-        let theme = if theme == "light" { "light" } else { "dark" };
+        // 兼容旧存的非法值：不在列表内一律回退浅色。
+        let theme = if Self::WEB_THEMES.contains(&theme) {
+            theme
+        } else {
+            "light"
+        };
         if let Some(body) = document().body() {
             body.set_attribute("data-theme", theme).ok();
         }
-        let label = if theme == "dark" {
-            self.t("web_theme_light")
-        } else {
-            self.t("web_theme_dark")
+        // 按钮文字显示点击后会切换到的下一个主题，保持既有交互语义。
+        let next = Self::next_theme(theme);
+        let key = match next {
+            "dark" => "web_theme_dark",
+            "sepia" => "web_theme_sepia",
+            "nord" => "web_theme_nord",
+            _ => "web_theme_light",
         };
+        let label = self.t(key);
         self.theme_button.set_text_content(Some(&label));
         save_theme(theme);
     }
 
+    fn next_theme(current: &str) -> &'static str {
+        let index = Self::WEB_THEMES
+            .iter()
+            .position(|item| *item == current)
+            .unwrap_or(0);
+        Self::WEB_THEMES[(index + 1) % Self::WEB_THEMES.len()]
+    }
+
     fn toggle_theme(&mut self) {
-        let next = if document()
+        let current = document()
             .body()
             .and_then(|body| body.get_attribute("data-theme"))
-            .as_deref()
-            == Some("light")
-        {
-            "dark"
-        } else {
-            "light"
-        };
+            .unwrap_or_else(|| "light".to_string());
+        let next = Self::next_theme(&current);
         self.set_theme(next);
     }
 

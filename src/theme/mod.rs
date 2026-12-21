@@ -576,6 +576,21 @@ mod tests {
         );
     }
 
+    /// 框架内置主题（bundled-themes）已进入目录，且可按名称切换。
+    #[rgpui::test]
+    fn bundled_framework_themes_are_selectable(cx: &mut rgpui::TestAppContext) {
+        cx.update(|cx| {
+            init(cx, THEME_ID_LIGHT);
+            let catalog = available_theme_catalog(cx);
+            assert!(
+                catalog.iter().any(|entry| entry.name == "Tokyo Night"),
+                "bundled framework theme missing from catalog"
+            );
+            assert!(set_theme_by_id(cx, "Tokyo Night"));
+            assert_eq!(active_theme_id(cx), "Tokyo Night");
+        });
+    }
+
     /// 内置标识切换明暗并回写标识；未知标识返回 false。
     #[rgpui::test]
     fn builtin_theme_round_trip(cx: &mut rgpui::TestAppContext) {
@@ -617,10 +632,13 @@ mod tests {
             assert!(set_theme_by_id(cx, "Pack Light"));
             assert_eq!(active_theme_id(cx), "Pack Light");
 
-            // 目录包含内置两套 + 导入两套。
+            // 目录包含内置两套 + 框架内置主题 + 导入两套；框架主题数量随上游版本变化，
+            // 只校验这些关键项都在，避免断言被上游新增主题绑架。
             let catalog = available_theme_catalog(cx);
-            assert_eq!(catalog.len(), 4);
+            assert!(catalog.iter().any(|entry| entry.id == THEME_ID_DARK));
+            assert!(catalog.iter().any(|entry| entry.id == THEME_ID_LIGHT));
             assert!(catalog.iter().any(|entry| entry.id == "Pack Dark"));
+            assert!(catalog.iter().any(|entry| entry.id == "Pack Light"));
         });
 
         std::fs::remove_dir_all(&root).ok();

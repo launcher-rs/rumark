@@ -374,6 +374,8 @@
   "web_link_prompt": "Enter the link URL",
   "web_theme_light": "Light",
   "web_theme_dark": "Dark",
+  "web_theme_sepia": "Sepia",
+  "web_theme_nord": "Nord",
   "web_dom_on": "DOM: On",
   "web_dom_off": "DOM: Off",
   "web_outline": "Outline",
