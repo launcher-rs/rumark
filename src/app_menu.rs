@@ -10,9 +10,10 @@ use rgpui::*;
 use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
-    CopyMarkdown, ExportDocx, ExportHtml, ExportPdf, InstallCliTool, NewDocument, NewWindow,
-    NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument,
-    SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
+    CopyMarkdown, CopyRichGeneric, CopyRichWechat, CopyRichZhihu, ExportDocx, ExportHtml,
+    ExportPdf, InstallCliTool, NewDocument, NewWindow, NoRecentFiles, OpenFile, OpenPreferences,
+    OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme,
+    ShowAbout, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -931,6 +932,18 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.copy_markdown_to_clipboard(window, cx)
         });
+    } else if action.as_any().is::<CopyRichGeneric>() {
+        with_active_editor(cx, |editor, _window, cx| {
+            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Generic, cx)
+        });
+    } else if action.as_any().is::<CopyRichWechat>() {
+        with_active_editor(cx, |editor, _window, cx| {
+            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Wechat, cx)
+        });
+    } else if action.as_any().is::<CopyRichZhihu>() {
+        with_active_editor(cx, |editor, _window, cx| {
+            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Zhihu, cx)
+        });
     } else if action.as_any().is::<ExportPdf>() {
         #[cfg(feature = "export-pdf")]
         with_active_editor(cx, |editor, window, cx| {
@@ -1119,6 +1132,24 @@ fn build_menus(
                                 i18n_manager.t("menu_export_copy_markdown", &[]),
                                 CopyMarkdown,
                             ),
+                            MenuItem::submenu(Menu {
+                                disabled: false,
+                                name: i18n_manager.t("menu_export_copy_rich", &[]).into(),
+                                items: vec![
+                                    MenuItem::action(
+                                        i18n_manager.t("menu_export_copy_rich_generic", &[]),
+                                        CopyRichGeneric,
+                                    ),
+                                    MenuItem::action(
+                                        i18n_manager.t("menu_export_copy_rich_wechat", &[]),
+                                        CopyRichWechat,
+                                    ),
+                                    MenuItem::action(
+                                        i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
+                                        CopyRichZhihu,
+                                    ),
+                                ],
+                            }),
                         ],
                     }),
                 ],
@@ -1162,6 +1193,24 @@ fn build_menus(
                             i18n_manager.t("menu_export_copy_markdown", &[]),
                             CopyMarkdown,
                         ),
+                        MenuItem::submenu(Menu {
+                            disabled: false,
+                            name: i18n_manager.t("menu_export_copy_rich", &[]).into(),
+                            items: vec![
+                                MenuItem::action(
+                                    i18n_manager.t("menu_export_copy_rich_generic", &[]),
+                                    CopyRichGeneric,
+                                ),
+                                MenuItem::action(
+                                    i18n_manager.t("menu_export_copy_rich_wechat", &[]),
+                                    CopyRichWechat,
+                                ),
+                                MenuItem::action(
+                                    i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
+                                    CopyRichZhihu,
+                                ),
+                            ],
+                        }),
                     ],
                 }),
                 MenuItem::separator(),
@@ -1469,6 +1518,15 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &CopyMarkdown, cx| {
         dispatch_menu_action(&CopyMarkdown, cx);
+    });
+    cx.on_action(|_: &CopyRichGeneric, cx| {
+        dispatch_menu_action(&CopyRichGeneric, cx);
+    });
+    cx.on_action(|_: &CopyRichWechat, cx| {
+        dispatch_menu_action(&CopyRichWechat, cx);
+    });
+    cx.on_action(|_: &CopyRichZhihu, cx| {
+        dispatch_menu_action(&CopyRichZhihu, cx);
     });
     cx.on_action(|action: &SelectTheme, cx| {
         dispatch_menu_action(action, cx);

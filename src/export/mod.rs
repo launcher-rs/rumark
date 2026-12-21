@@ -11,12 +11,26 @@
 //! 图片（HTML 内嵌 SVG，PDF/DOCX 内嵌栅格化 PNG），渲染失败才回退源码；
 //! 图片按文档目录解析后嵌入（加载失败回退替代文本占位）。
 
-#[cfg(feature = "export-docx")]
+#[cfg(all(not(target_family = "wasm"), feature = "export-docx"))]
 pub(crate) mod docx;
+// 图片/公式内嵌依赖桌面专属的 net / base64，Web 端 rich_text 走透传分支，不编译这两块。
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod image;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod mermaid;
-#[cfg(feature = "export-pdf")]
+#[cfg(all(not(target_family = "wasm"), feature = "export-pdf"))]
 pub(crate) mod pdf;
+/// 面向内容平台的一键复制排版（样式内联，粘贴到平台编辑器无需再调整）。
+pub(crate) mod rich_text;
+
+/// 判断围栏语言是否为 Mermaid。块模型为 Web / 桌面共用，这里内联该判断，
+/// 避免依赖桌面专属的 `components::mermaid`（Web 端不编译）。
+fn is_mermaid_lang(info: Option<&str>) -> bool {
+    info.and_then(|info| info.split_whitespace().next())
+        .is_some_and(|first| {
+            first.eq_ignore_ascii_case("mermaid") || first.eq_ignore_ascii_case("mmd")
+        })
+}
 
 /// 导出目标（HTML 由编辑器侧直出，不在本枚举中）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +251,7 @@ where
                         _ => {}
                     }
                 }
-                if crate::components::mermaid::is_mermaid_info_string(lang.as_deref()) {
+                if is_mermaid_lang(lang.as_deref()) {
                     blocks.push(Block::Mermaid(code));
                 } else {
                     blocks.push(Block::Code { lang, code });
@@ -401,7 +415,7 @@ where
                         _ => {}
                     }
                 }
-                if crate::components::mermaid::is_mermaid_info_string(lang.as_deref()) {
+                if is_mermaid_lang(lang.as_deref()) {
                     buffer.push(Block::Mermaid(code));
                 } else {
                     buffer.push(Block::Code { lang, code });

@@ -717,6 +717,40 @@ impl Editor {
         .detach();
     }
 
+    /// 把当前文档排版成目标平台的富文本写入剪贴板。
+    ///
+    /// 同时写 `text/html` 与纯文本降级：公众号 / 知乎等编辑器取 HTML 分支，
+    /// 不支持富文本的目标拿到原始 Markdown。样式在渲染时内联，不依赖样式表。
+    pub(crate) fn copy_rich_html_to_clipboard(
+        &mut self,
+        platform: crate::export::rich_text::RichPlatform,
+        cx: &mut Context<Self>,
+    ) {
+        let markdown = self.serialized_document_text(cx);
+        // 纯文本降级副本：原 markdown 要移进后台任务，剪贴板回填时还要用一次。
+        let plain_text = markdown.clone();
+        let base_dir = self.image_paste_root_dir().ok();
+        let executor = cx.background_executor().clone();
+        let editor = cx.entity().downgrade();
+        self.begin_busy(BusyOperation::Exporting, cx);
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let html = executor
+                .spawn(async move {
+                    crate::export::rich_text::render_rich_html(
+                        &markdown,
+                        platform,
+                        base_dir.as_deref(),
+                    )
+                })
+                .await;
+            let _ = editor.update(cx, move |this, cx| {
+                this.end_busy(BusyOperation::Exporting, cx);
+                cx.write_to_clipboard(ClipboardItem::new_html(html, Some(plain_text)));
+            });
+        })
+        .detach();
+    }
+
     /// 复制当前文档的 Markdown 全文到剪贴板（渲染/源码模式各自按序列化文本复制）。
     pub(crate) fn copy_markdown_to_clipboard(
         &mut self,

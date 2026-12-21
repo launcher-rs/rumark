@@ -13,7 +13,7 @@ use std::rc::Rc;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{
     Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlInputElement,
-    HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
+    HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
 use crate::i18n::I18nManager;
@@ -144,7 +144,10 @@ struct WebApp {
     lines: HtmlElement,
     chars: HtmlElement,
     file_name: HtmlElement,
-    theme_select: HtmlSelectElement,
+    theme_toggle: HtmlElement,
+    theme_popup: HtmlElement,
+    copy_toggle: HtmlElement,
+    copy_popup: HtmlElement,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -212,13 +215,6 @@ impl WebApp {
                 .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
                 .unwrap_or_else(|| panic!("缺少输入框: {selector}"))
         };
-        let query_select = |selector: &str| -> HtmlSelectElement {
-            root.query_selector(selector)
-                .ok()
-                .flatten()
-                .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
-                .unwrap_or_else(|| panic!("缺少下拉框: {selector}"))
-        };
 
         let i18n = I18nManager::new_with_language_id("zh-CN");
         let session = load_session();
@@ -235,7 +231,10 @@ impl WebApp {
             lines: query_el("#lines"),
             chars: query_el("#chars"),
             file_name: query_el("#file-name"),
-            theme_select: query_select("#theme-select"),
+            theme_toggle: query_el("#theme-toggle"),
+            theme_popup: query_el("#theme-popup"),
+            copy_toggle: query_el("#copy-toggle"),
+            copy_popup: query_el("#copy-popup"),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -331,12 +330,51 @@ impl WebApp {
             }
         });
 
-        // 主题用下拉框直接选择，不走工具栏的 data-action 点击分发。
-        let theme_select = self.theme_select.clone();
-        self.listen(&theme_select, "change", {
+        // 主题用「主题」按钮 + 弹出菜单选择：按钮开合、菜单项切换，都不走 data-action 分发。
+        let theme_toggle = self.theme_toggle.clone();
+        self.listen(&theme_toggle, "click", {
             let app = app.clone();
             move |_: Event| {
-                app.borrow_mut().on_theme_change();
+                app.borrow_mut().toggle_theme_menu();
+            }
+        });
+        let theme_popup = self.theme_popup.clone();
+        self.listen(&theme_popup, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let theme = event
+                    .target()
+                    .and_then(|node| event_element(&node))
+                    .and_then(|el| el.closest("[data-theme-value]").ok().flatten())
+                    .map(|el| attr(&el, "data-theme-value"));
+                if let Some(theme) = theme {
+                    let mut app = app.borrow_mut();
+                    app.set_theme(&theme);
+                    app.hide_theme_menu();
+                }
+            }
+        });
+
+        // 一键复制富文本：按钮开合平台菜单，菜单项选择目标平台后复制。
+        let copy_toggle = self.copy_toggle.clone();
+        self.listen(&copy_toggle, "click", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().toggle_copy_menu();
+            }
+        });
+        let copy_popup = self.copy_popup.clone();
+        self.listen(&copy_popup, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let platform = event
+                    .target()
+                    .and_then(|node| event_element(&node))
+                    .and_then(|el| el.closest("[data-copy-platform]").ok().flatten())
+                    .map(|el| attr(&el, "data-copy-platform"));
+                if let Some(platform) = platform {
+                    app.borrow_mut().copy_rich_html(&platform);
+                }
             }
         });
 
@@ -688,12 +726,18 @@ impl WebApp {
                                 .flatten()
                                 .is_some()
                                 || el.closest("#draft-panel").ok().flatten().is_some()
+                                || el.closest("#theme-toggle").ok().flatten().is_some()
+                                || el.closest("#theme-popup").ok().flatten().is_some()
+                                || el.closest("#copy-toggle").ok().flatten().is_some()
+                                || el.closest("#copy-popup").ok().flatten().is_some()
                         })
                         .unwrap_or(false);
                     let mut app = app.borrow_mut();
                     app.hide_context_menu();
                     if !inside {
                         app.hide_draft_panel();
+                        app.hide_theme_menu();
+                        app.hide_copy_menu();
                     }
                 }
             });
@@ -855,7 +899,7 @@ impl WebApp {
         self.set_theme(&theme);
     }
 
-    /// Web 端内置主题，与 index.html 的 `body[data-theme]` 选择器及 select 的 option value 一一对应。
+    /// Web 端内置主题，与 index.html 的 `body[data-theme]` 选择器及主题菜单项的 data-theme-value 一一对应。
     const WEB_THEMES: [&str; 4] = ["light", "dark", "sepia", "nord"];
 
     fn set_theme(&mut self, theme: &str) {
@@ -868,14 +912,59 @@ impl WebApp {
         if let Some(body) = document().body() {
             body.set_attribute("data-theme", theme).ok();
         }
-        // 下拉框直接显示当前主题，用户一眼可见且可任意选择，不再循环点击。
-        self.theme_select.set_value(theme);
+        // 菜单项标记当前主题（勾选由 CSS 的 [data-active] 呈现）。
+        if let Ok(nodes) = self.theme_popup.query_selector_all("[data-theme-value]") {
+            for index in 0..nodes.length() {
+                let Some(node) = nodes.get(index) else {
+                    continue;
+                };
+                let Ok(el) = node.dyn_into::<HtmlElement>() else {
+                    continue;
+                };
+                if attr(&el, "data-theme-value") == theme {
+                    set_attr(&el, "data-active", "true");
+                } else {
+                    let _ = el.remove_attribute("data-active");
+                }
+            }
+        }
         save_theme(theme);
     }
 
-    fn on_theme_change(&mut self) {
-        let theme = self.theme_select.value();
-        self.set_theme(&theme);
+    /// 开合主题菜单。用 hidden 属性而非 CSS 类，避免与主题切换时的样式重算耦合。
+    fn toggle_theme_menu(&mut self) {
+        if self.theme_popup.has_attribute("hidden") {
+            self.theme_popup.remove_attribute("hidden").ok();
+        } else {
+            self.theme_popup.set_attribute("hidden", "").ok();
+        }
+    }
+
+    fn hide_theme_menu(&mut self) {
+        self.theme_popup.set_attribute("hidden", "").ok();
+    }
+
+    fn toggle_copy_menu(&mut self) {
+        // 打开复制菜单时先收起主题菜单，避免两个浮层叠在一起。
+        self.hide_theme_menu();
+        if self.copy_popup.has_attribute("hidden") {
+            self.copy_popup.remove_attribute("hidden").ok();
+        } else {
+            self.copy_popup.set_attribute("hidden", "").ok();
+        }
+    }
+
+    fn hide_copy_menu(&mut self) {
+        self.copy_popup.set_attribute("hidden", "").ok();
+    }
+
+    /// 按目标平台排版全文并写进剪贴板（text/html + text/plain 双分支）。
+    fn copy_rich_html(&mut self, platform_id: &str) {
+        let platform = crate::export::rich_text::RichPlatform::parse(platform_id);
+        let markdown = self.current_markdown();
+        let html = crate::export::rich_text::render_rich_html(&markdown, platform, None);
+        clipboard_write_rich(&html, &markdown);
+        self.hide_copy_menu();
     }
 
     fn run_action(&mut self, action: &str) {
@@ -2723,14 +2812,21 @@ const SHELL: &str = r#"
       <button data-action="open" data-i18n="web_open"></button>
       <button data-action="download" data-i18n="web_download"></button>
       <button data-action="shortcuts" title="F1">?</button>
-      <select id="theme-select" class="theme-select" data-i18n-title="web_theme_title" title="Theme">
-        <option value="light" data-i18n="web_theme_light">浅色</option>
-        <option value="dark" data-i18n="web_theme_dark">深色</option>
-        <option value="sepia" data-i18n="web_theme_sepia">米黄</option>
-        <option value="nord" data-i18n="web_theme_nord">午夜蓝</option>
-      </select>
+      <button id="copy-toggle" data-i18n="web_copy_rich" title="Copy rich text" aria-haspopup="true">复制</button>
+      <button id="theme-toggle" data-i18n="web_theme_title" title="Theme" aria-haspopup="true">主题</button>
     </div>
   </header>
+  <div id="copy-popup" class="theme-popup" hidden>
+    <button type="button" data-copy-platform="generic" data-i18n="web_copy_rich_generic">通用（掘金 / CSDN）</button>
+    <button type="button" data-copy-platform="wechat" data-i18n="web_copy_rich_wechat">微信公众号</button>
+    <button type="button" data-copy-platform="zhihu" data-i18n="web_copy_rich_zhihu">知乎</button>
+  </div>
+  <div id="theme-popup" class="theme-popup" hidden>
+    <button type="button" data-theme-value="light" data-i18n="web_theme_light">浅色</button>
+    <button type="button" data-theme-value="dark" data-i18n="web_theme_dark">深色</button>
+    <button type="button" data-theme-value="sepia" data-i18n="web_theme_sepia">米黄</button>
+    <button type="button" data-theme-value="nord" data-i18n="web_theme_nord">午夜蓝</button>
+  </div>
   <div class="workspace">
     <aside class="outline-pane">
       <div class="outline-title" data-i18n="web_outline"></div>
@@ -3102,6 +3198,28 @@ fn clipboard_read() -> Option<js_sys::Promise> {
         .dyn_into::<js_sys::Promise>()
         .ok()
 }
+
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen(module = "/clipboard-helper.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = "writeRichClipboard")]
+    async fn write_rich_clipboard_js(html: &str, plain_text: &str) -> Result<(), JsValue>;
+}
+
+/// 写富文本剪贴板：同时提供 text/html 与 text/plain 两个分支。
+#[cfg(target_family = "wasm")]
+fn clipboard_write_rich(html: &str, plain_text: &str) {
+    let html = html.to_string();
+    let plain_text = plain_text.to_string();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(err) = write_rich_clipboard_js(&html, &plain_text).await {
+            web_sys::console::error_1(&format!("复制富文本失败: {err:?}").into());
+        }
+    });
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn clipboard_write_rich(_html: &str, _plain_text: &str) {}
 
 #[cfg(target_family = "wasm")]
 fn clipboard_write(text: &str) {

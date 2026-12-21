@@ -10,6 +10,8 @@
          只在文档真的含 Mermaid 围栏时才下载，避免手机首屏等 2MB+ wasm。 -->
     <link data-trunk rel="rust" data-bin="mermaid_wasm" data-type="worker" data-bindgen-target="web" data-cargo-no-default-features data-cargo-features="web-mermaid" data-wasm-no-import data-wasm-opt="z" data-wasm-opt-params="--all-features" />
     <link data-trunk rel="copy-file" href="mermaid-loader.js" />
+    <!-- 富文本剪贴板桥接（ClipboardItem text/html + text/plain） -->
+    <link data-trunk rel="copy-file" href="clipboard-helper.js" />
     <style>
       :root {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
@@ -290,23 +292,54 @@
         padding: 0 7px;
       }
 
-      .toolbar select.theme-select {
-        min-width: 88px;
-        height: 28px;
-        padding: 0 8px;
+      /* 主题弹出菜单：挂在 .app 根下而非 toolbar 内，避免窄屏工具栏横向滚动裁剪。 */
+      .theme-popup {
+        position: absolute;
+        top: calc(var(--sat) + var(--toolbar-h) + 4px);
+        right: calc(16px + var(--sar));
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        min-width: 132px;
+        padding: 4px;
         border: 1px solid var(--border);
-        border-radius: 6px;
-        background: var(--surface);
-        color: var(--fg);
-        font: inherit;
-        font-size: 12px;
-        cursor: pointer;
-        transition: background-color 0.15s ease, border-color 0.15s ease,
-          color 0.15s ease;
+        border-radius: 8px;
+        background: var(--panel);
+        box-shadow: 0 6px 20px var(--shadow);
       }
 
-      .toolbar select.theme-select:hover {
-        border-color: var(--accent);
+      .theme-popup[hidden] {
+        display: none;
+      }
+
+      .theme-popup button {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 34px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--fg);
+        font: inherit;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .theme-popup button:hover {
+        background: var(--surface);
+      }
+
+      .theme-popup button[data-active] {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .theme-popup button[data-active]::after {
+        content: "✓";
+        margin-left: 12px;
       }
 
       .workspace {
@@ -1230,13 +1263,6 @@
           min-width: 44px;
           height: 44px;
           padding: 0 8px;
-          font-size: 13px;
-        }
-
-        .toolbar select.theme-select {
-          flex: 0 0 auto;
-          min-width: 92px;
-          height: 44px;
           font-size: 13px;
         }
 

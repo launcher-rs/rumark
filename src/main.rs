@@ -42,7 +42,7 @@ mod config;
 #[cfg(not(target_family = "wasm"))]
 mod editor;
 /// PDF/DOCX 全关时共享块模型暂无调用方，条件放行死代码警告。
-#[cfg(not(target_family = "wasm"))]
+/// Web 端也需要它的 rich_text 子模块做一键复制排版（纯 Rust，无桌面依赖）。
 #[cfg_attr(
     not(any(feature = "export-pdf", feature = "export-docx")),
     allow(dead_code)
