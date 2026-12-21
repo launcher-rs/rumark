@@ -2,7 +2,7 @@
 #   lint    静态检查（fmt + clippy）
 #   tui     纯文本 TUI 构建（独立 target/tui，不覆盖桌面产物）
 #   android Android arm64-v8a 库检查（cargo-ndk）
-#   deploy  构建 Web/WASM 并部署到 GitHub Pages（仅 main 的 push，需前面三项全绿）
+#   deploy  构建 Web/WASM 并部署到 GitHub Pages（仅 main 的 push，需 lint 全绿）
 # 单测与桌面冒烟仍按 CONTRIBUTING 在本地跑；Android 真机无法在 CI 覆盖。
 # Pages 首次使用需在仓库 Settings → Pages → Source 选「GitHub Actions」。
 name: ci
@@ -100,8 +100,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # 默认 packages 含已废弃的 'tools' 包，新版 sdkmanager 找不到会退出码 1；
+      # 只装仍有效的 platform-tools（NDK 在下一步单独装）。
       - name: 安装 Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: 安装 NDK 与 cargo-ndk
         shell: bash
@@ -115,11 +119,13 @@ jobs:
         shell: bash
         run: cargo ndk -t arm64-v8a check --lib
 
-  # Web/WASM 部署：三项检查全绿后，仅 main 的 push 触发，PR 不部署。
+  # Web/WASM 部署：lint 全绿后，仅 main 的 push 触发，PR 不部署。
+  # 只依赖 lint（不依赖 tui/android）：Web 产物与那两个 job 无关，别让它们的
+  # 环境问题（SDK / 终端依赖）卡住 Pages 发布。
   # 权限在 job 级提升（workflow 级保持 contents: read），Pages 部署专用。
   deploy:
     name: deploy web to GitHub Pages
-    needs: [lint, tui, android]
+    needs: [lint]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
