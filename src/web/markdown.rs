@@ -4,14 +4,36 @@
 //! `<strong>` / `<em>` / `<code>` / `<a>` 等元素表达行内样式；反向序列化时按同样
 //! 的元素语义还原 Markdown。这样用户在编辑区看到的就是最终排版，而不是 Markdown 记号。
 
-use mermaid_renderer::{RenderOptions, render_strict};
+use std::cell::Cell;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue, prelude::*};
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{Document, Element, HtmlElement, Node};
 
 use crate::web_editor::dom::{
     append, attr, clear, document, element, set_attr, strip_caret_pad, text, text_nodes,
 };
+
+// Mermaid 渲染器是独立 wasm chunk，第一次用到时才动态 import；主编辑器 wasm
+// 不链接 mermaid-renderer，手机首屏不必下载整套解析器与布局器。
+#[wasm_bindgen(module = "/mermaid-loader.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = "renderMermaid")]
+    async fn render_mermaid_js(source: &str) -> Result<String, JsValue>;
+}
+
+thread_local! {
+    static MERMAID_RENDER_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_mermaid_render_id() -> u64 {
+    MERMAID_RENDER_SEQ.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
+        next
+    })
+}
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
 ///
@@ -74,6 +96,9 @@ pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
 }
 
 /// 刷新单个 Mermaid 代码块；非 Mermaid 块直接忽略。
+///
+/// 渲染在 JS 侧按需加载的独立 wasm chunk 中完成，不能同步返回。这里给每次请求
+/// 分配递增 id，异步结果回来时只认最后一次，避免快速输入时旧结果覆盖新预览。
 pub fn refresh_mermaid_block(block: &Element) {
     if attr(block, "data-block") != "code"
         || !attr(block, "data-lang").eq_ignore_ascii_case("mermaid")
@@ -92,20 +117,51 @@ pub fn refresh_mermaid_block(block: &Element) {
         return;
     };
     let source = mermaid_source_text(block);
-    match render_strict(&source, RenderOptions::default()) {
+    if source.trim().is_empty() {
+        clear(&preview);
+        set_attr(block, "data-mermaid-state", "ok");
+        set_attr(&preview, "data-mermaid-state", "ok");
+        return;
+    }
+
+    let render_id = next_mermaid_render_id();
+    set_attr(block, "data-render-id", &render_id.to_string());
+    set_attr(block, "data-mermaid-state", "loading");
+    set_attr(&preview, "data-mermaid-state", "loading");
+    clear(&preview);
+
+    let block = block.clone();
+    let preview = preview.clone();
+    spawn_local(async move {
+        let result = render_mermaid_js(&source).await;
+        apply_mermaid_result(&block, &preview, render_id, result);
+    });
+}
+
+fn apply_mermaid_result(
+    block: &Element,
+    preview: &Element,
+    render_id: u64,
+    result: Result<String, JsValue>,
+) {
+    if attr(block, "data-render-id").parse::<u64>().unwrap_or(0) != render_id {
+        return;
+    }
+    match result {
         Ok(svg) => {
             preview.set_inner_html(&svg);
             set_attr(block, "data-mermaid-state", "ok");
-            set_attr(&preview, "data-mermaid-state", "ok");
+            set_attr(preview, "data-mermaid-state", "ok");
         }
         Err(err) => {
-            clear(&preview);
+            let message = err.as_string().unwrap_or_else(|| "未知错误".to_string());
+            clear(preview);
             append(
-                &preview,
-                &text(&document(), &format!("Mermaid 语法错误：{err}")),
+                preview,
+                &text(&document(), &format!("Mermaid 语法错误：{message}")),
             );
             set_attr(block, "data-mermaid-state", "error");
-            set_attr(&preview, "data-mermaid-state", "error");
+            set_attr(preview, "data-mermaid-state", "error");
         }
     }
 }

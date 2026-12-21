@@ -21,6 +21,9 @@ serde_json = "1"
 futures = "0.3"
 pulldown-cmark = "0.13"
 # 以下导出与高亮依赖为可选，由 features 门控；保留在通用段供原生 release 构建使用。
+# Mermaid 渲染库由独立仓 launcher-rs/mermaid-renderer 维护。桌面走 mermaid-render
+# feature，Web 走独立的 web-mermaid 懒加载模块；两者共用这一份可选依赖。
+mermaid-renderer = { version = "0.1.2", optional = true }
 docx-rs = { version = "0.4", optional = true }
 printpdf = { version = "0.12", default-features = false, features = ["text_layout"], optional = true }
 # 导出嵌图解码用：已在依赖树内（docx-rs/rgpui 均引入），不新增编译负担。
@@ -56,6 +59,8 @@ default = ["gui", "code-highlight-core", "code-highlight-official", "code-highli
 # （--no-default-features --features tui）关闭，Mermaid 围栏退化为源码文本显示——
 # Text 模式本就不显示图片，渲染 SVG 是纯浪费。
 mermaid-render = ["dep:mermaid-renderer"]
+# Web 端 Mermaid 懒加载模块：只给独立的 mermaid_wasm bin 启用，主 wasm 不带渲染器。
+web-mermaid = ["dep:mermaid-renderer"]
 # 桌面 GUI 形态：显式拉起 rgpui-platform 的桌面后端和 rgpui 的图形侧特性。
 # TUI 构建用 `--no-default-features --features tui`，不会启用本 feature。
 gui = [
@@ -125,9 +130,6 @@ ignore = "0.4"
 ratex-layout = "0.1.9"
 ratex-parser = "0.1.9"
 ratex-svg = { version = "0.1.9", features = ["embed-fonts", "standalone"] }
-# Mermaid 渲染库由独立仓 launcher-rs/mermaid-renderer 维护，已发布到 crates.io。
-# 本地联调：在 [patch.crates-io] 里临时指向旁边 checkout 的该仓，不要长期改回 git 依赖。
-mermaid-renderer = { version = "0.1", optional = true }
 directories = "6"
 sys-locale = "0.3"
 # rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
@@ -142,9 +144,6 @@ zip = "2"
 [target.'cfg(target_family = "wasm")'.dependencies]
 # i18n 层基于 rgpui 通用管理器（无平台特性），沿用原 rumark-core 的引入方式。
 rgpui = { version = "1.9.0", default-features = false }
-# Web 端 Mermaid 预览直接复用团队自有的纯 Rust 渲染器。0.1.2 起显式适配 wasm：
-# 计时统计在无单调时钟的 wasm 下返回零，字体测量退化为近似字宽，不碰系统字体与文件缓存。
-mermaid-renderer = "0.1.2"
 console_error_panic_hook = "0.1.7"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -204,6 +203,13 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# Web 端 Mermaid 渲染器按需加载模块：独立 wasm chunk，只有 web-mermaid feature 启用时构建。
+# 主 wasm 不链接 mermaid-renderer，首屏体积回到编辑器本体大小。
+[[bin]]
+name = "mermaid_wasm"
+path = "src/bin/mermaid_wasm.rs"
+required-features = ["web-mermaid"]
 
 [lib]
 # 与 bin 同名会让 trunk 无法区分 wasm 产物；Android .so 名由 CLI 读此字段。
