@@ -130,6 +130,7 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+      actions: read
       pages: write
       id-token: write
     environment:
@@ -169,6 +170,26 @@ jobs:
         with:
           name: github-pages-${{ github.run_attempt }}
           path: dist
+
+      # GitHub Actions 的 artifact 元数据偶尔有传播延迟：上传刚返回成功就部署会
+      # 报 "No artifacts named ... found"。这里轮询到 API 可见再让 deploy-pages 执行。
+      - name: 等待 artifact 元数据可见
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="github-pages-${{ github.run_attempt }}"
+          for _ in $(seq 1 20); do
+            if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+              --jq ".artifacts[] | select(.name == \"$name\") | .id" | grep -q .; then
+              echo "artifact $name 已可见"
+              exit 0
+            fi
+            echo "等待 artifact $name 元数据..."
+            sleep 3
+          done
+          echo "artifact $name 元数据在超时时间内不可见" >&2
+          exit 1
 
       - name: 部署到 GitHub Pages
         id: deployment
