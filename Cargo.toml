@@ -142,6 +142,9 @@ zip = "2"
 [target.'cfg(target_family = "wasm")'.dependencies]
 # i18n 层基于 rgpui 通用管理器（无平台特性），沿用原 rumark-core 的引入方式。
 rgpui = { version = "1.9.0", default-features = false }
+# Web 端 Mermaid 预览直接复用团队自有的纯 Rust 渲染器。0.1.2 起显式适配 wasm：
+# 计时统计在无单调时钟的 wasm 下返回零，字体测量退化为近似字宽，不碰系统字体与文件缓存。
+mermaid-renderer = "0.1.2"
 console_error_panic_hook = "0.1.7"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

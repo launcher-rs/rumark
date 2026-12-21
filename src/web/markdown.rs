@@ -4,12 +4,13 @@
 //! `<strong>` / `<em>` / `<code>` / `<a>` 等元素表达行内样式；反向序列化时按同样
 //! 的元素语义还原 Markdown。这样用户在编辑区看到的就是最终排版，而不是 Markdown 记号。
 
+use mermaid_renderer::{RenderOptions, render_strict};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement, Node};
 
 use crate::web_editor::dom::{
-    append, attr, clear, element, set_attr, strip_caret_pad, text, text_nodes,
+    append, attr, clear, document, element, set_attr, strip_caret_pad, text, text_nodes,
 };
 
 /// 解析选项：与桌面端预览保持一致的 GFM 子集。
@@ -70,6 +71,103 @@ pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
         builder.handle(event);
     }
     builder.finish()
+}
+
+/// 刷新单个 Mermaid 代码块；非 Mermaid 块直接忽略。
+pub fn refresh_mermaid_block(block: &Element) {
+    if attr(block, "data-block") != "code"
+        || !attr(block, "data-lang").eq_ignore_ascii_case("mermaid")
+    {
+        return;
+    }
+    if block
+        .query_selector(".md-mermaid-preview")
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        upgrade_mermaid_block(block);
+    }
+    let Some(preview) = block.query_selector(".md-mermaid-preview").ok().flatten() else {
+        return;
+    };
+    let source = mermaid_source_text(block);
+    match render_strict(&source, RenderOptions::default()) {
+        Ok(svg) => {
+            preview.set_inner_html(&svg);
+            set_attr(block, "data-mermaid-state", "ok");
+            set_attr(&preview, "data-mermaid-state", "ok");
+        }
+        Err(err) => {
+            clear(&preview);
+            append(
+                &preview,
+                &text(&document(), &format!("Mermaid 语法错误：{err}")),
+            );
+            set_attr(block, "data-mermaid-state", "error");
+            set_attr(&preview, "data-mermaid-state", "error");
+        }
+    }
+}
+
+/// 把普通代码块（例如输入 ```mermaid 后由快捷键生成的块）升级成
+/// 「预览 + 可折叠源码」结构，同时保留原有源码文本。
+fn upgrade_mermaid_block(block: &Element) {
+    let doc = document();
+    let classes = attr(block, "class");
+    if !classes
+        .split_whitespace()
+        .any(|name| name == "md-mermaid-block")
+    {
+        set_attr(block, "class", format!("{classes} md-mermaid-block").trim());
+    }
+    set_attr(block, "contenteditable", "false");
+
+    let raw = block.text_content().unwrap_or_default();
+    let source: Element = block
+        .query_selector("code")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| element(&doc, "code", "").into());
+    if source.text_content().unwrap_or_default().is_empty() && !raw.is_empty() {
+        source.set_text_content(Some(&raw));
+    }
+    if let Some(parent) = source.parent_node() {
+        let _ = parent.remove_child(&source);
+    }
+    clear(block);
+
+    set_attr(&source, "class", "md-mermaid-source");
+    // 只有实时编辑区允许改源码；预览 / 分栏预览保持只读。
+    let editable = block.closest("#editor").ok().flatten().is_some();
+    set_attr(
+        &source,
+        "contenteditable",
+        if editable { "true" } else { "false" },
+    );
+
+    let preview = element(&doc, "div", "md-mermaid-preview");
+    preview.set_content_editable("false");
+    set_attr(&preview, "data-mermaid-state", "loading");
+    append(block, &preview);
+
+    let details = element(&doc, "details", "md-mermaid-source-wrap");
+    details.set_content_editable("false");
+    let summary = element(&doc, "summary", "");
+    summary.set_text_content(Some("Mermaid 源码"));
+    append(&details, &summary);
+    append(&details, &source);
+    append(block, &details);
+}
+
+fn mermaid_source_text(block: &Element) -> String {
+    block
+        .query_selector(".md-mermaid-source")
+        .ok()
+        .flatten()
+        .or_else(|| block.query_selector("code").ok().flatten())
+        .and_then(|code| code.text_content())
+        .unwrap_or_default()
 }
 
 struct BlockBuilder {
@@ -197,12 +295,42 @@ impl BlockBuilder {
                     CodeBlockKind::Fenced(value) => value.to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
+                let mermaid = lang.eq_ignore_ascii_case("mermaid");
                 let block = self.make_block("pre", "code");
-                block.set_class_name("md-block md-code-block");
+                block.set_class_name(if mermaid {
+                    "md-block md-code-block md-mermaid-block"
+                } else {
+                    "md-block md-code-block"
+                });
                 set_attr(&block, "data-lang", &lang);
-                let code = element(&self.doc, "code", "");
+
+                let code = element(
+                    &self.doc,
+                    "code",
+                    if mermaid { "md-mermaid-source" } else { "" },
+                );
                 code.set_content_editable(if self.editable { "true" } else { "false" });
-                append(&block, &code);
+
+                if mermaid {
+                    // 预览与源码分开：源码仍是唯一的 Markdown 数据源，SVG 只挂在
+                    // 预览容器里，避免 text_content 把 SVG 文本写回代码块。
+                    block.set_content_editable("false");
+                    let preview = element(&self.doc, "div", "md-mermaid-preview");
+                    preview.set_content_editable("false");
+                    set_attr(&preview, "data-mermaid-state", "loading");
+                    append(&block, &preview);
+
+                    let details = element(&self.doc, "details", "md-mermaid-source-wrap");
+                    details.set_content_editable("false");
+                    let summary = element(&self.doc, "summary", "");
+                    summary.set_text_content(Some("Mermaid 源码"));
+                    append(&details, &summary);
+                    append(&details, &code);
+                    append(&block, &details);
+                } else {
+                    append(&block, &code);
+                }
+
                 self.code_target = Some(code);
                 self.current = Some(block);
             }
@@ -286,6 +414,9 @@ impl BlockBuilder {
             }
             TagEnd::Item => self.finish_block(),
             TagEnd::CodeBlock => {
+                if let Some(block) = self.current.as_ref() {
+                    refresh_mermaid_block(block);
+                }
                 self.code_target = None;
                 self.finish_block();
             }
@@ -528,7 +659,15 @@ fn block_to_markdown(el: &Element, counters: &mut Vec<u64>) -> String {
         }
         "code" => {
             let lang = attr(el, "data-lang");
-            let code = el.text_content().unwrap_or_default();
+            // Mermaid 块里同时有 SVG 预览和源码：只读源码容器，避免把 SVG 文本
+            // （节点名、标签文字等）写回 Markdown。普通代码块同样优先取 <code>。
+            let code = el
+                .query_selector(".md-mermaid-source")
+                .ok()
+                .flatten()
+                .or_else(|| el.query_selector("code").ok().flatten())
+                .and_then(|code| code.text_content())
+                .unwrap_or_else(|| el.text_content().unwrap_or_default());
             format!("{prefix}```{lang}\n{code}\n```")
         }
         "rule" => format!("{prefix}---"),

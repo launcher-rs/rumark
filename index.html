@@ -884,6 +884,63 @@
         white-space: pre-wrap;
       }
 
+      /* Mermaid 代码块：SVG 预览在上，源码折叠在下。源码仍是 Markdown 唯一数据源，
+         预览容器与源码分离，避免 text_content 把 SVG 文字写回文档。 */
+      .md-mermaid-block {
+        padding: 0;
+        overflow: hidden;
+      }
+
+      .md-mermaid-preview {
+        padding: 14px 16px;
+        overflow-x: auto;
+        background: var(--bg);
+        text-align: center;
+      }
+
+      .md-mermaid-preview[data-mermaid-state="loading"]::before {
+        content: "正在渲染 Mermaid…";
+        color: var(--muted);
+      }
+
+      .md-mermaid-preview[data-mermaid-state="error"] {
+        color: #c0392b;
+        text-align: left;
+        white-space: pre-wrap;
+      }
+
+      .md-mermaid-preview svg {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        margin: 0 auto;
+      }
+
+      .md-mermaid-source-wrap {
+        border-top: 1px solid var(--border);
+        background: var(--code-bg);
+      }
+
+      .md-mermaid-source-wrap summary {
+        padding: 6px 14px;
+        color: var(--muted);
+        font-size: 12px;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .md-mermaid-source-wrap summary:hover {
+        color: var(--fg);
+      }
+
+      .md-mermaid-source {
+        display: block;
+        padding: 10px 14px 14px;
+        border-top: 1px solid var(--border);
+        white-space: pre-wrap;
+        outline: none;
+      }
+
       .md-strong,
       strong {
         font-weight: 700;
@@ -1036,15 +1093,22 @@
 
       @media (max-width: 900px) {
         :root {
-          /* 脚本测量前的兜底值，避免窄屏工具栏换行后与正文重叠 */
-          --toolbar-h: 140px;
+          /* 工具栏保持单行、横向滚动，高度固定；脚本测量前的兜底值 */
+          --toolbar-h: 56px;
         }
 
         .toolbar {
-          flex-wrap: wrap;
+          flex-wrap: nowrap;
           align-content: center;
-          gap: 4px 6px;
-          padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal));
+          gap: 6px;
+          padding: 4px calc(12px + var(--sar)) 4px calc(12px + var(--sal));
+          overflow-x: auto;
+          overflow-y: hidden;
+          scrollbar-width: none;
+        }
+
+        .toolbar::-webkit-scrollbar {
+          display: none;
         }
 
         .brand {
@@ -1052,16 +1116,18 @@
         }
 
         .group {
-          flex-wrap: wrap;
+          flex: 0 0 auto;
+          flex-wrap: nowrap;
         }
 
         .group.right {
           margin-left: 0;
         }
 
-        /* 触摸目标放大到 44px，避免手指点不中 */
+        /* 触摸目标放大到 44px，避免手指点不中；按钮不被压缩，超宽由工具栏横向滚动 */
         .toolbar button,
         .toolbar button.format {
+          flex: 0 0 auto;
           min-width: 44px;
           height: 44px;
           padding: 0 8px;

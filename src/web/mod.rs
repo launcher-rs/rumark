@@ -327,8 +327,15 @@ impl WebApp {
         let editor = self.editor.clone();
         self.listen(&editor, "input", {
             let app = app.clone();
-            move |_event: Event| {
+            move |event: Event| {
                 let mut app = app.borrow_mut();
+                // Mermaid 源码就在 <code> 里编辑：只重画所属块的预览，不重建整篇文档，
+                // 这样光标与选区不会被破坏。
+                if let Some(el) = event.target().and_then(|node| event_element(&node))
+                    && let Some(block) = el.closest("[data-block]").ok().flatten()
+                {
+                    markdown::refresh_mermaid_block(&block);
+                }
                 app.apply_markdown_shortcuts();
                 app.on_editor_input();
             }
@@ -1737,6 +1744,8 @@ impl WebApp {
                 code.set_content_editable("true");
                 append(&code_block, code.as_ref());
                 replace_block(&block, &code_block);
+                // 输入 ```mermaid 时立刻把新块升级成预览 + 折叠源码结构。
+                markdown::refresh_mermaid_block(&code_block);
                 set_caret(&code, 0);
                 focus_block(&code);
             }
