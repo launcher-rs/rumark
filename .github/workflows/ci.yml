@@ -92,6 +92,14 @@ jobs:
         with:
           key: android
 
+      # setup-android 下载的新版 sdkmanager 要求 JDK 17+，runner 默认是 11，
+      # 不先装 JDK 17 会在「接受 SDK licenses」步骤报 "requires JDK 17 or later"。
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: 安装 Android SDK
         uses: android-actions/setup-android@v3
 
