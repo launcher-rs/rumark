@@ -290,6 +290,25 @@
         padding: 0 7px;
       }
 
+      .toolbar select.theme-select {
+        min-width: 88px;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--surface);
+        color: var(--fg);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .toolbar select.theme-select:hover {
+        border-color: var(--accent);
+      }
+
       .workspace {
         position: absolute;
         top: calc(var(--sat) + var(--toolbar-h));
@@ -1211,6 +1230,13 @@
           min-width: 44px;
           height: 44px;
           padding: 0 8px;
+          font-size: 13px;
+        }
+
+        .toolbar select.theme-select {
+          flex: 0 0 auto;
+          min-width: 92px;
+          height: 44px;
           font-size: 13px;
         }
 

@@ -13,7 +13,7 @@ use std::rc::Rc;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{
     Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlInputElement,
-    HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
+    HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
 use crate::i18n::I18nManager;
@@ -144,7 +144,7 @@ struct WebApp {
     lines: HtmlElement,
     chars: HtmlElement,
     file_name: HtmlElement,
-    theme_button: HtmlElement,
+    theme_select: HtmlSelectElement,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -212,6 +212,13 @@ impl WebApp {
                 .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
                 .unwrap_or_else(|| panic!("缺少输入框: {selector}"))
         };
+        let query_select = |selector: &str| -> HtmlSelectElement {
+            root.query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+                .unwrap_or_else(|| panic!("缺少下拉框: {selector}"))
+        };
 
         let i18n = I18nManager::new_with_language_id("zh-CN");
         let session = load_session();
@@ -228,7 +235,7 @@ impl WebApp {
             lines: query_el("#lines"),
             chars: query_el("#chars"),
             file_name: query_el("#file-name"),
-            theme_button: query_el("[data-action='theme']"),
+            theme_select: query_select("#theme-select"),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -321,6 +328,15 @@ impl WebApp {
                 if let Some(action) = action {
                     app.borrow_mut().run_action(&action);
                 }
+            }
+        });
+
+        // 主题用下拉框直接选择，不走工具栏的 data-action 点击分发。
+        let theme_select = self.theme_select.clone();
+        self.listen(&theme_select, "change", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().on_theme_change();
             }
         });
 
@@ -839,7 +855,7 @@ impl WebApp {
         self.set_theme(&theme);
     }
 
-    /// Web 端内置主题循环顺序，与 index.html 的 `body[data-theme]` 选择器一一对应。
+    /// Web 端内置主题，与 index.html 的 `body[data-theme]` 选择器及 select 的 option value 一一对应。
     const WEB_THEMES: [&str; 4] = ["light", "dark", "sepia", "nord"];
 
     fn set_theme(&mut self, theme: &str) {
@@ -852,34 +868,14 @@ impl WebApp {
         if let Some(body) = document().body() {
             body.set_attribute("data-theme", theme).ok();
         }
-        // 按钮文字显示点击后会切换到的下一个主题，保持既有交互语义。
-        let next = Self::next_theme(theme);
-        let key = match next {
-            "dark" => "web_theme_dark",
-            "sepia" => "web_theme_sepia",
-            "nord" => "web_theme_nord",
-            _ => "web_theme_light",
-        };
-        let label = self.t(key);
-        self.theme_button.set_text_content(Some(&label));
+        // 下拉框直接显示当前主题，用户一眼可见且可任意选择，不再循环点击。
+        self.theme_select.set_value(theme);
         save_theme(theme);
     }
 
-    fn next_theme(current: &str) -> &'static str {
-        let index = Self::WEB_THEMES
-            .iter()
-            .position(|item| *item == current)
-            .unwrap_or(0);
-        Self::WEB_THEMES[(index + 1) % Self::WEB_THEMES.len()]
-    }
-
-    fn toggle_theme(&mut self) {
-        let current = document()
-            .body()
-            .and_then(|body| body.get_attribute("data-theme"))
-            .unwrap_or_else(|| "light".to_string());
-        let next = Self::next_theme(&current);
-        self.set_theme(next);
+    fn on_theme_change(&mut self) {
+        let theme = self.theme_select.value();
+        self.set_theme(&theme);
     }
 
     fn run_action(&mut self, action: &str) {
@@ -891,7 +887,6 @@ impl WebApp {
             "open" => self.open_file(),
             "drafts" => self.toggle_draft_panel(),
             "download" => self.download_file(),
-            "theme" => self.toggle_theme(),
             "shortcuts" => self.toggle_shortcut_help(),
             "find" => self.open_find(false),
             "outline" => self.toggle_outline(),
@@ -2728,7 +2723,12 @@ const SHELL: &str = r#"
       <button data-action="open" data-i18n="web_open"></button>
       <button data-action="download" data-i18n="web_download"></button>
       <button data-action="shortcuts" title="F1">?</button>
-      <button data-action="theme"></button>
+      <select id="theme-select" class="theme-select" data-i18n-title="web_theme_title" title="Theme">
+        <option value="light" data-i18n="web_theme_light">浅色</option>
+        <option value="dark" data-i18n="web_theme_dark">深色</option>
+        <option value="sepia" data-i18n="web_theme_sepia">米黄</option>
+        <option value="nord" data-i18n="web_theme_nord">午夜蓝</option>
+      </select>
     </div>
   </header>
   <div class="workspace">

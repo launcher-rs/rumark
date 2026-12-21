@@ -372,6 +372,7 @@
   "web_chars": "chars",
   "web_open_hint": "Choose a local .md file",
   "web_link_prompt": "Enter the link URL",
+  "web_theme_title": "Theme",
   "web_theme_light": "Light",
   "web_theme_dark": "Dark",
   "web_theme_sepia": "Sepia",
