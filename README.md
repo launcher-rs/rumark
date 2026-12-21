@@ -42,6 +42,8 @@ rgpui android build --profile size
 rgpui android build --release
 ```
 
+Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/rumark/`）：推送到 `main` 且 lint / TUI / Android 三项检查全绿后触发，PR 不部署。首次使用需在仓库 Settings → Pages → Source 选「GitHub Actions」；CI 构建带 `--public-url` 保证 JS / WASM 资源引用指向 Pages 子路径。
+
 ## 特性
 
 ### 桌面端

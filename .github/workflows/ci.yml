@@ -2,7 +2,9 @@
 #   lint    静态检查（fmt + clippy）
 #   tui     纯文本 TUI 构建（独立 target/tui，不覆盖桌面产物）
 #   android Android arm64-v8a 库检查（cargo-ndk）
+#   deploy  构建 Web/WASM 并部署到 GitHub Pages（仅 main 的 push，需前面三项全绿）
 # 单测与桌面冒烟仍按 CONTRIBUTING 在本地跑；Android 真机无法在 CI 覆盖。
+# Pages 首次使用需在仓库 Settings → Pages → Source 选「GitHub Actions」。
 name: ci
 
 on:
@@ -104,3 +106,53 @@ jobs:
       - name: 检查 Android 库（cargo ndk check --lib）
         shell: bash
         run: cargo ndk -t arm64-v8a check --lib
+
+  # Web/WASM 部署：三项检查全绿后，仅 main 的 push 触发，PR 不部署。
+  # 权限在 job 级提升（workflow 级保持 contents: read），Pages 部署专用。
+  deploy:
+    name: deploy web to GitHub Pages
+    needs: [lint, tui, android]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 wasm target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+
+      - name: 安装 trunk
+        uses: jetli/trunk-action@v0.5.0
+        with:
+          version: latest
+
+      # Pages 是项目子路径站点（/<repo>/），trunk 的资源引用必须带完整 public-url，
+      # 否则生成的 /rumark-xxx.js 会从域名根取而 404。用完整 URL 避免平台路径解析歧义。
+      - name: 构建 Web 产物（release）
+        shell: bash
+        run: trunk build --release --cargo-profile size --no-default-features --public-url "https://launcher-rs.github.io/rumark/"
+
+      - name: 上传 Pages 产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
