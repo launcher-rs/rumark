@@ -152,6 +152,7 @@
         display: flex;
         align-items: center;
         gap: 12px;
+        box-sizing: border-box;
         min-height: 46px;
         padding: 0 calc(16px + var(--sar)) 0 calc(16px + var(--sal));
         border-bottom: 1px solid var(--border);
@@ -1002,6 +1003,10 @@
         display: flex;
         align-items: center;
         gap: 18px;
+        /* border-box 必须：height 绑定 --status-h，而 measure() 又读实际高度写回该变量。
+           content-box 下 border-top 会让实际高度 = --status-h + 1px，写回后每轮 +1px，
+           ResizeObserver 无限放大 statusbar 直到覆盖全屏。 */
+        box-sizing: border-box;
         height: var(--status-h);
         padding: 0 calc(16px + var(--sar)) 0 calc(16px + var(--sal));
         border-top: 1px solid var(--border);
@@ -1141,16 +1146,19 @@
           var toolbar = root.querySelector(".toolbar");
           var statusbar = root.querySelector(".statusbar");
 
+          function setVar(name, value) {
+            // 只在值变化时写入：ResizeObserver 回调里改布局变量，若值四舍五入后
+            // 反复抖动，会再次触发 observe 形成自激循环（statusbar 曾被放大到全屏）。
+            var root = document.documentElement;
+            if (root.style.getPropertyValue(name) !== value) {
+              root.style.setProperty(name, value);
+            }
+          }
+
           function measure() {
             if (!toolbar || !statusbar) return;
-            document.documentElement.style.setProperty(
-              "--toolbar-h",
-              Math.ceil(toolbar.getBoundingClientRect().height) + "px"
-            );
-            document.documentElement.style.setProperty(
-              "--status-h",
-              Math.ceil(statusbar.getBoundingClientRect().height) + "px"
-            );
+            setVar("--toolbar-h", Math.ceil(toolbar.getBoundingClientRect().height) + "px");
+            setVar("--status-h", Math.ceil(statusbar.getBoundingClientRect().height) + "px");
           }
           if (window.ResizeObserver) {
             var ro = new ResizeObserver(measure);
