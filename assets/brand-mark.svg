@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<!-- 字形在 1024 画布中只占约 496×435（x 295..791，y 343..778）：
+     收紧 viewBox 到字形外接方框（居中、留 8% 余量），否则小尺寸下图标会显得很小。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="536" height="536" viewBox="275 292 536 536">
   <!-- 品牌图标：去掉原图渐变背景，只保留连笔 R；fill 用 currentColor，颜色由标题栏 text_color 控制。 -->
   <path
     fill="currentColor"
