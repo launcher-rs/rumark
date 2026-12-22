@@ -94,6 +94,18 @@ impl RumarkConfigDirs {
     pub(crate) fn updates_dir(&self) -> PathBuf {
         self.root.join("update")
     }
+
+    /// 返回自动保存草稿目录（异常退出后的恢复来源）。
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn drafts_dir(&self) -> PathBuf {
+        self.root.join("drafts")
+    }
+
+    /// 返回自动保存会话标记文件路径。
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn session_file(&self) -> PathBuf {
+        self.root.join("session.json")
+    }
 }
 
 /// 最近文件历史防抖落盘间隔：连续记录（启动恢复、保存、切换文件）合并成一次写盘。

@@ -109,6 +109,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 用户明确放弃未保存修改：取消草稿任务并清理草稿，避免下次误提示恢复。
+        self.cancel_draft_save();
+        self.clear_draft(cx);
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
         self.hide_unsaved_changes_dialog(cx);

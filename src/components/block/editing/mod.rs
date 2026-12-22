@@ -86,6 +86,7 @@ impl EditMode {
                 | BlockKind::HtmlBlock
                 | BlockKind::MathBlock
                 | BlockKind::MermaidBlock
+                | BlockKind::FrontMatter
         ) {
             Self::SourceRaw
         } else {
@@ -1244,6 +1245,29 @@ impl Block {
     /// 预捕获撤销。
     pub(crate) fn prepare_undo_capture(&self, kind: UndoKind, cx: &mut Context<Self>) {
         cx.emit(BlockEvent::PrepareUndo { kind });
+    }
+
+    /// 删除 Front Matter 顶层字段（按序号），其余原文逐字节保留。
+    pub(crate) fn remove_front_matter_field(&mut self, index: usize) -> bool {
+        let Some(raw) = self.record.raw_fallback.clone() else {
+            return false;
+        };
+        let Some(updated) = crate::front_matter::remove_field(&raw, index) else {
+            return false;
+        };
+        if updated == raw {
+            return false;
+        }
+        self.record.set_title(InlineTextTree::plain(updated));
+        true
+    }
+
+    /// 在 Front Matter 末尾追加一行字段，返回新行末尾的光标字节偏移。
+    pub(crate) fn append_front_matter_field(&mut self, key: &str) -> Option<usize> {
+        let raw = self.record.raw_fallback.clone()?;
+        let (updated, caret) = crate::front_matter::append_field(&raw, key, "");
+        self.record.set_title(InlineTextTree::plain(updated));
+        Some(caret)
     }
 
     /// 文本内字节偏移转 UTF-16 代码单元偏移。

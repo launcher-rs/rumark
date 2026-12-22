@@ -280,6 +280,8 @@ impl Editor {
                 | BlockEvent::RequestOutdent
                 | BlockEvent::RequestDowngradeNestedListItemToChildParagraph
                 | BlockEvent::ToggleTaskChecked
+                | BlockEvent::RequestFrontMatterAddField
+                | BlockEvent::RequestFrontMatterRemoveField { .. }
                 | BlockEvent::RequestAppendTableColumn
                 | BlockEvent::RequestAppendTableRow
                 | BlockEvent::RequestDelete
@@ -2492,6 +2494,44 @@ impl Editor {
                 });
                 self.mark_dirty(cx);
                 self.request_active_block_scroll_into_view(cx);
+                self.finalize_pending_undo_capture(cx);
+                cx.notify();
+            }
+            BlockEvent::RequestFrontMatterAddField => {
+                self.prepare_undo_capture(crate::components::UndoKind::NonCoalescible, cx);
+                let mut changed = false;
+                block.update(cx, |block, cx| {
+                    if let Some(caret) = block.append_front_matter_field("new_key") {
+                        block.selected_range = caret..caret;
+                        block.selection_reversed = false;
+                        block.cursor_blink_epoch = Instant::now();
+                        block.refresh_render_cache();
+                        cx.notify();
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.mark_dirty(cx);
+                    self.focus_block(block.entity_id());
+                    self.request_active_block_scroll_into_view(cx);
+                }
+                self.finalize_pending_undo_capture(cx);
+                cx.notify();
+            }
+            BlockEvent::RequestFrontMatterRemoveField { index } => {
+                self.prepare_undo_capture(crate::components::UndoKind::NonCoalescible, cx);
+                let mut changed = false;
+                block.update(cx, |block, cx| {
+                    if block.remove_front_matter_field(*index) {
+                        block.refresh_render_cache();
+                        cx.notify();
+                        changed = true;
+                    }
+                });
+                if changed {
+                    self.mark_dirty(cx);
+                    self.request_active_block_scroll_into_view(cx);
+                }
                 self.finalize_pending_undo_capture(cx);
                 cx.notify();
             }

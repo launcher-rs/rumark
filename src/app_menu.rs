@@ -215,6 +215,54 @@ fn show_pending_config_recovery(cx: &mut Context<Editor>, window: &mut Window) {
     .detach();
 }
 
+/// 启动时检测异常退出留下的草稿，弹窗询问是否恢复。
+///
+/// 由 `main.rs` 在创建首个启动窗口后调用；无论用户选择恢复还是丢弃，
+/// 都清空草稿目录，避免同批草稿反复提示。恢复的草稿标记为未保存，
+/// 提示用户重新保存到目标文件。
+#[cfg(feature = "gui")]
+pub(crate) fn offer_draft_recovery(cx: &mut App) {
+    let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
+        return;
+    };
+    let drafts = crate::editor::read_drafts(&dirs);
+    if drafts.is_empty() {
+        return;
+    }
+    let Some(window) = cx.active_window().or_else(|| fallback_editor_window(cx)) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let _ = window.update(cx, |_view, window, cx| {
+            let i18n = cx.global::<I18nManager>().snapshot();
+            let title = i18n.t("message_recover_draft_title", &[]);
+            let count = drafts.len().to_string();
+            let detail = i18n.t("message_recover_draft_detail", &[("count", &count)]);
+            let recover = i18n.t("dialog_recover_draft", &[]);
+            let discard = i18n.t("dialog_discard_draft", &[]);
+            let buttons = [recover.as_str(), discard.as_str()];
+            let prompt = window.prompt(PromptLevel::Info, &title, Some(&detail), &buttons, cx);
+            cx.spawn(async move |cx| {
+                // 按钮 0 = 恢复草稿；其余（丢弃或弹窗关闭）一律清空草稿。
+                let recover = matches!(prompt.await, Ok(0));
+                cx.update(move |cx| {
+                    if recover {
+                        for draft in drafts {
+                            let handle = open_editor_window(cx, draft.content, draft.source_path);
+                            let _ = handle.update(cx, |editor, _window, cx| {
+                                editor.mark_dirty(cx);
+                            });
+                        }
+                    }
+                    crate::editor::clear_drafts(&dirs);
+                });
+            })
+            .detach();
+        });
+    })
+    .detach();
+}
+
 /// 在新窗口中打开指定文件。
 pub(crate) fn open_file_in_new_window(cx: &mut App, path: &Path) -> anyhow::Result<()> {
     let markdown = read_markdown_file(path)?;

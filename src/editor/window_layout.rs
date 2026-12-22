@@ -550,7 +550,7 @@ impl Editor {
     }
 
     /// 标记文档为脏并排队到下一渲染帧刷新窗口标题与编辑状态。
-    pub(super) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.last_document_edit = Some(Instant::now());
         if !self.document_dirty {
             self.document_dirty = true;
@@ -558,6 +558,7 @@ impl Editor {
             self.pending_window_title_refresh = true;
             cx.notify();
         }
+        self.schedule_draft_save(cx);
     }
 
     /// 请求把活动块滚动到视口内（延迟到下一帧执行）。

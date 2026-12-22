@@ -216,6 +216,7 @@ impl Editor {
                 | BlockKind::HtmlBlock
                 | BlockKind::Comment
                 | BlockKind::RawMarkdown
+                | BlockKind::FrontMatter
         )
     }
 

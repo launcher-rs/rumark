@@ -1109,7 +1109,7 @@ fn build_native_footnote_definition_block(
         }
     }
 
-    let children = Editor::build_blocks_from_lines_internal(cx, &body_lines, false);
+    let children = Editor::build_blocks_from_lines_internal(cx, &body_lines, false, false);
     let block = Editor::new_block(
         cx,
         BlockRecord::new(BlockKind::FootnoteDefinition, InlineTextTree::plain(id)),
@@ -1128,7 +1128,7 @@ impl Editor {
             .split('\n')
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
-        Self::build_blocks_from_lines_internal(cx, &lines, true)
+        Self::build_blocks_from_lines_internal(cx, &lines, true, true)
     }
 
     /// 从指定行游标分批构造根块，返回新块与下一批起点。
@@ -1144,6 +1144,7 @@ impl Editor {
             lines,
             start,
             true,
+            true,
             max_root_blocks,
             carries_previous_list_item,
         )
@@ -1157,20 +1158,22 @@ impl Editor {
         cx: &mut Context<Self>,
         lines: &[String],
     ) -> Vec<Entity<super::Block>> {
-        Self::build_blocks_from_lines_internal(cx, lines, true)
+        Self::build_blocks_from_lines_internal(cx, lines, true, false)
     }
 
-    /// 按行构建块列表的内部实现（含脚注位置开关）。
+    /// 按行构建块列表的内部实现（含脚注位置与 Front Matter 识别开关）。
     fn build_blocks_from_lines_internal(
         cx: &mut Context<Self>,
         lines: &[String],
         allow_root_footnote_definitions: bool,
+        allow_front_matter: bool,
     ) -> Vec<Entity<super::Block>> {
         Self::build_blocks_from_lines_limited(
             cx,
             lines,
             0,
             allow_root_footnote_definitions,
+            allow_front_matter,
             usize::MAX,
             false,
         )
@@ -1187,6 +1190,7 @@ impl Editor {
         lines: &[String],
         start: usize,
         allow_root_footnote_definitions: bool,
+        allow_front_matter: bool,
         max_root_blocks: usize,
         carries_previous_list_item: bool,
     ) -> (Vec<Entity<super::Block>>, usize) {
@@ -1194,6 +1198,19 @@ impl Editor {
         let mut index = start;
 
         while index < lines.len() && roots.len() < max_root_blocks {
+            // 文档第一行的 YAML Front Matter 作为独立块原样保留；脚注正文与粘贴片段
+            // 不参与识别（避免把普通分隔线包围的正文误当元数据）。
+            if allow_front_matter
+                && start == 0
+                && roots.is_empty()
+                && index == 0
+                && let Some((raw, next_index)) = crate::front_matter::split_lines(lines, index)
+            {
+                roots.push(Self::new_block(cx, BlockRecord::front_matter(raw)));
+                index = next_index;
+                continue;
+            }
+
             let line = &lines[index];
             if line.trim().is_empty() {
                 let blank_start = index;
@@ -2176,7 +2193,7 @@ mod tests {
         is_reference_definition_start, parse_list_marker, parse_opening_fence,
         strip_indented_code_prefix, strip_one_quote_level,
     };
-    use crate::components::{BlockKind, CalloutVariant, Editor, HtmlCssColor};
+    use crate::components::{BlockKind, CalloutVariant, Editor, HtmlCssColor, InlineTextTree};
 
     #[test]
     fn closing_fence_must_match_exact_opening_run_length() {
@@ -2417,6 +2434,76 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Front Matter 解析为独立块并原样往返；编辑正文不影响元数据。
+    #[rgpui::test]
+    async fn front_matter_roundtrips_and_survives_body_edit(cx: &mut TestAppContext) {
+        let markdown = "---\ntitle: 示例\ntags: [rust, markdown]\n---\n\n# 标题\n\n正文";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, markdown.to_string(), None));
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert_eq!(visible.len(), 3);
+            assert_eq!(visible[0].entity.read(cx).kind(), BlockKind::FrontMatter);
+            assert_eq!(
+                visible[0].entity.read(cx).rendered_text(),
+                "---\ntitle: 示例\ntags: [rust, markdown]\n---"
+            );
+            assert_eq!(editor.document.markdown_text(cx), markdown);
+
+            visible[2].entity.update(cx, |block, _| {
+                block.record.set_title(InlineTextTree::plain("改后的正文"));
+            });
+            assert_eq!(
+                editor.document.markdown_text(cx),
+                "---\ntitle: 示例\ntags: [rust, markdown]\n---\n\n# 标题\n\n改后的正文"
+            );
+        });
+    }
+
+    /// 分隔线包裹普通正文时不得误判为 Front Matter。
+    #[rgpui::test]
+    async fn separator_wrapped_prose_is_not_front_matter(cx: &mut TestAppContext) {
+        let markdown = "---\n\n普通正文\n\n---";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, markdown.to_string(), None));
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            assert!(
+                visible
+                    .iter()
+                    .all(|block| block.entity.read(cx).kind() != BlockKind::FrontMatter),
+                "不应识别为 Front Matter"
+            );
+        });
+    }
+
+    /// 可视化增删 Front Matter 字段时其余行逐字节保留。
+    #[rgpui::test]
+    async fn front_matter_fields_can_be_removed_and_added(cx: &mut TestAppContext) {
+        let markdown = "---\ntitle: 示例\ndraft: false\n---\n\n正文";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, markdown.to_string(), None));
+        editor.update(cx, |editor, cx| {
+            let block = editor.document.visible_blocks()[0].entity.clone();
+            let mut removed = false;
+            block.update(cx, |block, _| {
+                removed = block.remove_front_matter_field(1);
+            });
+            assert!(removed);
+            assert_eq!(
+                editor.document.markdown_text(cx),
+                "---\ntitle: 示例\n---\n\n正文"
+            );
+
+            let mut caret = None;
+            block.update(cx, |block, _| {
+                caret = block.append_front_matter_field("new_key");
+            });
+            assert!(caret.is_some());
+            assert_eq!(
+                editor.document.markdown_text(cx),
+                "---\ntitle: 示例\nnew_key:\n---\n\n正文"
+            );
+        });
     }
 
     /// 代码围栏变体保存往返不改写（此前 `~~~` 与更长围栏一律被规范化为 ```）。

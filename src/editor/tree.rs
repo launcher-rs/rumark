@@ -688,7 +688,8 @@ impl DocumentTree {
             | BlockKind::Comment
             | BlockKind::HtmlBlock
             | BlockKind::MathBlock
-            | BlockKind::MermaidBlock => {
+            | BlockKind::MermaidBlock
+            | BlockKind::FrontMatter => {
                 let indentation = " ".repeat(indent_columns);
                 let raw_markdown = block_ref
                     .record

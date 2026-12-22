@@ -540,6 +540,7 @@ impl Editor {
                     | BlockKind::MathBlock
                     | BlockKind::MermaidBlock
                     | BlockKind::RawMarkdown
+                    | BlockKind::FrontMatter
                     | BlockKind::Separator
             ))
             .then(|| block_ref.record.title.markdown_offset_map());
@@ -569,7 +570,8 @@ impl Editor {
             BlockKind::RawMarkdown
             | BlockKind::Comment
             | BlockKind::HtmlBlock
-            | BlockKind::MathBlock => {
+            | BlockKind::MathBlock
+            | BlockKind::FrontMatter => {
                 self.push_raw_block_mapping(block, quote_depth, absolute_start, mappings, cx)
             }
             BlockKind::Separator => {

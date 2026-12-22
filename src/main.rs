@@ -51,6 +51,8 @@ mod export;
 #[cfg(not(target_family = "wasm"))]
 #[cfg(any(target_os = "macos", test))]
 mod file_url;
+/// YAML Front Matter 识别与保留：桌面、Web 与导出路径共用。
+mod front_matter;
 /// 界面语言层：桌面与 Web 共用，内置词条经 include_str! 内嵌。
 /// Web 端只用取词条相关 API，桌面专属的导入/切换接口在 wasm 下放行死代码警告。
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
@@ -274,6 +276,13 @@ fn main() {
         // 工作区文件树的键盘导航（上/下/左/右）绑定。
         rgpui::tree::init(cx);
         init_app_menu(cx);
+        // 启动会话标记：若上次未正常退出则保留草稿，供恢复提示使用。
+        #[cfg(feature = "gui")]
+        if let Ok(dirs) = config::RumarkConfigDirs::from_system()
+            && let Err(err) = crate::editor::begin_session(&dirs)
+        {
+            eprintln!("failed to start autosave session: {err:#}");
+        }
 
         // 检查器（F12 调试面板）仅 GUI 构建启用；纯 TUI 不需要，连 action 一起裁掉。
         // F12 用全局动作 helper（全局绑定 + 打活动窗口 + spawn 延后更新），
@@ -310,14 +319,22 @@ fn main() {
                         .timer(std::time::Duration::from_millis(150))
                         .await;
                     if !open_file_requested.load(Ordering::SeqCst) {
-                        let _ = cx.update(move |cx| open_startup_window(cx, startup_open));
+                        let _ = cx.update(move |cx| {
+                            open_startup_window(cx, startup_open);
+                            #[cfg(feature = "gui")]
+                            app_menu::offer_draft_recovery(cx);
+                        });
                     }
                 })
                 .detach();
             }
 
             #[cfg(not(target_os = "macos"))]
-            open_startup_window(cx, preferences.startup_open);
+            {
+                open_startup_window(cx, preferences.startup_open);
+                #[cfg(feature = "gui")]
+                app_menu::offer_draft_recovery(cx);
+            }
 
             return;
         }
@@ -336,8 +353,15 @@ fn main() {
         }
         app_menu::install_menus(cx);
         cx.refresh_windows();
+        #[cfg(feature = "gui")]
+        app_menu::offer_draft_recovery(cx);
     });
 
+    // 正常退出：清除会话标记与草稿，避免下次启动误提示恢复。
+    #[cfg(feature = "gui")]
+    if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
+        crate::editor::end_session(&dirs);
+    }
     // 最近文件写入按防抖合并到后台：退出前把仍在防抖窗口内的记录落盘。
     config::flush_recent_files();
 }

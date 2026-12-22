@@ -173,6 +173,10 @@ pub(crate) fn inline_text(inline: &[Inline]) -> String {
 pub(crate) fn parse_blocks(markdown: &str) -> Vec<Block> {
     use pulldown_cmark::{Options, Parser};
 
+    // Front Matter 是文档元数据而非正文：导出 PDF / DOCX / 富文本时跳过，
+    // 避免把 YAML 当作分隔线与段落输出。
+    let markdown = crate::front_matter::strip(markdown);
+
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_FOOTNOTES);
@@ -771,6 +775,16 @@ mod tests {
             "missing a strike node; inline: {inline:?}"
         );
         assert_eq!(inline_text(inline), "粗与斜与码与文与公式与删");
+    }
+
+    #[test]
+    fn walker_skips_front_matter() {
+        let blocks = parse_blocks("---\ntitle: 元数据\ntags: [a, b]\n---\n\n正文段落\n");
+        assert_eq!(blocks.len(), 1, "Front Matter 不应成为导出块：{blocks:?}");
+        let Block::Paragraph(inline) = &blocks[0] else {
+            panic!("expected paragraph: {blocks:?}");
+        };
+        assert_eq!(inline_text(inline), "正文段落");
     }
 
     #[test]

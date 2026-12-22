@@ -980,6 +980,11 @@ impl WebApp {
                 el.set_attribute("title", &self.i18n.t(&key, &[])).ok();
             }
         }
+        // Front Matter 块标题由伪元素绘制，文案经 CSS 变量注入。
+        let _ = self
+            .root
+            .style()
+            .set_property("--fm-label", &self.i18n.t("web_front_matter_label", &[]));
     }
 
     fn restore_theme(&mut self) {
@@ -2663,7 +2668,7 @@ impl WebApp {
             return false;
         };
         let kind = attr(&block, "data-block");
-        if matches!(kind.as_str(), "code" | "table" | "rule") {
+        if matches!(kind.as_str(), "code" | "table" | "rule" | "front-matter") {
             return false;
         }
         let value = Self::editable_text(&block);
@@ -2743,7 +2748,7 @@ impl WebApp {
             return false;
         };
         let kind = attr(&block, "data-block");
-        if matches!(kind.as_str(), "code" | "table" | "rule") {
+        if matches!(kind.as_str(), "code" | "table" | "rule" | "front-matter") {
             return false;
         }
         if caret_offset(&block).unwrap_or(0) > 0 {

@@ -59,6 +59,7 @@ pub struct Heading {
 
 /// 从 Markdown 中提取标题，供大纲侧栏使用。
 pub fn headings(md: &str) -> Vec<Heading> {
+    let md = crate::front_matter::strip(md);
     let mut result = Vec::new();
     let mut current: Option<(u8, String)> = None;
     for event in Parser::new_ext(md, parser_options()) {
@@ -89,7 +90,13 @@ pub fn headings(md: &str) -> Vec<Heading> {
 pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
     let doc = crate::web_editor::dom::document();
     let mut builder = BlockBuilder::new(doc, editable);
-    for event in Parser::new_ext(md, parser_options()) {
+    let body = if let Some(front) = crate::front_matter::split(md) {
+        builder.front_matter(&front.raw);
+        front.body
+    } else {
+        md
+    };
+    for event in Parser::new_ext(body, parser_options()) {
         builder.handle(event);
     }
     builder.finish()
@@ -560,6 +567,18 @@ impl BlockBuilder {
         block
     }
 
+    /// 构造 Front Matter 元数据块：`<pre><code>` 内为原文，与代码块一样可直接编辑。
+    fn front_matter(&mut self, raw: &str) {
+        let block = self.make_block("pre", "front-matter");
+        block.set_class_name("md-block md-front-matter");
+        let code = element(&self.doc, "code", "md-front-matter-source");
+        code.set_content_editable(if self.editable { "true" } else { "false" });
+        code.set_spellcheck(false);
+        append(&code, &text(&self.doc, raw));
+        append(&block, &code);
+        self.blocks.push(block);
+    }
+
     fn finish_block(&mut self) {
         if let Some(block) = self.current.take() {
             if let Some(checked) = self.checked.take() {
@@ -667,8 +686,12 @@ pub fn to_markdown(root: &Element) -> String {
             let block = block_to_markdown(el, &mut counters);
             if !block.is_empty() {
                 if let Some(prev_kind) = &previous {
-                    // 表格必须与前一个块空一行，否则再次解析时会被当成普通段落。
-                    let need_blank = kind == "table" || prev_kind == "table";
+                    // 表格必须与前一个块空一行，否则再次解析时会被当成普通段落；
+                    // Front Matter 与正文之间同样保留标准空行。
+                    let need_blank = kind == "table"
+                        || prev_kind == "table"
+                        || kind == "front-matter"
+                        || prev_kind == "front-matter";
                     out.push('\n');
                     if need_blank {
                         out.push('\n');
@@ -742,6 +765,13 @@ fn block_to_markdown(el: &Element, counters: &mut Vec<u64>) -> String {
             format!("{prefix}```{lang}\n{code}\n```")
         }
         "rule" => format!("{prefix}---"),
+        "front-matter" => el
+            .query_selector(".md-front-matter-source")
+            .ok()
+            .flatten()
+            .or_else(|| el.query_selector("code").ok().flatten())
+            .and_then(|code| code.text_content())
+            .unwrap_or_else(|| el.text_content().unwrap_or_default()),
         "table" => table_to_markdown(el, &prefix),
         _ => format!("{prefix}{}", inline_to_markdown(el, false)),
     }

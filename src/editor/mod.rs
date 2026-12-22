@@ -26,6 +26,9 @@ use crate::components::{
     FootnoteRegistry, FootnoteResolvedOccurrence, ImageReferenceDefinitions, InlineTextTree,
     LinkReferenceDefinitions,
 };
+mod autosave;
+#[cfg(feature = "gui")]
+pub(crate) use autosave::{begin_session, clear_drafts, end_session, read_drafts};
 mod close;
 mod context_menu;
 mod derive;
@@ -237,6 +240,12 @@ pub struct Editor {
     stable_snapshot_stale: bool,
     /// 输入停顿后的空闲快照刷新任务：触发时若仍在输入则跳过并等下一帧重排。
     snapshot_refresh_task: Option<Task<()>>,
+    /// 自动保存草稿的窗口实例 id（每个编辑器窗口唯一，草稿按 id 落盘）。
+    draft_id: String,
+    /// 草稿写盘代数：递增后旧任务结果作废。
+    draft_generation: u64,
+    /// 防抖草稿写盘任务；drop 即取消上一轮排队。
+    draft_task: Option<Task<()>>,
     last_document_edit: Option<Instant>,
     history_restore_in_progress: bool,
     /// 上次为引用相关块重建树元数据时的树修订号：纯文本编辑不改变引用元数据
@@ -561,6 +570,9 @@ impl Editor {
             last_stable_source_text: Arc::from(normalized),
             stable_snapshot_stale: false,
             snapshot_refresh_task: None,
+            draft_id: uuid::Uuid::new_v4().to_string(),
+            draft_generation: 0,
+            draft_task: None,
             last_document_edit: None,
             history_restore_in_progress: false,
             quote_metadata_revision: 0,

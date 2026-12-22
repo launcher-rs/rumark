@@ -20,6 +20,7 @@ mod config;
 mod editor;
 #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
 mod export;
+mod front_matter;
 mod i18n;
 mod net;
 mod text_offsets;

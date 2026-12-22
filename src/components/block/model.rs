@@ -141,6 +141,8 @@ pub enum BlockKind {
     MermaidBlock,
     /// 原生运行时子集之外的语法的纯 Markdown 回退。
     RawMarkdown,
+    /// 文档开头的 YAML Front Matter 元数据块（原文含 `---` 分隔符，无损保留）。
+    FrontMatter,
 }
 
 /// 从围栏代码块解析出的起始围栏。
@@ -194,6 +196,7 @@ impl BlockKind {
                 | Self::HtmlBlock
                 | Self::Comment
                 | Self::RawMarkdown
+                | Self::FrontMatter
         )
     }
 
@@ -223,6 +226,7 @@ impl BlockKind {
                 | Self::HtmlBlock
                 | Self::Comment
                 | Self::RawMarkdown
+                | Self::FrontMatter
         )
     }
 
@@ -241,6 +245,7 @@ impl BlockKind {
                     | Self::MermaidBlock
                     | Self::Comment
                     | Self::RawMarkdown
+                    | Self::FrontMatter
             )
     }
 
@@ -583,6 +588,14 @@ impl BlockRecord {
         record
     }
 
+    /// 创建 Front Matter 元数据块（原文含 `---` 分隔符，编辑正文时无损保留）。
+    pub fn front_matter(markdown: impl Into<String>) -> Self {
+        let markdown = markdown.into();
+        let mut record = Self::with_plain_text(BlockKind::FrontMatter, markdown.clone());
+        record.raw_fallback = Some(markdown);
+        record
+    }
+
     /// 创建注释块。
     pub fn comment(markdown: impl Into<String>) -> Self {
         let markdown = markdown.into();
@@ -682,6 +695,7 @@ impl BlockRecord {
                 | BlockKind::HtmlBlock
                 | BlockKind::MathBlock
                 | BlockKind::MermaidBlock
+                | BlockKind::FrontMatter
         )
     }
 
@@ -746,7 +760,8 @@ impl BlockRecord {
             | BlockKind::Comment
             | BlockKind::HtmlBlock
             | BlockKind::MathBlock
-            | BlockKind::MermaidBlock => {
+            | BlockKind::MermaidBlock
+            | BlockKind::FrontMatter => {
                 if indent_columns == 0 {
                     self.raw_fallback.clone().unwrap_or(title_to_markdown)
                 } else {
@@ -969,6 +984,10 @@ pub enum BlockEvent {
     RequestDowngradeNestedListItemToChildParagraph,
     /// 切换任务列表项的勾选状态。
     ToggleTaskChecked,
+    /// 在 Front Matter 块末尾追加一个字段；编辑器负责撤销捕获与聚焦。
+    RequestFrontMatterAddField,
+    /// 删除 Front Matter 块中指定序号的顶层字段；编辑器负责撤销捕获与标脏。
+    RequestFrontMatterRemoveField { index: usize },
     /// 提示打开被点击的行内链接目标。`prompt_target` 保留展示给用户的原始语法目标，`open_target` 为实际打开的解析后目标。
     RequestOpenLink {
         prompt_target: String,

@@ -242,6 +242,9 @@ impl Editor {
         self.pending_window_title_refresh = true;
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
+        // 已落盘：作废未完成的草稿任务并删除残留草稿，避免误提示恢复。
+        self.cancel_draft_save();
+        self.clear_draft(cx);
         self.sync_workspace_after_document_path_change(cx);
         // 保存成功也写入最近文件：Android 重启后据此恢复上次编辑的文档。
         if let Some(path) = self.file_path.clone() {
@@ -296,6 +299,7 @@ impl Editor {
                 if changed_during_write {
                     self.document_dirty = true;
                     self.pending_window_edited = true;
+                    self.schedule_draft_save(cx);
                 }
                 window.set_window_edited(false);
                 if new_document_after_save {
@@ -540,6 +544,7 @@ impl Editor {
                 if changed_during_write {
                     this.document_dirty = true;
                     this.pending_window_edited = true;
+                    this.schedule_draft_save(cx);
                 }
                 if new_document_after_save {
                     if changed_during_write {
@@ -1129,6 +1134,8 @@ fn markdown_to_standalone_html(
     base_dir: Option<&Path>,
 ) -> String {
     use pulldown_cmark::{Options, Parser, html};
+    // 单文件 HTML 导出同样只输出正文：Front Matter 留给 Markdown 源文件本身。
+    let markdown = crate::front_matter::strip(markdown);
     let headings = collect_export_headings(markdown);
     // 目录关闭时不注入锚点，保持正文干净。
     let anchored = if include_toc {
@@ -1466,6 +1473,20 @@ mod tests {
         assert!(html.contains("color-scheme"), "html: {html:?}");
         // 无标题时不生成目录。
         assert!(!html.contains("<nav class=\"toc\">"), "html: {html:?}");
+    }
+
+    #[test]
+    fn standalone_html_skips_front_matter() {
+        let html = markdown_to_standalone_html(
+            "---\ntitle: 元数据\n---\n\n# 正文\n",
+            "T",
+            false,
+            false,
+            "目录",
+            None,
+        );
+        assert!(html.contains("<h1>正文</h1>"), "html: {html}");
+        assert!(!html.contains("元数据"), "html: {html}");
     }
 
     #[test]

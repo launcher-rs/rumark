@@ -668,7 +668,9 @@
         pointer-events: none;
       }
 
-      .draft-panel[hidden],
+      .draft-panel[hidden] {
+        display: none;
+      }
 
       /* 快速打开面板：居中的窄对话框，输入即模糊筛选已打开的文档。 */
       .quick-open-dialog {
@@ -1072,6 +1074,39 @@
 
       .md-code-block code {
         white-space: pre-wrap;
+      }
+
+      /* YAML Front Matter：等宽面板 + 顶部小标签（标签文案由 wasm 写入 --fm-label）。 */
+      .md-front-matter {
+        position: relative;
+        margin: 0 0 1.1em;
+        padding: 26px 14px 12px;
+        border: 1px solid var(--border);
+        border-left: 3px solid var(--accent);
+        border-radius: 8px;
+        background: var(--code-bg);
+        font-family: Consolas, "Cascadia Mono", "JetBrains Mono", "Courier New", "Microsoft YaHei", monospace;
+        font-size: 13px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+      }
+
+      .md-front-matter::before {
+        content: var(--fm-label, "Front Matter");
+        position: absolute;
+        top: 7px;
+        left: 14px;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        user-select: none;
+      }
+
+      .md-front-matter code {
+        display: block;
+        white-space: pre-wrap;
+        outline: none;
       }
 
       /* Mermaid 代码块：SVG 预览在上，源码折叠在下。源码仍是 Markdown 唯一数据源，

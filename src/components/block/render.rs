@@ -787,6 +787,100 @@ impl Block {
         self.render_mermaid_source(raw, theme, i18n, window)
     }
 
+    /// 渲染 Front Matter 顶层字段列表（未聚焦时展示，支持逐项删除）。
+    fn render_front_matter_fields(
+        &self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        t: &ThemeTypography,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let raw = self
+            .record
+            .raw_fallback
+            .clone()
+            .unwrap_or_else(|| self.rendered_text().to_string());
+        let fields = crate::front_matter::parse_fields(&raw);
+        let mut list = div().w_full().flex().flex_col().gap(px(2.0));
+        if fields.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .text_size(px(t.text_size * 0.9))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("front_matter_empty", &[])),
+            );
+        }
+        for (index, field) in fields.iter().enumerate() {
+            let weak_block = cx.entity().downgrade();
+            let remove = div()
+                .id(ElementId::Name(
+                    format!("fm-remove-{}-{index}", self.record.id).into(),
+                ))
+                .flex_none()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(t.text_size))
+                .text_color(theme.muted_foreground)
+                .hover(|style| {
+                    style
+                        .bg(theme.button_secondary_hover)
+                        .text_color(theme.foreground)
+                })
+                .block_mouse_except_scroll()
+                .child("×")
+                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_block.update(cx, |_block, cx| {
+                        cx.emit(BlockEvent::RequestFrontMatterRemoveField { index });
+                    });
+                });
+            let summary = field.summary();
+            let value = if field.is_multiline() && !field.value.trim().is_empty() {
+                format!("{summary} …")
+            } else {
+                summary
+            };
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|style| style.bg(theme.muted))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(84.0))
+                            .text_size(px(t.text_size * 0.9))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(field.key.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_size(px(t.text_size * 0.9))
+                            .text_color(theme.muted_foreground)
+                            .child(value),
+                    )
+                    .child(remove),
+            );
+        }
+        list.into_any_element()
+    }
+
     /// 渲染给定的 Mermaid 围栏源码。
     fn render_mermaid_source(
         &self,
@@ -2347,8 +2441,13 @@ impl Render for Block {
         // 源码文档模式下仍与其它源码块一样按纯源码渲染（含行号）。
         let html_preview_mode =
             self.kind() == BlockKind::HtmlBlock && !self.show_source_line_numbers();
+        // Front Matter 在常规视图下展示字段面板（聚焦时切回可编辑原文），
+        // 只有源码文档模式（显示行号）才走通用源码分支。
+        let front_matter_preview_mode =
+            self.kind() == BlockKind::FrontMatter && !self.show_source_line_numbers();
         if self.is_source_raw_mode()
             && !html_preview_mode
+            && !front_matter_preview_mode
             && !matches!(self.kind(), BlockKind::MathBlock | BlockKind::MermaidBlock)
             && (focused
                 || !matches!(
@@ -3705,6 +3804,97 @@ impl Render for Block {
                     element
                 };
                 element.into_any_element()
+            }
+            BlockKind::FrontMatter => {
+                if !focused {
+                    self.cursor_blink_task = None;
+                    self.last_layout = None;
+                    self.last_bounds = None;
+                } else if self.cursor_blink_task.is_none() {
+                    self.start_cursor_blink(cx);
+                }
+                let label = i18n.t("front_matter_label", &[]);
+                let add_label = i18n.t("front_matter_add_field", &[]);
+                let weak_block = cx.entity().downgrade();
+                let add_button = div()
+                    .id(ElementId::Name(format!("fm-add-{}", self.record.id).into()))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .hover(|style| {
+                        style
+                            .bg(theme.button_secondary_hover)
+                            .text_color(theme.foreground)
+                    })
+                    .block_mouse_except_scroll()
+                    .child(add_label)
+                    .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let _ = weak_block.update(cx, |_block, cx| {
+                            cx.emit(BlockEvent::RequestFrontMatterAddField);
+                        });
+                    });
+                let header = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .child(add_button);
+                let body = if focused {
+                    div()
+                        .w_full()
+                        .bg(theme.muted)
+                        .rounded_sm()
+                        .px(px(d.code_block_padding_x))
+                        .py(px(d.code_block_padding_y))
+                        .font(crate::theme::code_text_font())
+                        .text_size(px(t.code_size))
+                        .line_height(rems(t.text_line_height))
+                        .text_color(theme.foreground)
+                        .min_w(px(0.0))
+                        .child(TextBlockElement::new(cx.entity(), is_placeholder))
+                        .into_any_element()
+                } else {
+                    self.render_front_matter_fields(&theme, &i18n, t, cx)
+                };
+                let panel = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .rounded_sm()
+                    .border(px(1.0))
+                    .border_color(theme.border)
+                    .bg(theme.list_even)
+                    .px(px(d.code_block_padding_x))
+                    .py(px(d.block_padding_y))
+                    .child(header)
+                    .child(body);
+                let element = focused_base.w_full().child(panel);
+                if !focused {
+                    let entity = cx.entity();
+                    element
+                        .on_prepaint(move |bounds, _window, cx| {
+                            entity.update(cx, |block, _| {
+                                if block.last_layout.is_none() {
+                                    block.last_bounds = Some(bounds);
+                                }
+                            });
+                        })
+                        .into_any_element()
+                } else {
+                    element.into_any_element()
+                }
             }
             BlockKind::Paragraph
             | BlockKind::Comment
