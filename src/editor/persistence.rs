@@ -851,6 +851,89 @@ impl Editor {
         })
         .detach();
     }
+
+    /// 发布到博客 / 静态站点目录：写出带 Front Matter 的 Markdown。
+    ///
+    /// 未配置目录时先弹出目录选择框，选中的目录会写回偏好供下次直接使用。
+    pub(crate) fn publish_to_blog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let markdown = self.serialized_document_text(cx);
+        let title = self
+            .file_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.trim().is_empty())
+            .unwrap_or("untitled")
+            .to_string();
+        let configured = crate::config::read_app_preferences()
+            .map(|preferences| preferences.publish_dir)
+            .unwrap_or_default();
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            self.finish_publish(markdown, title, PathBuf::from(configured), window, cx);
+            return;
+        }
+
+        // 首次发布：询问目标目录，选中后记住并立即发布。
+        let prompt_title = cx
+            .global::<I18nManager>()
+            .t("dialog_publish_blog_prompt", &[]);
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        });
+        let Some(window_handle) = window.window_handle().downcast::<Self>() else {
+            return;
+        };
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let dir = PathBuf::from(path);
+            let _ = crate::config::set_publish_dir(&dir.to_string_lossy());
+            let _ = window_handle.update(cx, |editor, window, cx| {
+                editor.finish_publish(markdown, title, dir, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 执行发布并提示结果（成功给出落盘路径，失败给出错误详情）。
+    fn finish_publish(
+        &mut self,
+        markdown: String,
+        title: String,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = cx.global::<I18nManager>().snapshot();
+        let ok = i18n.t("dialog_ok", &[]);
+        let (title_text, detail, level) =
+            match crate::publish::publish_markdown(&markdown, &title, &dir) {
+                Ok(path) => (
+                    i18n.t("message_publish_succeeded", &[]),
+                    path.display().to_string(),
+                    PromptLevel::Info,
+                ),
+                Err(err) => (
+                    i18n.t("message_publish_failed", &[]),
+                    err.to_string(),
+                    PromptLevel::Critical,
+                ),
+            };
+        let buttons = [ok.as_str()];
+        let prompt = window.prompt(level, &title_text, Some(&detail), &buttons, cx);
+        cx.spawn(async move |_, _| {
+            let _ = prompt.await;
+        })
+        .detach();
+    }
 }
 
 /// 后台渲染错误的用户可读文案：仅 PDF 会因缺中文字体失败，

@@ -98,6 +98,7 @@ actions!(
         ExportPdf,
         ExportEpub,
         ExportDocx,
+        PublishToBlog,
         CopyHtml,
         CopyMarkdown,
         CopyRichGeneric,

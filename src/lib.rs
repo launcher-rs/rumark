@@ -17,6 +17,7 @@ mod app_menu;
 mod atomic_file;
 mod components;
 mod config;
+mod date_time;
 mod editor;
 mod editor_layout;
 #[cfg(any(
@@ -30,6 +31,7 @@ mod i18n;
 mod import;
 mod markdown_input;
 mod net;
+mod publish;
 mod text_offsets;
 mod text_stats;
 mod theme;

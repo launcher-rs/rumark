@@ -48,7 +48,7 @@ pub(crate) fn render_epub_bytes(markdown: &str, options: &ExportOptions) -> Resu
     }
 
     let book_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    let modified = utc_timestamp();
+    let modified = crate::date_time::utc_timestamp();
     let opf = content_opf(
         options,
         language,
@@ -574,37 +574,6 @@ hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.2em 0; }
 .image-alt { color: #57606a; font-style: italic; }
 ";
 
-/// 当前 UTC 时间（EPUB3 要求的 `dcterms:modified` 格式）。
-fn utc_timestamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rest = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        (rest % 3600) / 60,
-        rest % 60
-    )
-}
-
-/// 自 1970-01-01 起的天数转公历日期（Howard Hinnant 的 civil_from_days）。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,11 +661,5 @@ mod tests {
         std::io::Read::read_to_end(&mut image, &mut content).expect("读图片");
         assert_eq!(content, b"fake-png-bytes");
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn civil_dates_cover_epoch_and_leap_years() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
     }
 }

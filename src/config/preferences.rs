@@ -278,6 +278,8 @@ pub(crate) struct AppPreferences {
     pub(crate) pdf_header: String,
     /// PDF 页脚文本（空串不绘制）。
     pub(crate) pdf_footer: String,
+    /// 博客 / 静态站点发布目录（空串表示发布时询问）。
+    pub(crate) publish_dir: String,
 }
 
 impl Default for AppPreferences {
@@ -303,6 +305,7 @@ impl Default for AppPreferences {
             pdf_font_size: PDF_FONT_SIZE_DEFAULT,
             pdf_header: String::new(),
             pdf_footer: String::new(),
+            publish_dir: String::new(),
         }
     }
 }
@@ -549,6 +552,8 @@ struct ExportPreferencesFile {
     pdf_header: String,
     /// PDF 页脚文本。
     pdf_footer: String,
+    /// 博客发布目录（空串表示发布时询问）。
+    publish_dir: String,
 }
 
 #[derive(Serialize)]
@@ -614,6 +619,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 pdf_font_size: layout_toml_float(value.pdf_font_size),
                 pdf_header: value.pdf_header.clone(),
                 pdf_footer: value.pdf_footer.clone(),
+                publish_dir: value.publish_dir.clone(),
             },
             status_bar: StatusBarPreferencesFile::from(&value.status_bar),
             keybindings: normalize_shortcut_config(&value.keybindings),
@@ -886,6 +892,7 @@ fn app_preferences_from_toml_value(
     };
     let pdf_header = export_string("pdf_header");
     let pdf_footer = export_string("pdf_footer");
+    let publish_dir = export_string("publish_dir");
 
     let status_bar = value
         .get("status_bar")
@@ -979,6 +986,7 @@ fn app_preferences_from_toml_value(
         pdf_font_size,
         pdf_header,
         pdf_footer,
+        publish_dir,
     }
 }
 
@@ -1155,6 +1163,7 @@ pub(crate) fn save_preferences_from_window(
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
     pdf: &PdfPreferences,
+    publish_dir: &str,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1169,6 +1178,7 @@ pub(crate) fn save_preferences_from_window(
         use_mirrors,
         layout,
         pdf,
+        publish_dir,
         &dirs,
     )
 }
@@ -1187,6 +1197,7 @@ fn save_preferences_from_window_with_dirs(
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
     pdf: &PdfPreferences,
+    publish_dir: &str,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1211,8 +1222,16 @@ fn save_preferences_from_window_with_dirs(
     preferences.pdf_font_size = pdf.font_size.clamp(PDF_FONT_SIZE_MIN, PDF_FONT_SIZE_MAX);
     preferences.pdf_header = pdf.header.trim().to_string();
     preferences.pdf_footer = pdf.footer.trim().to_string();
+    preferences.publish_dir = publish_dir.trim().to_string();
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
+}
+
+/// 记住博客发布目录（发布时未配置则询问后写回）。
+pub(crate) fn set_publish_dir(dir: &str) -> anyhow::Result<AppPreferences> {
+    update_app_preferences(|preferences| {
+        preferences.publish_dir = dir.trim().to_string();
+    })
 }
 
 /// 更新并持久化应用偏好。
@@ -1295,6 +1314,10 @@ pub(crate) struct PreferencesWindow {
     pdf_font_size_slider: Entity<SliderState>,
     pdf_header_input: Entity<InputState>,
     pdf_footer_input: Entity<InputState>,
+    /// 博客发布目录草稿与保存基线。
+    publish_dir: String,
+    saved_publish_dir: String,
+    publish_dir_input: Entity<InputState>,
 }
 
 /// 快捷键字符串转框架值（解析失败的条目丢弃，与旧规范化语义一致）。
@@ -1410,6 +1433,17 @@ impl PreferencesWindow {
             cx.notify();
         })
         .detach();
+        let publish_dir = preferences.publish_dir.clone();
+        let publish_dir_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(publish_dir.as_str()));
+        cx.subscribe(
+            &publish_dir_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.publish_dir = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
@@ -1511,6 +1545,9 @@ impl PreferencesWindow {
             pdf_font_size_slider,
             pdf_header_input,
             pdf_footer_input,
+            saved_publish_dir: publish_dir.clone(),
+            publish_dir,
+            publish_dir_input,
         }
     }
 
@@ -1534,6 +1571,7 @@ impl PreferencesWindow {
             || (self.line_height - self.saved_line_height).abs() > 1e-4
             || (self.font_size - self.saved_font_size).abs() > 1e-4
             || self.pdf != self.saved_pdf
+            || self.publish_dir.trim() != self.saved_publish_dir.trim()
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1728,6 +1766,7 @@ impl PreferencesWindow {
                 font_size: self.font_size,
             },
             &self.pdf,
+            &self.publish_dir,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1817,6 +1856,7 @@ impl PreferencesWindow {
         self.saved_line_height = layout.line_height;
         self.saved_font_size = layout.font_size;
         self.saved_pdf = self.pdf.clone();
+        self.saved_publish_dir = self.publish_dir.clone();
         cx.notify();
     }
 
@@ -2228,6 +2268,11 @@ impl PreferencesWindow {
             .child(Self::setting_row(
                 &i18n.t("pref_export_pdf_footer", &[]),
                 Input::new(&self.pdf_footer_input),
+                theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_export_publish_dir", &[]),
+                Input::new(&self.publish_dir_input),
                 theme,
             ));
         Self::settings_page("preferences-page-export", page)
@@ -3437,6 +3482,7 @@ mod tests {
             true,
             EditorLayoutPreferences::default(),
             &PdfPreferences::default(),
+            "",
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3517,6 +3563,7 @@ mod tests {
             pdf_font_size: 10.5,
             pdf_header: String::new(),
             pdf_footer: String::new(),
+            publish_dir: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3662,6 +3709,7 @@ mod tests {
             pdf_font_size: 10.5,
             pdf_header: String::new(),
             pdf_footer: String::new(),
+            publish_dir: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -3687,6 +3735,7 @@ mod tests {
                 header: "  页眉文本 ".into(),
                 footer: "页脚文本".into(),
             },
+            "",
             &dirs,
         )
         .expect("window preferences should save");
@@ -3753,6 +3802,7 @@ mod tests {
             false,
             EditorLayoutPreferences::default(),
             &PdfPreferences::default(),
+            "",
             &dirs,
         )
         .expect("window preferences should save");

@@ -39,6 +39,8 @@ mod atomic_file;
 mod components;
 #[cfg(not(target_family = "wasm"))]
 mod config;
+/// UTC 时间换算：EPUB 时间戳与博客 Front Matter 日期共用。
+mod date_time;
 #[cfg(not(target_family = "wasm"))]
 mod editor;
 /// 编辑区排版偏好（内容宽度比例与行距）：桌面与 Web 共用。
@@ -69,6 +71,9 @@ mod import;
 mod markdown_input;
 #[cfg(not(target_family = "wasm"))]
 mod net;
+/// 博客 / 静态站点发布：写带 Front Matter 的 Markdown 到目标目录。
+#[cfg(not(target_family = "wasm"))]
+mod publish;
 #[cfg(not(target_family = "wasm"))]
 mod text_offsets;
 /// 文本统计（字数/字符数/阅读时长），桌面状态栏与 Web 编辑器共用。
