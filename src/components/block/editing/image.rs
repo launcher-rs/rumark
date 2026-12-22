@@ -22,6 +22,56 @@ impl Block {
         self.image_runtime.as_ref()
     }
 
+    /// 开始拖拽图片右下角的缩放手柄。
+    pub(crate) fn start_image_resize(
+        &mut self,
+        start_x: f32,
+        start_width: f32,
+        start_zoom: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_resize_drag = Some(ImageResizeDrag {
+            start_x,
+            start_width,
+            start_zoom,
+            current_zoom: start_zoom,
+        });
+        cx.notify();
+    }
+
+    /// 拖拽中按指针位移更新缩放预览。
+    pub(crate) fn update_image_resize(&mut self, current_x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.image_resize_drag else {
+            return;
+        };
+        let zoom = image_resize_zoom(drag.start_width, drag.start_zoom, current_x - drag.start_x);
+        if let Some(drag) = self.image_resize_drag.as_mut() {
+            drag.current_zoom = zoom;
+        }
+        cx.notify();
+    }
+
+    /// 松开手柄：缩放有变化时请求编辑器写回图片源码。
+    pub(crate) fn end_image_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.image_resize_drag.take() else {
+            return;
+        };
+        if (drag.current_zoom - drag.start_zoom).abs() > 0.01 {
+            cx.emit(BlockEvent::RequestImageResize {
+                zoom: drag.current_zoom,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 拖拽中的预览显示宽度（无拖拽时为 `None`），供渲染时即时改变图片大小。
+    pub(crate) fn image_resize_preview_width(&self) -> Option<f32> {
+        self.image_resize_drag.map(|drag| {
+            let ratio = drag.current_zoom / drag.start_zoom.max(0.01);
+            (drag.start_width * ratio).max(24.0)
+        })
+    }
+
     /// 判断块是否为「独立浮动图片」：整块内容就是一张带 `align` 的 `<img>`。
     ///
     /// 只有整块都是这张图片时才能把后继段落并排到另一侧——块内还有其它

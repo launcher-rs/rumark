@@ -2549,6 +2549,12 @@ impl Editor {
                 let _ = self.jump_to_footnote_backref(id, cx);
                 cx.notify();
             }
+            BlockEvent::RequestImageResize { zoom } => {
+                let block_id = block.entity_id();
+                if let Some(data) = self.describe_image_menu(Some(block_id), cx) {
+                    Self::on_image_zoom(self, &data, *zoom, cx);
+                }
+            }
             BlockEvent::RequestAppendTableColumn => {
                 if block.read(cx).kind() == BlockKind::Table {
                     // 表格框上的按下会先建立整块选区；追加行列属于表格内部操作，先清掉。

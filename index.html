@@ -1651,9 +1651,17 @@
         /* 宽图表按版心等比缩放，避免右侧被裁掉。 */
         .md-mermaid-preview {
           overflow: visible !important;
+          width: 100% !important;
         }
 
-        .md-mermaid-preview svg,
+        /* SVG 带 width 属性时 max-width 不足以收缩，直接强制 100% 由 viewBox 等比缩放。 */
+        .md-mermaid-preview svg {
+          display: block !important;
+          width: 100% !important;
+          max-width: 100% !important;
+          height: auto !important;
+        }
+
         .doc img {
           max-width: 100% !important;
           height: auto !important;

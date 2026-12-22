@@ -614,9 +614,14 @@ impl Block {
         if let Some(height) = exact_height {
             image = image.h(px(height));
         }
+        let image = image.max_h(max_height).object_fit(ObjectFit::Contain);
+        // 缩放手柄拖拽中：按比例即时预览宽度（写回源码在松开后进行）。
+        let image = if let Some(width) = self.image_resize_preview_width() {
+            image.w(px(width)).max_w(px(width))
+        } else {
+            image
+        };
         let image = image
-            .max_h(max_height)
-            .object_fit(ObjectFit::Contain)
             .with_fallback(move || {
                 render_image_placeholder(
                     placeholder_width,
@@ -663,6 +668,69 @@ impl Block {
         }
 
         container.into_any_element()
+    }
+
+    /// 给独立图片包一层右下角缩放手柄。
+    ///
+    /// 拖动中只更新块内的预览宽度，松开时才发出写回事件，避免每帧改写文档。
+    fn wrap_image_with_resize_handle(
+        &self,
+        image: AnyElement,
+        start_width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .child(image)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .size(px(12.0))
+                    .rounded(px(3.0))
+                    .bg(theme.accent)
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |block, event: &MouseDownEvent, _, cx| {
+                            block.start_image_resize(
+                                f32::from(event.position.x),
+                                start_width,
+                                1.0,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(Self::on_image_resize_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_image_resize_up)),
+            )
+            .into_any_element()
+    }
+
+    /// 拖拽缩放手柄中：按指针位置更新预览宽度。
+    fn on_image_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_resize_preview_width().is_none() || !event.dragging() {
+            return;
+        }
+        self.update_image_resize(f32::from(event.position.x), cx);
+    }
+
+    /// 松开缩放手柄：结束拖拽并按需写回源码。
+    fn on_image_resize_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_image_resize(cx);
     }
 
     /// 渲染内嵌 `data:` 图片聚焦时的单行源码摘要。
@@ -2613,6 +2681,28 @@ impl Render for Block {
                 &theme,
                 &i18n,
             );
+            // 未聚焦时给独立图片加右下角缩放手柄：拖拽宽度，松开写回源码。
+            let image = if focused {
+                image
+            } else {
+                let available_width = f32::from(max_width);
+                let start_width =
+                    crate::components::markdown::image_dimensions::dimensions_for_source(
+                        &runtime.resolved_source,
+                    )
+                    .and_then(|(image_width, image_height)| {
+                        fitted_image_size(
+                            image_width,
+                            image_height,
+                            available_width,
+                            f32::from(px(d.image_root_max_height)),
+                        )
+                    })
+                    .map(|(width, _)| width)
+                    .unwrap_or(available_width)
+                    .min(available_width);
+                self.wrap_image_with_resize_handle(image, start_width, &theme, cx)
+            };
             if self.showing_image_source_with_render() && focused {
                 let source = self.render_text_or_mixed_inline_visuals(
                     &theme,

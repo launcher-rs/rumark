@@ -323,8 +323,8 @@ impl Editor {
                         checked,
                         &editor,
                         &data,
-                        move |editor, data, window, cx| {
-                            Self::on_image_zoom(editor, data, zoom, window, cx)
+                        move |editor, data, _window, cx| {
+                            Self::on_image_zoom(editor, data, zoom, cx)
                         },
                     ));
                 }
@@ -532,7 +532,6 @@ impl Editor {
         editor: &mut Editor,
         data: &ImageMenuData,
         zoom: f32,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         editor.close_context_menu(cx);

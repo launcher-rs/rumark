@@ -204,6 +204,8 @@ pub struct Block {
     image_runtime: Option<ImageRuntime>,
     image_edit_expanded: bool,
     image_expand_requested: bool,
+    /// 图片右下角拖拽缩放的会话状态（拖动中实时预览，松开写回源码）。
+    image_resize_drag: Option<ImageResizeDrag>,
     pub(crate) html_details_open: bool,
     image_base_dir: Option<PathBuf>,
     image_reference_definitions: Arc<ImageReferenceDefinitions>,
@@ -217,6 +219,28 @@ pub struct Block {
     /// 为真时表示正处在 [`Block::on_newline`] 内部（含其调用的内部文本替换），
     /// 防止软键盘换行转发再次进入 `on_newline` 造成递归。
     pub(super) newline_dispatch_active: bool,
+}
+
+/// 图片缩放手柄的拖拽会话：记录按下位置、初始显示宽度与缩放。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageResizeDrag {
+    /// 按下时的指针横坐标。
+    pub(super) start_x: f32,
+    /// 按下时的图片显示宽度（像素）。
+    pub(super) start_width: f32,
+    /// 按下时的缩放比例（Markdown 图片为 1.0）。
+    pub(super) start_zoom: f32,
+    /// 拖动中的预览缩放。
+    pub(super) current_zoom: f32,
+}
+
+/// 由起点宽度与指针位移计算拖拽缩放（限制在 10%–200%，并保证最小可读宽度）。
+pub(crate) fn image_resize_zoom(start_width: f32, start_zoom: f32, delta_x: f32) -> f32 {
+    if start_width <= 0.0 || !start_width.is_finite() {
+        return start_zoom;
+    }
+    let width = (start_width + delta_x).max(32.0);
+    (start_zoom * width / start_width).clamp(0.1, 2.0)
 }
 
 /// 块的缓存独立图片呈现状态。
@@ -315,6 +339,7 @@ impl Block {
             image_runtime: None,
             image_edit_expanded: false,
             image_expand_requested: false,
+            image_resize_drag: None,
             html_details_open: false,
             image_base_dir: None,
             image_reference_definitions: Arc::default(),

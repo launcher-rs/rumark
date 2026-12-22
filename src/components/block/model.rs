@@ -993,6 +993,8 @@ pub enum BlockEvent {
         prompt_target: String,
         open_target: String,
     },
+    /// 图片缩放手柄松开；编辑器把新的缩放比例写回图片源码。
+    RequestImageResize { zoom: f32 },
     /// 从渲染的脚注引用跳转到对应的就地脚注定义块。
     RequestJumpToFootnoteDefinition { id: String },
     /// 从就地脚注定义跳回首个引用处。

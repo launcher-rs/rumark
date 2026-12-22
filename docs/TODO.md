@@ -19,7 +19,6 @@
 ### P2 — 图片、发布与输出
 
 - [ ] **图床适配器（可配置上传）**（D / W）：支持 PicGo / 自定义 HTTP / 公众号 `material/add_material`，未配置时保持现有行为。
-- [ ] **图片尺寸调整 UI（拖拽手柄）**（D / W）：拖拽改变宽高并写回 Markdown 属性。
 - [ ] **PDF 打印样式控制**（D）：页边距、页眉页脚、字号可配置。
 
 ### P3 — 远期
@@ -31,7 +30,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1197 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1199 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings

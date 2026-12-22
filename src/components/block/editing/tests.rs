@@ -341,6 +341,31 @@ fn display_offset(
 }
 
 #[test]
+fn image_resize_zoom_scales_with_pointer_delta() {
+    assert!((super::image_resize_zoom(200.0, 1.0, 100.0) - 1.5).abs() < 1e-4);
+    assert!((super::image_resize_zoom(200.0, 1.0, -100.0) - 0.5).abs() < 1e-4);
+    // 最小可读宽度 32px：起始 200px 时下限是 32/200 = 0.16；上限 200%。
+    assert!((super::image_resize_zoom(200.0, 1.0, -1000.0) - 0.16).abs() < 1e-4);
+    assert!((super::image_resize_zoom(100.0, 1.0, 1000.0) - 2.0).abs() < 1e-4);
+    // 无效起始宽度时保持原缩放。
+    assert_eq!(super::image_resize_zoom(0.0, 1.0, 10.0), 1.0);
+}
+
+#[rgpui::test]
+async fn image_resize_drag_previews_width_and_clears_on_release(cx: &mut TestAppContext) {
+    let block = cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph("![x](a.png)")));
+    block.update(cx, |block, cx| {
+        block.start_image_resize(100.0, 200.0, 1.0, cx);
+        assert_eq!(block.image_resize_preview_width(), Some(200.0));
+        // 指针右移 50px：200px → 250px。
+        block.update_image_resize(150.0, cx);
+        assert_eq!(block.image_resize_preview_width(), Some(250.0));
+        block.end_image_resize(cx);
+        assert_eq!(block.image_resize_preview_width(), None);
+    });
+}
+
+#[test]
 fn expanded_code_cursor_offset_stays_before_closing_backtick() {
     let fragments = vec![InlineFragment {
         text: "123".to_string(),

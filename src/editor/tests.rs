@@ -5601,12 +5601,12 @@ async fn image_menu_zoom_rewrites_between_markdown_and_html(cx: &mut TestAppCont
         editor.document.visible_blocks()[0].entity.clone()
     });
 
-    cx.update(|window, cx| {
+    cx.update(|_window, cx| {
         editor.update(cx, |editor, cx| {
             let data = editor
                 .describe_image_menu(Some(block.entity_id()), cx)
                 .expect("image menu data");
-            Editor::on_image_zoom(editor, &data, 0.5, window, cx);
+            Editor::on_image_zoom(editor, &data, 0.5, cx);
         });
     });
     redraw(cx);
@@ -5621,12 +5621,12 @@ async fn image_menu_zoom_rewrites_between_markdown_and_html(cx: &mut TestAppCont
         );
     });
 
-    cx.update(|window, cx| {
+    cx.update(|_window, cx| {
         editor.update(cx, |editor, cx| {
             let data = editor
                 .describe_image_menu(Some(block.entity_id()), cx)
                 .expect("image menu data");
-            Editor::on_image_zoom(editor, &data, 1.0, window, cx);
+            Editor::on_image_zoom(editor, &data, 1.0, cx);
         });
     });
     redraw(cx);
