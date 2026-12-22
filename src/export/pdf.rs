@@ -23,11 +23,6 @@ use super::{Align, Block, ExportOptions, Inline, collect_headings, inline_text, 
 /// A4 纸张（毫米）。
 const PAGE_WIDTH_MM: f32 = 210.0;
 const PAGE_HEIGHT_MM: f32 = 297.0;
-/// 版心边距（毫米）。
-const MARGIN_LEFT_MM: f32 = 20.0;
-const MARGIN_RIGHT_MM: f32 = 20.0;
-const MARGIN_TOP_MM: f32 = 22.0;
-const MARGIN_BOTTOM_MM: f32 = 20.0;
 /// 正文与各级标题字号（pt）。
 const BODY_PT: f32 = 10.5;
 const CODE_PT: f32 = 9.0;
@@ -38,8 +33,80 @@ const SMALL_PT: f32 = 9.5;
 const MM_PER_PT: f32 = 0.3528;
 const PT_PER_MM: f32 = 2.8346;
 
+/// PDF 打印样式：页边距、正文字号与页眉页脚。
+///
+/// 由偏好设置提供，越界 / 非有限值在 [`PdfStyle::sanitized`] 中收敛到默认范围。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PdfStyle {
+    /// 四周边距（毫米）。
+    pub(crate) margin_mm: f32,
+    /// 正文字号（pt，其余字号按同一比例缩放）。
+    pub(crate) font_size_pt: f32,
+    /// 页眉文本（空串不绘制）。
+    pub(crate) header: String,
+    /// 页脚文本（空串不绘制）。
+    pub(crate) footer: String,
+}
+
+impl Default for PdfStyle {
+    fn default() -> Self {
+        Self {
+            margin_mm: crate::config::PDF_MARGIN_DEFAULT,
+            font_size_pt: crate::config::PDF_FONT_SIZE_DEFAULT,
+            header: String::new(),
+            footer: String::new(),
+        }
+    }
+}
+
+impl PdfStyle {
+    /// 收敛越界与 NaN，并去掉页眉页脚首尾空白。
+    pub(crate) fn sanitized(mut self) -> Self {
+        let margin = if self.margin_mm.is_finite() {
+            self.margin_mm
+        } else {
+            crate::config::PDF_MARGIN_DEFAULT
+        };
+        self.margin_mm = margin.clamp(crate::config::PDF_MARGIN_MIN, crate::config::PDF_MARGIN_MAX);
+        let font_size = if self.font_size_pt.is_finite() {
+            self.font_size_pt
+        } else {
+            crate::config::PDF_FONT_SIZE_DEFAULT
+        };
+        self.font_size_pt = font_size.clamp(
+            crate::config::PDF_FONT_SIZE_MIN,
+            crate::config::PDF_FONT_SIZE_MAX,
+        );
+        self.header = self.header.trim().to_string();
+        self.footer = self.footer.trim().to_string();
+        self
+    }
+
+    /// 从应用偏好读取（后台导出线程也能安全调用）。
+    fn from_preferences() -> Self {
+        crate::config::read_app_preferences()
+            .map(|preferences| Self {
+                margin_mm: preferences.pdf_margin_mm,
+                font_size_pt: preferences.pdf_font_size,
+                header: preferences.pdf_header,
+                footer: preferences.pdf_footer,
+            })
+            .unwrap_or_default()
+            .sanitized()
+    }
+}
+
 /// 把 Markdown 渲染为完整 PDF 字节（含中文子集字体）。
 pub(crate) fn render_pdf_bytes(markdown: &str, options: &ExportOptions) -> anyhow::Result<Vec<u8>> {
+    render_pdf_bytes_with_style(markdown, options, PdfStyle::from_preferences())
+}
+
+/// 按指定打印样式渲染（测试与导出共用）。
+fn render_pdf_bytes_with_style(
+    markdown: &str,
+    options: &ExportOptions,
+    style: PdfStyle,
+) -> anyhow::Result<Vec<u8>> {
     let blocks = parse_blocks(markdown);
     let fonts = Fonts::load(markdown)?;
     // 外嵌字体在文档级注册一次，各行复用句柄（子集化在保存时自动完成）。
@@ -48,7 +115,7 @@ pub(crate) fn render_pdf_bytes(markdown: &str, options: &ExportOptions) -> anyho
         Some(parsed) => PdfFontHandle::External(doc.add_font(parsed)),
         None => PdfFontHandle::Builtin(BuiltinFont::Helvetica),
     };
-    let mut layout = Layout::new(&fonts, font, &mut doc, options.base_dir.clone());
+    let mut layout = Layout::new(&fonts, font, &mut doc, options.base_dir.clone(), style);
     if options.include_toc {
         layout.push_toc(&collect_headings(&blocks));
     }
@@ -295,6 +362,8 @@ struct Layout<'a> {
     base_dir: Option<PathBuf>,
     pages: Vec<Vec<Op>>,
     cursor_mm: f32,
+    /// 打印样式（边距 / 字号 / 页眉页脚）。
+    style: PdfStyle,
 }
 
 /// 正文灰与点缀色（浅底打印友好）。
@@ -349,25 +418,45 @@ impl<'a> Layout<'a> {
         font: PdfFontHandle,
         doc: &'a mut PdfDocument,
         base_dir: Option<PathBuf>,
+        style: PdfStyle,
     ) -> Self {
+        let cursor_mm = style.margin_mm;
         Self {
             fonts,
             font,
             doc,
             base_dir,
             pages: vec![Vec::new()],
-            cursor_mm: MARGIN_TOP_MM,
+            cursor_mm,
+            style,
         }
     }
 
     /// 版心宽度（毫米）。
     fn content_width_mm(&self) -> f32 {
-        PAGE_WIDTH_MM - MARGIN_LEFT_MM - MARGIN_RIGHT_MM
+        PAGE_WIDTH_MM - self.style.margin_mm * 2.0
     }
 
     /// 正文区底部边界（距页顶毫米）。
     fn bottom_mm(&self) -> f32 {
-        PAGE_HEIGHT_MM - MARGIN_BOTTOM_MM
+        PAGE_HEIGHT_MM - self.style.margin_mm
+    }
+
+    /// 字号缩放比例：正文偏好字号相对默认正文字号。
+    fn font_scale(&self) -> f32 {
+        self.style.font_size_pt / BODY_PT
+    }
+
+    fn body_pt(&self) -> f32 {
+        BODY_PT * self.font_scale()
+    }
+
+    fn code_pt(&self) -> f32 {
+        CODE_PT * self.font_scale()
+    }
+
+    fn small_pt(&self) -> f32 {
+        SMALL_PT * self.font_scale()
     }
 
     /// 距页顶毫米转 PDF 坐标纵轴（原点左下）。
@@ -379,14 +468,14 @@ impl<'a> Layout<'a> {
     fn ensure_space(&mut self, need_mm: f32) {
         if self.cursor_mm + need_mm > self.bottom_mm() {
             self.pages.push(Vec::new());
-            self.cursor_mm = MARGIN_TOP_MM;
+            self.cursor_mm = self.style.margin_mm;
         }
     }
 
     /// 换页（显式分页或超长内容兜底）。
     fn new_page(&mut self) {
         self.pages.push(Vec::new());
-        self.cursor_mm = MARGIN_TOP_MM;
+        self.cursor_mm = self.style.margin_mm;
     }
 
     /// 纵向留白（跨页时钳到页顶）。
@@ -483,17 +572,18 @@ impl<'a> Layout<'a> {
         self.ensure_space(12.0);
         // 目录自身不计入后续标题收集（直接操作块外）。
         let ops_font = self.font_handle();
-        self.text_line(MARGIN_LEFT_MM, "目录", 15.0, ink(), ops_font);
+        self.text_line(self.style.margin_mm, "目录", 15.0, ink(), ops_font);
         self.gap(3.0);
         for (level, label) in headings {
             let indent = ((*level).clamp(1, 6) as f32 - 1.0) * 7.0;
             let width_mm = self.content_width_mm() - indent;
-            for line in self.wrap_text(label, SMALL_PT + 1.0, width_mm) {
+            let toc_pt = self.small_pt() + self.font_scale();
+            for line in self.wrap_text(label, toc_pt, width_mm) {
                 let ops_font = self.font_handle();
                 self.text_line(
-                    MARGIN_LEFT_MM + indent,
+                    self.style.margin_mm + indent,
                     &line,
-                    SMALL_PT + 1.0,
+                    toc_pt,
                     ink(),
                     ops_font,
                 );
@@ -518,7 +608,7 @@ impl<'a> Layout<'a> {
     /// 单个块装配。
     fn push_block(&mut self, block: &Block, depth: u32) {
         let indent = (depth as f32 * 6.0).min(24.0);
-        let x = MARGIN_LEFT_MM + indent;
+        let x = self.style.margin_mm + indent;
         let width = self.content_width_mm() - indent;
         match block {
             Block::Heading { level, inline } => {
@@ -556,16 +646,17 @@ impl<'a> Layout<'a> {
                     return;
                 }
                 self.gap(2.0);
-                let line_mm = CODE_PT * MM_PER_PT + 1.6;
+                let line_mm = self.code_pt() * MM_PER_PT + 1.6;
                 for line in trimmed.split('\n') {
                     // 空行仍占底块高度，保持代码块视觉连续。
                     let display = if line.is_empty() { " " } else { line };
-                    for piece in self.wrap_text(display, CODE_PT, width - 4.0) {
+                    let code_pt = self.code_pt();
+                    for piece in self.wrap_text(display, code_pt, width - 4.0) {
                         self.ensure_space(line_mm);
                         let top = self.cursor_mm;
                         self.fill_rect(x, top, width, line_mm, code_fill());
                         let font = self.font_handle();
-                        self.text_line(x + 2.0, &piece, CODE_PT, ink(), font);
+                        self.text_line(x + 2.0, &piece, code_pt, ink(), font);
                         self.cursor_mm += 1.6;
                     }
                 }
@@ -608,12 +699,12 @@ impl<'a> Layout<'a> {
                 }
                 self.gap(2.0);
                 let start_page = self.pages.len();
-                let top = self.cursor_mm.max(MARGIN_TOP_MM);
+                let top = self.cursor_mm.max(self.style.margin_mm);
                 self.push_blocks(inner, depth + 1);
                 let bottom = self.cursor_mm;
                 // 跨页时竖线只画当前页部分，避免坐标跨页错位。
                 let bar_top = if self.pages.len() != start_page {
-                    MARGIN_TOP_MM
+                    self.style.margin_mm
                 } else {
                     top
                 };
@@ -652,7 +743,8 @@ impl<'a> Layout<'a> {
                     }
                     if first_line {
                         let font = self.font_handle();
-                        self.text_line(x + item_indent, &first, BODY_PT, ink(), font);
+                        let body_pt = self.body_pt();
+                        self.text_line(x + item_indent, &first, body_pt, ink(), font);
                     }
                     self.gap(1.0);
                 }
@@ -674,9 +766,9 @@ impl<'a> Layout<'a> {
                     return;
                 }
                 self.gap(1.5);
-                for line in self.wrap_text(text, BODY_PT, width) {
+                for line in self.wrap_text(text, self.body_pt(), width) {
                     let font = self.font_handle();
-                    self.text_line(x, &line, BODY_PT, secondary_ink(), font);
+                    self.text_line(x, &line, self.body_pt(), secondary_ink(), font);
                 }
                 self.gap(1.5);
             }
@@ -722,15 +814,16 @@ impl<'a> Layout<'a> {
                     if runs.iter().all(|(text, _)| text.trim().is_empty()) {
                         continue;
                     }
-                    self.push_rich_lines(&runs, x_mm, width_mm, BODY_PT, ink());
+                    self.push_rich_lines(&runs, x_mm, width_mm, self.body_pt(), ink());
                 }
                 FlowSegment::Image { alt, url } => {
                     if !self.push_picture(&url, x_mm, width_mm) {
                         let font = self.font_handle();
+                        let body_pt = self.body_pt();
                         self.text_line(
                             x_mm,
                             &format!("[图片：{alt}]"),
-                            BODY_PT,
+                            body_pt,
                             secondary_ink(),
                             font,
                         );
@@ -758,7 +851,7 @@ impl<'a> Layout<'a> {
         // 96dpi 屏幕像素的自然毫米尺寸（区别于正文 pt 换算的 0.3528）。
         let natural_w_mm = px_w as f32 * 0.2646;
         let natural_h_mm = px_h as f32 * 0.2646;
-        let max_h_mm = (self.bottom_mm() - MARGIN_TOP_MM) * 0.6;
+        let max_h_mm = (self.bottom_mm() - self.style.margin_mm) * 0.6;
         let scale = (width_mm / natural_w_mm)
             .min(max_h_mm / natural_h_mm)
             .min(1.0);
@@ -856,7 +949,7 @@ impl<'a> Layout<'a> {
         width_mm: f32,
     ) {
         let columns = headers.len().max(1);
-        let size = SMALL_PT;
+        let size = self.small_pt();
         // 列宽：先按内容最大宽度占比分配，再钳到页内。
         // `text_width_pt` 返回 pt，乘 0.3528 得 mm（曾误用 0.2646，列宽整体偏小）。
         let mut natural = vec![10.0f32; columns];
@@ -1031,8 +1124,77 @@ impl<'a> Layout<'a> {
         ]);
     }
 
+    /// 为每一页追加页眉 / 页脚文本（页眉左对齐、页脚居中，落在边距内）。
+    fn append_running_heads(&mut self) {
+        if self.style.header.is_empty() && self.style.footer.is_empty() {
+            return;
+        }
+        let header = self.style.header.clone();
+        let footer = self.style.footer.clone();
+        let size = self.small_pt();
+        let margin = self.style.margin_mm;
+        let font = self.font.clone();
+        let header_ops = (!header.is_empty()).then(|| {
+            Self::floating_text_ops(
+                margin,
+                margin / 2.0,
+                &header,
+                size,
+                secondary_ink(),
+                font.clone(),
+            )
+        });
+        let footer_ops = (!footer.is_empty()).then(|| {
+            let width_mm = self.fonts.text_width_pt(&footer, size) * MM_PER_PT;
+            let x = ((PAGE_WIDTH_MM - width_mm) / 2.0).max(margin / 2.0);
+            Self::floating_text_ops(
+                x,
+                PAGE_HEIGHT_MM - margin / 2.0,
+                &footer,
+                size,
+                secondary_ink(),
+                font,
+            )
+        });
+        for page in &mut self.pages {
+            if let Some(ops) = &header_ops {
+                page.extend(ops.iter().cloned());
+            }
+            if let Some(ops) = &footer_ops {
+                page.extend(ops.iter().cloned());
+            }
+        }
+    }
+
+    /// 不参与流式排版的固定位置文本操作（页眉 / 页脚）。
+    fn floating_text_ops(
+        x_mm: f32,
+        from_top_mm: f32,
+        text: &str,
+        size_pt: f32,
+        color: Color,
+        font: PdfFontHandle,
+    ) -> Vec<Op> {
+        vec![
+            Op::StartTextSection,
+            Op::SetTextCursor {
+                pos: Point::new(Mm(x_mm), Self::pdf_y_mm(from_top_mm)),
+            },
+            Op::SetFont {
+                font,
+                size: Pt(size_pt),
+            },
+            Op::SetFillColor { col: color },
+            Op::ShowText {
+                items: vec![TextItem::Text(text.to_string())],
+            },
+            Op::EndTextSection,
+        ]
+    }
+
     /// 落盘：逐页装配后保存（字体子集化由保存选项自动完成）。
-    fn finish(self) -> anyhow::Result<Vec<u8>> {
+    fn finish(mut self) -> anyhow::Result<Vec<u8>> {
+        self.append_running_heads();
         let pages: Vec<PdfPage> = self
             .pages
             .into_iter()
@@ -1181,7 +1343,7 @@ fn is_cjk_boundary(piece: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CJK_FONT_PARSES, Fonts, Layout, MM_PER_PT, PT_PER_MM, contains_cjk, is_cjk_char,
+        CJK_FONT_PARSES, Fonts, Layout, MM_PER_PT, PT_PER_MM, PdfStyle, contains_cjk, is_cjk_char,
         list_marker, render_pdf_bytes, split_wrap_units,
     };
     use crate::export::{ExportOptions, parse_blocks};
@@ -1284,6 +1446,7 @@ mod tests {
             PdfFontHandle::Builtin(BuiltinFont::Helvetica),
             &mut doc,
             None,
+            PdfStyle::default(),
         );
         let lines = layout.wrap_text(&"中".repeat(30), 10.0, 25.0);
         // 25mm × 2.8346 ≈ 70.87pt，单字 10pt → 每行 7 字。
@@ -1305,6 +1468,7 @@ mod tests {
             PdfFontHandle::Builtin(BuiltinFont::Helvetica),
             &mut doc,
             None,
+            PdfStyle::default(),
         );
         let url = format!("https://example.com/{}", "a".repeat(40));
         let lines = layout.wrap_text(&url, 10.0, 25.0);
@@ -1404,6 +1568,84 @@ mod tests {
                 && *index == 0),
             "旧设备应回退 DroidSansFallback"
         );
+    }
+
+    #[test]
+    fn pdf_style_sanitizes_bounds_and_margins_drive_content_width() {
+        let style = PdfStyle {
+            margin_mm: f32::NAN,
+            font_size_pt: 99.0,
+            header: "  页眉  ".into(),
+            footer: "页脚".into(),
+        }
+        .sanitized();
+        assert_eq!(style.margin_mm, crate::config::PDF_MARGIN_DEFAULT);
+        assert_eq!(style.font_size_pt, crate::config::PDF_FONT_SIZE_MAX);
+        assert_eq!(style.header, "页眉");
+
+        let fonts = Fonts::load("Hello").expect("字体可用");
+        let mut doc = printpdf::PdfDocument::new("t");
+        let wide = Layout::new(
+            &fonts,
+            PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+            &mut doc,
+            None,
+            PdfStyle {
+                margin_mm: 30.0,
+                ..PdfStyle::default()
+            },
+        );
+        assert!((wide.content_width_mm() - 150.0).abs() < 0.01);
+        assert!((wide.bottom_mm() - 267.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pdf_running_heads_are_written_on_every_page() {
+        use printpdf::{Op, TextItem};
+
+        let fonts = Fonts::load("Hello").expect("字体可用");
+        let mut doc = printpdf::PdfDocument::new("t");
+        let style = PdfStyle {
+            header: "页眉".into(),
+            footer: "页脚".into(),
+            ..PdfStyle::default()
+        };
+        let mut layout = Layout::new(
+            &fonts,
+            PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+            &mut doc,
+            None,
+            style,
+        );
+        layout.text_line(
+            20.0,
+            "正文",
+            10.0,
+            super::ink(),
+            PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+        );
+        layout.new_page();
+        layout.append_running_heads();
+        for page in &layout.pages {
+            let shown: Vec<String> = page
+                .iter()
+                .filter_map(|op| match op {
+                    Op::ShowText { items } => Some(
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                TextItem::Text(text) => text.clone(),
+                                _ => String::new(),
+                            })
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            assert!(shown.iter().any(|text| text == "页眉"), "{shown:?}");
+            assert!(shown.iter().any(|text| text == "页脚"), "{shown:?}");
+        }
+        assert_eq!(layout.pages.len(), 2);
     }
 
     #[test]

@@ -1002,6 +1002,18 @@ fn image_label(source: &str) -> String {
     }
 }
 
+/// 把当前 Markdown 渲染成独立 HTML 文档（内嵌样式，导出用）。
+///
+/// 只输出正文：Front Matter 是文档元数据，不进入导出结果。
+pub fn standalone_html(markdown: &str, title: &str) -> String {
+    let markdown = crate::front_matter::strip(markdown);
+    let container = element(&document(), "div", "");
+    for block in render(markdown, false) {
+        append(&container, &block);
+    }
+    crate::export::standalone_html_document(&container.inner_html(), title)
+}
+
 /// 清空容器并渲染给定 Markdown。
 pub fn render_into(root: &Element, md: &str, editable: bool) {
     clear(root);

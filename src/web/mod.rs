@@ -171,6 +171,8 @@ struct WebApp {
     layout: EditorLayoutPreferences,
     copy_toggle: HtmlElement,
     copy_popup: HtmlElement,
+    export_toggle: HtmlElement,
+    export_popup: HtmlElement,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -275,6 +277,8 @@ impl WebApp {
             layout: load_layout_preferences(),
             copy_toggle: query_el("#copy-toggle"),
             copy_popup: query_el("#copy-popup"),
+            export_toggle: query_el("#export-toggle"),
+            export_popup: query_el("#export-popup"),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -503,6 +507,29 @@ impl WebApp {
                     .map(|el| attr(&el, "data-copy-platform"));
                 if let Some(platform) = platform {
                     app.borrow_mut().copy_rich_html(&platform);
+                }
+            }
+        });
+
+        // 导出菜单：Markdown / HTML 下载与打印为 PDF。
+        let export_toggle = self.export_toggle.clone();
+        self.listen(&export_toggle, "click", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().toggle_export_menu();
+            }
+        });
+        let export_popup = self.export_popup.clone();
+        self.listen(&export_popup, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let target = event
+                    .target()
+                    .and_then(|node| event_element(&node))
+                    .and_then(|el| el.closest("[data-export]").ok().flatten())
+                    .map(|el| attr(&el, "data-export"));
+                if let Some(target) = target {
+                    app.borrow_mut().run_export(&target);
                 }
             }
         });
@@ -954,6 +981,8 @@ impl WebApp {
                                 || el.closest("#layout-popup").ok().flatten().is_some()
                                 || el.closest("#copy-toggle").ok().flatten().is_some()
                                 || el.closest("#copy-popup").ok().flatten().is_some()
+                                || el.closest("#export-toggle").ok().flatten().is_some()
+                                || el.closest("#export-popup").ok().flatten().is_some()
                         })
                         .unwrap_or(false);
                     let mut app = app.borrow_mut();
@@ -963,6 +992,7 @@ impl WebApp {
                         app.hide_theme_menu();
                         app.hide_layout_menu();
                         app.hide_copy_menu();
+                        app.hide_export_menu();
                     }
                 }
             });
@@ -1373,6 +1403,73 @@ impl WebApp {
 
     fn hide_copy_menu(&mut self) {
         self.copy_popup.set_attribute("hidden", "").ok();
+    }
+
+    fn toggle_export_menu(&mut self) {
+        // 与复制菜单互斥，避免两个浮层叠在一起。
+        self.hide_copy_menu();
+        self.hide_theme_menu();
+        self.hide_layout_menu();
+        if self.export_popup.has_attribute("hidden") {
+            self.export_popup.remove_attribute("hidden").ok();
+        } else {
+            self.export_popup.set_attribute("hidden", "").ok();
+        }
+    }
+
+    fn hide_export_menu(&mut self) {
+        self.export_popup.set_attribute("hidden", "").ok();
+    }
+
+    /// 导出菜单项：Markdown / HTML 下载或调用浏览器打印为 PDF。
+    fn run_export(&mut self, target: &str) {
+        self.hide_export_menu();
+        match target {
+            "markdown" => self.download_file(),
+            "html" => self.export_html_file(),
+            "pdf" => self.print_to_pdf(),
+            _ => {}
+        }
+    }
+
+    /// 把当前文档导出为独立 HTML 文件（内嵌样式，浏览器直接打开）。
+    fn export_html_file(&mut self) {
+        self.commit_tab();
+        let markdown = self.current_markdown();
+        let title = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                tab.name
+                    .strip_suffix(".md")
+                    .unwrap_or(&tab.name)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "untitled".to_string());
+        let html = markdown::standalone_html(&markdown, &title);
+        #[cfg(target_family = "wasm")]
+        {
+            web_download(&format!("{title}.html"), &html, "text/html;charset=utf-8");
+            self.set_status("web_status_exported_html");
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = html;
+            self.set_status("web_status_error");
+        }
+    }
+
+    /// 调用浏览器打印（用户可在打印对话框里另存为 PDF），打印样式只保留正文。
+    fn print_to_pdf(&mut self) {
+        self.commit_tab();
+        self.cancel_overlays();
+        self.render_preview();
+        self.root.set_attribute("data-print", "preview").ok();
+        #[cfg(target_family = "wasm")]
+        if let Some(window) = web_sys::window() {
+            let _ = window.print();
+        }
+        self.root.remove_attribute("data-print").ok();
     }
 
     /// 按目标平台排版全文并写进剪贴板（text/html + text/plain 双分支）。
@@ -1989,7 +2086,7 @@ impl WebApp {
             }
             "download" => {
                 if let Some(tab) = self.tabs.get(index) {
-                    web_download(&tab.name, &tab.markdown);
+                    web_download(&tab.name, &tab.markdown, "text/markdown;charset=utf-8");
                 }
                 self.set_status("web_status_saved");
                 self.perform_close(index);
@@ -3285,7 +3382,7 @@ impl WebApp {
         let markdown = self.current_markdown();
         #[cfg(target_family = "wasm")]
         {
-            web_download(&name, &markdown);
+            web_download(&name, &markdown, "text/markdown;charset=utf-8");
             self.set_status("web_status_saved");
         }
         #[cfg(not(target_family = "wasm"))]
@@ -3374,6 +3471,7 @@ impl WebApp {
         self.hide_context_menu();
         self.hide_draft_panel();
         self.hide_layout_menu();
+        self.hide_export_menu();
         if self.pending_close.take().is_some() {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
@@ -3579,7 +3677,7 @@ const SHELL: &str = r#"
       <button data-action="outline" data-i18n="web_outline" data-i18n-title="web_tip_outline"></button>
       <button data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
       <button data-action="open" data-i18n="web_open" data-i18n-title="web_tip_open"></button>
-      <button data-action="download" data-i18n="web_download" data-i18n-title="web_tip_download"></button>
+      <button id="export-toggle" data-i18n="web_export" data-i18n-title="web_tip_export" aria-haspopup="true">导出</button>
       <button data-action="shortcuts" data-i18n-title="web_tip_shortcuts">?</button>
       <button data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about">关于</button>
       <button id="copy-toggle" data-i18n="web_copy_rich" data-i18n-title="web_tip_copy_rich" aria-haspopup="true">复制</button>
@@ -3587,6 +3685,11 @@ const SHELL: &str = r#"
       <button id="theme-toggle" data-i18n="web_theme_title" data-i18n-title="web_tip_theme" aria-haspopup="true">主题</button>
     </div>
   </header>
+  <div id="export-popup" class="theme-popup" hidden>
+    <button type="button" data-export="markdown" data-i18n="web_export_markdown">下载 Markdown</button>
+    <button type="button" data-export="html" data-i18n="web_export_html">下载 HTML</button>
+    <button type="button" data-export="pdf" data-i18n="web_export_pdf">打印 / 导出 PDF</button>
+  </div>
   <div id="copy-popup" class="theme-popup" hidden>
     <button type="button" data-copy-platform="generic" data-i18n="web_copy_rich_generic">通用（掘金 / CSDN）</button>
     <button type="button" data-copy-platform="wechat" data-i18n="web_copy_rich_wechat">微信公众号</button>
@@ -4530,13 +4633,13 @@ async fn web_file_picker() -> Option<(String, Vec<u8>)> {
 }
 
 #[cfg(target_family = "wasm")]
-fn web_download(name: &str, text: &str) {
+fn web_download(name: &str, text: &str, mime: &str) {
     use web_sys::{Blob, BlobPropertyBag, Url};
 
     let parts = js_sys::Array::new();
     parts.push(&JsValue::from_str(text));
     let bag = BlobPropertyBag::new();
-    bag.set_type("text/markdown;charset=utf-8");
+    bag.set_type(mime);
     if let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag)
         && let Ok(url) = Url::create_object_url_with_blob(&blob)
     {
@@ -4554,4 +4657,4 @@ fn web_download(name: &str, text: &str) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn web_download(_name: &str, _text: &str) {}
+fn web_download(_name: &str, _text: &str, _mime: &str) {}

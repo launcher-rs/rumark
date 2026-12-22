@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use anyhow::Context as _;
 use rgpui::components::Select;
 use rgpui::components::{HotkeyListInput, HotkeyListInputState, HotkeyValue};
-use rgpui::input_ui::{InputEvent, InputState, TextArea};
+use rgpui::input_ui::{Input, InputEvent, InputState, TextArea};
 use rgpui::prelude::FluentBuilder;
 use rgpui::title_bar::TitleBar;
 use rgpui::*;
@@ -35,6 +35,16 @@ use crate::update as updater;
 
 const FALLBACK_THEME_ID: &str = "rumark-light";
 const FALLBACK_LANGUAGE_ID: &str = "en-US";
+
+/// PDF 打印样式（页边距 / 字号）的取值范围与默认值，导出与偏好页共用。
+pub(crate) const PDF_MARGIN_MIN: f32 = 10.0;
+pub(crate) const PDF_MARGIN_MAX: f32 = 40.0;
+pub(crate) const PDF_MARGIN_STEP: f32 = 1.0;
+pub(crate) const PDF_MARGIN_DEFAULT: f32 = 20.0;
+pub(crate) const PDF_FONT_SIZE_MIN: f32 = 8.0;
+pub(crate) const PDF_FONT_SIZE_MAX: f32 = 16.0;
+pub(crate) const PDF_FONT_SIZE_STEP: f32 = 0.5;
+pub(crate) const PDF_FONT_SIZE_DEFAULT: f32 = 10.5;
 
 /// 配置文件格式版本。
 ///
@@ -218,6 +228,26 @@ impl ExportThemeMode {
     }
 }
 
+/// PDF 打印样式草稿：偏好窗口暂存、保存与导出读取共用。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PdfPreferences {
+    pub(crate) margin_mm: f32,
+    pub(crate) font_size: f32,
+    pub(crate) header: String,
+    pub(crate) footer: String,
+}
+
+impl Default for PdfPreferences {
+    fn default() -> Self {
+        Self {
+            margin_mm: PDF_MARGIN_DEFAULT,
+            font_size: PDF_FONT_SIZE_DEFAULT,
+            header: String::new(),
+            footer: String::new(),
+        }
+    }
+}
+
 /// 保存在应用配置目录下的用户偏好。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppPreferences {
@@ -240,6 +270,14 @@ pub(crate) struct AppPreferences {
     pub(crate) line_height: f32,
     /// 正文字号（px，默认 17）。
     pub(crate) font_size: f32,
+    /// PDF 页边距（毫米，默认 20）。
+    pub(crate) pdf_margin_mm: f32,
+    /// PDF 正文字号（pt，默认 10.5）。
+    pub(crate) pdf_font_size: f32,
+    /// PDF 页眉文本（空串不绘制）。
+    pub(crate) pdf_header: String,
+    /// PDF 页脚文本（空串不绘制）。
+    pub(crate) pdf_footer: String,
 }
 
 impl Default for AppPreferences {
@@ -261,6 +299,10 @@ impl Default for AppPreferences {
             content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
             line_height: LINE_HEIGHT_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
+            pdf_margin_mm: PDF_MARGIN_DEFAULT,
+            pdf_font_size: PDF_FONT_SIZE_DEFAULT,
+            pdf_header: String::new(),
+            pdf_footer: String::new(),
         }
     }
 }
@@ -499,6 +541,14 @@ fn mirrors_from_text(text: &str) -> Vec<String> {
 struct ExportPreferencesFile {
     include_toc: bool,
     theme: String,
+    /// PDF 页边距（毫米）。
+    pdf_margin_mm: f64,
+    /// PDF 正文字号（pt）。
+    pdf_font_size: f64,
+    /// PDF 页眉文本。
+    pdf_header: String,
+    /// PDF 页脚文本。
+    pdf_footer: String,
 }
 
 #[derive(Serialize)]
@@ -560,6 +610,10 @@ impl From<&AppPreferences> for PreferencesFile {
             export: ExportPreferencesFile {
                 include_toc: value.export_include_toc,
                 theme: value.export_theme.as_str().into(),
+                pdf_margin_mm: layout_toml_float(value.pdf_margin_mm),
+                pdf_font_size: layout_toml_float(value.pdf_font_size),
+                pdf_header: value.pdf_header.clone(),
+                pdf_footer: value.pdf_footer.clone(),
             },
             status_bar: StatusBarPreferencesFile::from(&value.status_bar),
             keybindings: normalize_shortcut_config(&value.keybindings),
@@ -813,6 +867,25 @@ fn app_preferences_from_toml_value(
         .and_then(|value| value.as_str())
         .map(ExportThemeMode::from_str)
         .unwrap_or(ExportThemeMode::FollowEditor);
+    let export_number = |key: &str| {
+        value
+            .get("export")
+            .and_then(|export| export.get(key))
+            .and_then(|value| value.as_float())
+            .map(|number| number as f32)
+    };
+    let pdf_margin_mm = export_number("pdf_margin_mm").unwrap_or(PDF_MARGIN_DEFAULT);
+    let pdf_font_size = export_number("pdf_font_size").unwrap_or(PDF_FONT_SIZE_DEFAULT);
+    let export_string = |key: &str| {
+        value
+            .get("export")
+            .and_then(|export| export.get(key))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let pdf_header = export_string("pdf_header");
+    let pdf_footer = export_string("pdf_footer");
 
     let status_bar = value
         .get("status_bar")
@@ -902,6 +975,10 @@ fn app_preferences_from_toml_value(
         content_width_scale: layout.content_width_scale,
         line_height: layout.line_height,
         font_size: layout.font_size,
+        pdf_margin_mm,
+        pdf_font_size,
+        pdf_header,
+        pdf_footer,
     }
 }
 
@@ -1077,6 +1154,7 @@ pub(crate) fn save_preferences_from_window(
     custom_mirrors: &[String],
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
+    pdf: &PdfPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1090,6 +1168,7 @@ pub(crate) fn save_preferences_from_window(
         custom_mirrors,
         use_mirrors,
         layout,
+        pdf,
         &dirs,
     )
 }
@@ -1107,6 +1186,7 @@ fn save_preferences_from_window_with_dirs(
     custom_mirrors: &[String],
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
+    pdf: &PdfPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1127,6 +1207,10 @@ fn save_preferences_from_window_with_dirs(
     preferences.content_width_scale = layout.content_width_scale;
     preferences.line_height = layout.line_height;
     preferences.font_size = layout.font_size;
+    preferences.pdf_margin_mm = pdf.margin_mm.clamp(PDF_MARGIN_MIN, PDF_MARGIN_MAX);
+    preferences.pdf_font_size = pdf.font_size.clamp(PDF_FONT_SIZE_MIN, PDF_FONT_SIZE_MAX);
+    preferences.pdf_header = pdf.header.trim().to_string();
+    preferences.pdf_footer = pdf.footer.trim().to_string();
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1204,6 +1288,13 @@ pub(crate) struct PreferencesWindow {
     mirror_probe_results: Vec<updater::MirrorProbe>,
     /// 设置窗口持有的镜像多行输入状态。
     mirrors_input: Entity<InputState>,
+    /// PDF 打印样式草稿与保存基线。
+    pdf: PdfPreferences,
+    saved_pdf: PdfPreferences,
+    pdf_margin_slider: Entity<SliderState>,
+    pdf_font_size_slider: Entity<SliderState>,
+    pdf_header_input: Entity<InputState>,
+    pdf_footer_input: Entity<InputState>,
 }
 
 /// 快捷键字符串转框架值（解析失败的条目丢弃，与旧规范化语义一致）。
@@ -1271,6 +1362,54 @@ impl PreferencesWindow {
         });
         cx.subscribe(&mirrors_input, Self::on_mirrors_input_change)
             .detach();
+        let pdf = PdfPreferences {
+            margin_mm: preferences.pdf_margin_mm,
+            font_size: preferences.pdf_font_size,
+            header: preferences.pdf_header.clone(),
+            footer: preferences.pdf_footer.clone(),
+        };
+        let pdf_margin_slider = cx.new(|_| {
+            SliderState::new()
+                .min(PDF_MARGIN_MIN)
+                .max(PDF_MARGIN_MAX)
+                .step(PDF_MARGIN_STEP)
+                .default_value(pdf.margin_mm)
+        });
+        let pdf_font_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(PDF_FONT_SIZE_MIN)
+                .max(PDF_FONT_SIZE_MAX)
+                .step(PDF_FONT_SIZE_STEP)
+                .default_value(pdf.font_size)
+        });
+        let pdf_header_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(pdf.header.as_str()));
+        let pdf_footer_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(pdf.footer.as_str()));
+        cx.subscribe(&pdf_margin_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.pdf.margin_mm = value.start();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&pdf_font_size_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.pdf.font_size = value.start();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&pdf_header_input, |this, input, _event: &InputEvent, cx| {
+            this.pdf.header = input.read(cx).value().to_string();
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&pdf_footer_input, |this, input, _event: &InputEvent, cx| {
+            this.pdf.footer = input.read(cx).value().to_string();
+            cx.notify();
+        })
+        .detach();
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
@@ -1366,6 +1505,12 @@ impl PreferencesWindow {
             mirror_probe_checking: false,
             mirror_probe_results: Vec::new(),
             mirrors_input,
+            saved_pdf: pdf.clone(),
+            pdf,
+            pdf_margin_slider,
+            pdf_font_size_slider,
+            pdf_header_input,
+            pdf_footer_input,
         }
     }
 
@@ -1388,6 +1533,7 @@ impl PreferencesWindow {
             || (self.content_width_scale - self.saved_content_width_scale).abs() > 1e-4
             || (self.line_height - self.saved_line_height).abs() > 1e-4
             || (self.font_size - self.saved_font_size).abs() > 1e-4
+            || self.pdf != self.saved_pdf
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1581,6 +1727,7 @@ impl PreferencesWindow {
                 line_height: self.line_height,
                 font_size: self.font_size,
             },
+            &self.pdf,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1669,6 +1816,7 @@ impl PreferencesWindow {
         self.saved_content_width_scale = layout.content_width_scale;
         self.saved_line_height = layout.line_height;
         self.saved_font_size = layout.font_size;
+        self.saved_pdf = self.pdf.clone();
         cx.notify();
     }
 
@@ -2019,6 +2167,34 @@ impl PreferencesWindow {
                     });
                 }
             });
+        let slider_row = |label: String, value: String, slider: &Entity<SliderState>| -> Div {
+            let t = &ThemeTypography::DEFAULT;
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.foreground)
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(value)),
+                        ),
+                )
+                .child(Slider::new(slider).horizontal().w_full())
+        };
         let page = div()
             .w_full()
             .flex()
@@ -2032,6 +2208,26 @@ impl PreferencesWindow {
             .child(Self::setting_row(
                 &i18n.t("pref_export_theme", &[]),
                 select,
+                theme,
+            ))
+            .child(slider_row(
+                i18n.t("pref_export_pdf_margin", &[]),
+                format!("{:.0} mm", self.pdf.margin_mm),
+                &self.pdf_margin_slider,
+            ))
+            .child(slider_row(
+                i18n.t("pref_export_pdf_font_size", &[]),
+                format!("{:.1} pt", self.pdf.font_size),
+                &self.pdf_font_size_slider,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_export_pdf_header", &[]),
+                Input::new(&self.pdf_header_input),
+                theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_export_pdf_footer", &[]),
+                Input::new(&self.pdf_footer_input),
                 theme,
             ));
         Self::settings_page("preferences-page-export", page)
@@ -2925,11 +3121,12 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
-        PREFERENCES_CACHE_HITS, PendingConfigRecovery, PreferencesRecovery, StartupOpenPreference,
-        StatusBarButton, StatusBarPreferences, content_checksum, hotkey_keys_from_values,
-        hotkey_values_from_keys, load_or_create_app_preferences_with_dirs_and_locales,
-        open_preferences_window_with_state, read_app_preferences_with_dirs,
-        save_app_preferences_with_dirs, save_preferences_from_window_with_dirs,
+        PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery, PreferencesRecovery,
+        StartupOpenPreference, StatusBarButton, StatusBarPreferences, content_checksum,
+        hotkey_keys_from_values, hotkey_values_from_keys,
+        load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
+        read_app_preferences_with_dirs, save_app_preferences_with_dirs,
+        save_preferences_from_window_with_dirs,
     };
     use crate::components::ShortcutCommand;
     use crate::config::RumarkConfigDirs;
@@ -3239,6 +3436,7 @@ mod tests {
             &[],
             true,
             EditorLayoutPreferences::default(),
+            &PdfPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3315,6 +3513,10 @@ mod tests {
             content_width_scale: 1.2,
             line_height: 1.9,
             font_size: 18.5,
+            pdf_margin_mm: 20.0,
+            pdf_font_size: 10.5,
+            pdf_header: String::new(),
+            pdf_footer: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3456,6 +3658,10 @@ mod tests {
             content_width_scale: 1.0,
             line_height: 1.6,
             font_size: 17.0,
+            pdf_margin_mm: 20.0,
+            pdf_font_size: 10.5,
+            pdf_header: String::new(),
+            pdf_footer: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -3475,6 +3681,12 @@ mod tests {
                 line_height: 2.0,
                 font_size: 18.0,
             },
+            &PdfPreferences {
+                margin_mm: 26.0,
+                font_size: 12.0,
+                header: "  页眉文本 ".into(),
+                footer: "页脚文本".into(),
+            },
             &dirs,
         )
         .expect("window preferences should save");
@@ -3482,6 +3694,15 @@ mod tests {
         assert_eq!(saved.content_width_scale, 1.25);
         assert_eq!(saved.line_height, 2.0);
         assert_eq!(saved.font_size, 18.0);
+        assert_eq!(saved.pdf_margin_mm, 26.0);
+        assert_eq!(saved.pdf_font_size, 12.0);
+        assert_eq!(saved.pdf_header, "页眉文本");
+        assert_eq!(saved.pdf_footer, "页脚文本");
+        let reloaded = read_app_preferences_with_dirs(&dirs).expect("preferences should read back");
+        assert_eq!(reloaded.pdf_margin_mm, 26.0);
+        assert_eq!(reloaded.pdf_font_size, 12.0);
+        assert_eq!(reloaded.pdf_header, "页眉文本");
+        assert_eq!(reloaded.pdf_footer, "页脚文本");
         assert_eq!(saved.startup_open, StartupOpenPreference::LastOpenedFile);
         assert_eq!(saved.default_theme_id, "rumark-light");
         assert_eq!(
@@ -3531,6 +3752,7 @@ mod tests {
             &[],
             false,
             EditorLayoutPreferences::default(),
+            &PdfPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");

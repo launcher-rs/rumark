@@ -62,6 +62,63 @@ impl ExportFormat {
     }
 }
 
+/// 把渲染好的正文 HTML 包装成独立 HTML 文档（Web 导出下载用，内嵌样式）。
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn standalone_html_document(body: &str, title: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<title>{title}</title>\n<style>\n{STYLE}\n</style>\n</head>\n<body>\n<main class=\"md-doc\">\n{body}\n</main>\n</body>\n</html>\n",
+        title = html_escape_text(title)
+    )
+}
+
+/// 导出 HTML 的内嵌样式：与 Web 编辑器的 `md-*` 类名保持一致。
+#[cfg(any(target_family = "wasm", test))]
+const STYLE: &str = "\
+:root { color-scheme: light dark; }
+body { margin: 0; background: #fff; color: #1f2328; font-family: system-ui, -apple-system, \"Segoe UI\", \"Microsoft YaHei\", sans-serif; }
+.md-doc { max-width: 820px; margin: 0 auto; padding: 32px 20px 64px; line-height: 1.75; font-size: 15px; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.3; margin: 1.4em 0 0.6em; }
+h1 { border-bottom: 1px solid #d0d7de; padding-bottom: 0.3em; }
+h2 { border-bottom: 1px solid #e4e8ec; padding-bottom: 0.25em; }
+p { margin: 0.6em 0; }
+a, .md-link { color: #0969da; text-decoration: underline; text-underline-offset: 3px; }
+code, .md-code { padding: 2px 5px; border-radius: 4px; background: #f0f2f4; font-family: Consolas, \"Cascadia Mono\", \"JetBrains Mono\", \"Courier New\", \"Microsoft YaHei\", monospace; font-size: 0.9em; }
+pre { background: #f6f8fa; padding: 12px; overflow-x: auto; border-radius: 6px; }
+pre code { padding: 0; background: none; }
+blockquote { margin: 0.8em 0; padding: 0.2em 1em; border-left: 3px solid #d0d7de; color: #57606a; }
+table { border-collapse: collapse; margin: 0.8em 0; width: 100%; }
+th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+th { background: #f6f8fa; }
+hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.4em 0; }
+img { max-width: 100%; }
+.md-check { margin-right: 6px; }
+.md-toc { display: flex; flex-direction: column; gap: 2px; }
+.md-toc-entry { color: #0969da; }
+.md-toc-entry[data-level=\"2\"] { padding-left: 16px; }
+.md-toc-entry[data-level=\"3\"] { padding-left: 32px; }
+.md-toc-entry[data-level=\"4\"] { padding-left: 48px; }
+.md-toc-entry[data-level=\"5\"], .md-toc-entry[data-level=\"6\"] { padding-left: 64px; }
+.md-front-matter-source { color: #57606a; font-family: Consolas, monospace; }
+@media (prefers-color-scheme: dark) {
+  body { background: #0d1117; color: #e6edf3; }
+  code, .md-code { background: #21262d; }
+  pre { background: #161b22; }
+  th { background: #161b22; }
+  th, td, h1, h2, hr { border-color: #30363d; }
+  blockquote { border-color: #30363d; color: #8b949e; }
+}";
+
+/// 导出 HTML 标题转义（只处理会破坏标签的字符）。
+#[cfg(any(target_family = "wasm", test))]
+fn html_escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// 各格式渲染共用的导出选项。
 #[derive(Clone, Debug)]
 pub(crate) struct ExportOptions {
@@ -760,6 +817,7 @@ mod tests {
     use super::ExportFormat;
     use super::{
         Align, Block, Inline, collect_headings, inline_text, is_toc_marker_block, parse_blocks,
+        standalone_html_document,
     };
 
     #[test]
@@ -800,6 +858,16 @@ mod tests {
         };
         assert_eq!(lang.as_deref(), Some("rust"));
         assert!(code.contains("let x = 1;"), "code: {code}");
+    }
+
+    #[test]
+    fn standalone_html_document_wraps_body_and_escapes_title() {
+        let html = standalone_html_document("<p>正文</p>", "标题 <&>");
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+        assert!(html.contains("<title>标题 &lt;&amp;&gt;</title>"), "{html}");
+        assert!(html.contains("<p>正文</p>"), "{html}");
+        assert!(html.contains("class=\"md-doc\""), "{html}");
+        assert!(html.contains(".md-toc-entry"), "内嵌样式应包含目录样式");
     }
 
     #[test]
