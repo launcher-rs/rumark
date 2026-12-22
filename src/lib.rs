@@ -23,6 +23,7 @@ mod export;
 mod i18n;
 mod net;
 mod text_offsets;
+mod text_stats;
 mod theme;
 mod update;
 

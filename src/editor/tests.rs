@@ -3924,6 +3924,7 @@ async fn workspace_search_opens_inline_and_reveals_hit_in_place(cx: &mut TestApp
                 preview: "needle here".to_string(),
                 match_start: 0,
                 match_len: 6,
+                is_filename: false,
             },
             window,
             cx,

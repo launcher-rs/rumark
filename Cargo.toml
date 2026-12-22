@@ -153,7 +153,7 @@ web-sys = { version = "0.3", features = [
     "HtmlSelectElement", "HtmlTextAreaElement", "Node", "Text", "Range", "Selection", "EventTarget",
     "Event", "KeyboardEvent", "MouseEvent", "DragEvent", "DataTransfer",
     "HtmlCollection", "NodeList", "DomTokenList", "CssStyleDeclaration",
-    "Blob", "File", "FileList", "FileReader", "Url", "console",
+    "Blob", "File", "FileList", "FileReader", "Url", "console", "DomRect",
     "BlobPropertyBag", "Storage",
 ] }
 

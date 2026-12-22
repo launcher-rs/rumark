@@ -33,6 +33,8 @@ const LEGACY_DRAFT_KEY: &str = "rumark-web-draft";
 const SESSION_KEY: &str = "rumark-web-session";
 const THEME_KEY: &str = "rumark-web-theme";
 const DRAFTS_KEY: &str = "rumark-web-drafts";
+const FOCUS_KEY: &str = "rumark-web-focus";
+const TYPEWRITER_KEY: &str = "rumark-web-typewriter";
 
 const SAMPLE_MD: &str = r#"# 拾墨 Web
 
@@ -135,6 +137,10 @@ struct WebApp {
     i18n: I18nManager,
     root: HtmlElement,
     toolbar: HtmlElement,
+    /// 专注模式：隐藏工具栏、标签栏、大纲与状态栏，只留正文。
+    focus_mode: bool,
+    /// 打字机模式：输入时把光标所在行保持在视口中央。
+    typewriter_mode: bool,
     tabs_bar: HtmlElement,
     outline: HtmlElement,
     editor: HtmlElement,
@@ -143,6 +149,8 @@ struct WebApp {
     status: HtmlElement,
     lines: HtmlElement,
     chars: HtmlElement,
+    words: HtmlElement,
+    reading: HtmlElement,
     file_name: HtmlElement,
     theme_toggle: HtmlElement,
     theme_popup: HtmlElement,
@@ -152,6 +160,10 @@ struct WebApp {
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
     shortcut_dialog: HtmlElement,
+    /// 快速打开面板：按文件名模糊筛选并切换 tab。
+    quick_open: HtmlElement,
+    quick_open_input: HtmlInputElement,
+    quick_open_list: HtmlElement,
     table_rows: HtmlInputElement,
     table_cols: HtmlInputElement,
     draft_panel: HtmlElement,
@@ -230,6 +242,8 @@ impl WebApp {
             status: query_el("#status"),
             lines: query_el("#lines"),
             chars: query_el("#chars"),
+            words: query_el("#words"),
+            reading: query_el("#reading"),
             file_name: query_el("#file-name"),
             theme_toggle: query_el("#theme-toggle"),
             theme_popup: query_el("#theme-popup"),
@@ -239,6 +253,9 @@ impl WebApp {
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
             shortcut_dialog: query_el("#shortcut-dialog-backdrop"),
+            quick_open: query_el("#quick-open-backdrop"),
+            quick_open_input: query_input("#quick-open-input"),
+            quick_open_list: query_el("#quick-open-list"),
             table_rows: query_input("#table-rows"),
             table_cols: query_input("#table-cols"),
             draft_panel: query_el("#draft-panel"),
@@ -255,6 +272,8 @@ impl WebApp {
             pending_close: None,
             table_target: ContextTarget::Live,
             root,
+            focus_mode: load_focus_mode(),
+            typewriter_mode: load_typewriter_mode(),
             mode: ViewMode::Live,
             tabs: session.tabs,
             active_tab: session.active,
@@ -266,6 +285,8 @@ impl WebApp {
 
         app.apply_i18n();
         app.restore_theme();
+        app.apply_focus_mode();
+        app.apply_typewriter_mode();
 
         app.root
             .set_attribute("data-mode", ViewMode::Live.as_str())
@@ -602,6 +623,48 @@ impl WebApp {
             }
         });
 
+        // 快速打开：输入即筛选，点击条目切换 tab，点背景或 Esc 关闭。
+        let quick_open = self.quick_open.clone();
+        self.listen(&quick_open, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el.closest("[data-quick-open]").ok().flatten().is_some() {
+                    app.borrow_mut().hide_quick_open();
+                    return;
+                }
+                if let Some(item) = el.closest("[data-quick-open-index]").ok().flatten() {
+                    let index = attr(&item, "data-quick-open-index")
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    app.borrow_mut().open_quick_open_hit(index);
+                }
+            }
+        });
+        let quick_open_input = self.quick_open_input.clone();
+        self.listen(&quick_open_input, "input", {
+            let app = app.clone();
+            move |_event: Event| app.borrow_mut().render_quick_open_list()
+        });
+        self.listen(&quick_open_input, "keydown", {
+            let app = app.clone();
+            move |event: Event| {
+                let Ok(key) = event.dyn_into::<KeyboardEvent>() else {
+                    return;
+                };
+                if key.key() == "Enter" {
+                    key.prevent_default();
+                    app.borrow_mut().open_quick_open_hit(0);
+                } else if key.key() == "Escape" {
+                    key.prevent_default();
+                    app.borrow_mut().hide_quick_open();
+                }
+            }
+        });
+
         let shortcut_dialog = self.shortcut_dialog.clone();
         self.listen(&shortcut_dialog, "click", {
             let app = app.clone();
@@ -690,7 +753,15 @@ impl WebApp {
                     };
                     let ctrl = key.ctrl_key() || key.meta_key();
                     let pressed = key.key().to_lowercase();
-                    if ctrl && pressed == "f" {
+                    if ctrl && key.shift_key() && pressed == "f" {
+                        // Ctrl+Shift+F：切换专注模式（必须先于 Ctrl+F 判断）。
+                        key.prevent_default();
+                        app.borrow_mut().toggle_focus_mode();
+                    } else if ctrl && key.shift_key() && pressed == "y" {
+                        // Ctrl+Shift+Y：切换打字机模式。
+                        key.prevent_default();
+                        app.borrow_mut().toggle_typewriter_mode();
+                    } else if ctrl && pressed == "f" {
                         // 浏览器保留键，必须阻止默认查找栏；Web 编辑器自己接管。
                         key.prevent_default();
                         app.borrow_mut().open_find(false);
@@ -700,6 +771,10 @@ impl WebApp {
                     } else if key.key() == "F3" || (ctrl && pressed == "g") {
                         key.prevent_default();
                         app.borrow_mut().find_step(key.shift_key());
+                    } else if ctrl && pressed == "p" {
+                        // Ctrl+P：浏览器打印保留键，接管为快速打开。
+                        key.prevent_default();
+                        app.borrow_mut().open_quick_open();
                     } else if ctrl && pressed == "s" {
                         key.prevent_default();
                         app.borrow_mut().download_file();
@@ -710,7 +785,15 @@ impl WebApp {
                         key.prevent_default();
                         app.borrow_mut().toggle_shortcut_help();
                     } else if key.key() == "Escape" {
-                        app.borrow_mut().cancel_overlays();
+                        // 专注模式下按 Esc 退出；否则走常规弹层关闭。
+                        let mut app = app.borrow_mut();
+                        if app.quick_open_visible() {
+                            app.hide_quick_open();
+                        } else if app.focus_mode {
+                            app.toggle_focus_mode();
+                        } else {
+                            app.cancel_overlays();
+                        }
                     }
                 }
             });
@@ -853,6 +936,11 @@ impl WebApp {
         self.i18n.t(key, &[])
     }
 
+    /// 带占位符参数的词条翻译。
+    fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.t(key, args)
+    }
+
     fn apply_i18n(&mut self) {
         let keys: Vec<(HtmlElement, String, bool)> = self
             .root
@@ -897,6 +985,84 @@ impl WebApp {
     fn restore_theme(&mut self) {
         let theme = load_theme().unwrap_or_else(|| "light".to_string());
         self.set_theme(&theme);
+    }
+
+    /// 切换专注模式：给根元素打 data-focus 标记，由 CSS 隐藏工具栏等外围 UI。
+    fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        self.apply_focus_mode();
+        save_focus_mode(self.focus_mode);
+        if self.focus_mode {
+            // 进入专注模式时收起大纲，避免它作为覆盖层仍挡住正文。
+            let _ = self.root.set_attribute("data-outline", "hidden");
+        }
+    }
+
+    /// 把当前专注模式状态同步到根元素属性。
+    fn apply_focus_mode(&self) {
+        if self.focus_mode {
+            let _ = self.root.set_attribute("data-focus", "true");
+        } else {
+            let _ = self.root.remove_attribute("data-focus");
+        }
+    }
+
+    /// 切换打字机模式：输入后把光标行滚动到编辑器视口中央。
+    fn toggle_typewriter_mode(&mut self) {
+        self.typewriter_mode = !self.typewriter_mode;
+        self.apply_typewriter_mode();
+        save_typewriter_mode(self.typewriter_mode);
+        if self.typewriter_mode {
+            self.center_caret_in_view();
+        }
+    }
+
+    /// 同步打字机模式标记到根元素，供 CSS 与脚本读取。
+    fn apply_typewriter_mode(&self) {
+        if self.typewriter_mode {
+            let _ = self.root.set_attribute("data-typewriter", "true");
+        } else {
+            let _ = self.root.remove_attribute("data-typewriter");
+        }
+    }
+
+    /// 把当前光标所在行滚动到 editors 视口纵向中央。
+    fn center_caret_in_view(&self) {
+        let Some(selection) = web_sys::window()
+            .and_then(|w| w.get_selection().ok())
+            .flatten()
+        else {
+            return;
+        };
+        let Ok(range) = selection.get_range_at(0) else {
+            return;
+        };
+        let Ok(mut caret) = range.start_container() else {
+            return;
+        };
+        // 光标落在文本节点时取父元素，落在元素节点时直接用它。
+        if caret.node_type() == web_sys::Node::TEXT_NODE
+            && let Some(parent) = caret.parent_element()
+        {
+            caret = web_sys::Node::from(parent);
+        }
+        let Ok(el) = caret.dyn_into::<web_sys::Element>() else {
+            return;
+        };
+        let line = el.closest("[data-block]").ok().flatten().unwrap_or(el);
+        let pane = self
+            .editor
+            .parent_element()
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            .unwrap_or_else(|| self.editor.clone());
+        let line_rect = line.get_bounding_client_rect();
+        let pane_rect = pane.get_bounding_client_rect();
+        if line_rect.height() <= 0.0 || pane_rect.height() <= 0.0 {
+            return;
+        }
+        let target = line_rect.top() - pane_rect.top() + pane.scroll_top() as f64
+            - (pane_rect.height() - line_rect.height()) / 2.0;
+        web_sys::Element::set_scroll_top(&pane, target.max(0.0) as i32);
     }
 
     /// Web 端内置主题，与 index.html 的 `body[data-theme]` 选择器及主题菜单项的 data-theme-value 一一对应。
@@ -977,6 +1143,9 @@ impl WebApp {
             "drafts" => self.toggle_draft_panel(),
             "download" => self.download_file(),
             "shortcuts" => self.toggle_shortcut_help(),
+            "focus" => self.toggle_focus_mode(),
+            "typewriter" => self.toggle_typewriter_mode(),
+            "quick-open" => self.open_quick_open(),
             "find" => self.open_find(false),
             "outline" => self.toggle_outline(),
             "new-tab" => self.new_tab(),
@@ -1041,6 +1210,118 @@ impl WebApp {
 
     fn hide_shortcut_help(&self) {
         self.shortcut_dialog.set_attribute("hidden", "").ok();
+    }
+
+    // ---------- 快速打开 ----------
+
+    /// 打开快速打开面板：列出当前 tab，按文件名模糊筛选。
+    fn open_quick_open(&mut self) {
+        self.hide_context_menu();
+        self.hide_draft_panel();
+        self.quick_open.remove_attribute("hidden").ok();
+        self.quick_open_input.set_value("");
+        self.render_quick_open_list();
+        self.quick_open_input.focus().ok();
+    }
+
+    fn hide_quick_open(&self) {
+        self.quick_open.set_attribute("hidden", "").ok();
+    }
+
+    /// 当前面板是否可见（供 Esc 分支判断）。
+    fn quick_open_visible(&self) -> bool {
+        !self.quick_open.has_attribute("hidden")
+    }
+
+    /// 把查询按字符子序列匹配文件名：大小写不敏感，命中字符高亮。
+    fn fuzzy_match(name: &str, query: &str) -> Option<Vec<usize>> {
+        let name_lower = name.to_lowercase();
+        let query_lower = query.to_lowercase();
+        let mut positions = Vec::new();
+        let mut it = name_lower.char_indices();
+        for q in query_lower.chars() {
+            let found = loop {
+                match it.next() {
+                    Some((byte, ch)) if ch == q => break byte,
+                    Some(_) => continue,
+                    None => return None,
+                }
+            };
+            positions.push(found);
+        }
+        Some(positions)
+    }
+
+    /// 渲染筛选后的 tab 列表（按匹配跨度排序，越紧凑越靠前）。
+    fn render_quick_open_list(&self) {
+        let query = self.quick_open_input.value();
+        let query = query.trim();
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let score = if query.is_empty() {
+                Some(0)
+            } else {
+                Self::fuzzy_match(&tab.name, query).map(|positions| {
+                    positions
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(positions.first().copied().unwrap_or(0))
+                })
+            };
+            if let Some(score) = score {
+                matched.push((score, index));
+            }
+        }
+        matched.sort_by_key(|(score, index)| (*score, *index));
+
+        self.quick_open_list.set_text_content(None);
+        if matched.is_empty() {
+            let empty = document().create_element("div").expect("创建元素失败");
+            empty.set_text_content(Some(&self.t("web_quick_open_empty")));
+            self.quick_open_list.append_child(&empty).ok();
+            return;
+        }
+        for (_, index) in matched {
+            let button = document().create_element("button").expect("创建元素失败");
+            button.set_attribute("type", "button").ok();
+            button
+                .set_attribute("data-quick-open-index", &index.to_string())
+                .ok();
+            button.set_text_content(Some(&self.tabs[index].name));
+            self.quick_open_list.append_child(&button).ok();
+        }
+    }
+
+    /// 打开筛选结果：索引是排序后的序号，映射回真实 tab。
+    fn open_quick_open_hit(&mut self, ordered_index: usize) {
+        let query = self.quick_open_input.value();
+        let query = query.trim();
+        let mut matched: Vec<usize> = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if query.is_empty() || Self::fuzzy_match(&tab.name, query).is_some() {
+                matched.push(index);
+            }
+        }
+        matched.sort_by_key(|index| {
+            let score = if query.is_empty() {
+                0
+            } else {
+                let positions =
+                    Self::fuzzy_match(&self.tabs[*index].name, query).unwrap_or_default();
+                positions
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(positions.first().copied().unwrap_or(0))
+            };
+            (score, *index)
+        });
+        let Some(&tab_index) = matched.get(ordered_index) else {
+            return;
+        };
+        self.hide_quick_open();
+        self.activate_tab(tab_index, true);
     }
 
     // ---------- 查找 / 替换 ----------
@@ -1259,11 +1540,19 @@ impl WebApp {
         } else {
             markdown.lines().count()
         };
-        let chars = markdown.chars().count();
+        // 字数/字符数/阅读时长与桌面端共用 text_stats 口径，避免两端显示不一致。
+        let chars = crate::text_stats::char_count(markdown);
+        let words = crate::text_stats::word_count(markdown);
+        let minutes = crate::text_stats::reading_minutes(words);
         self.lines
             .set_text_content(Some(&format!("{lines} {}", self.t("web_lines"))));
         self.chars
             .set_text_content(Some(&format!("{chars} {}", self.t("web_chars"))));
+        self.words
+            .set_text_content(Some(&format!("{words} {}", self.t("web_words"))));
+        self.reading.set_text_content(Some(
+            &self.t_args("web_reading_time", &[("minutes", &minutes.to_string())]),
+        ));
         let name = self
             .tabs
             .get(self.active_tab)
@@ -1299,6 +1588,9 @@ impl WebApp {
 
     fn on_editor_input(&mut self) {
         self.commit_tab();
+        if self.typewriter_mode {
+            self.center_caret_in_view();
+        }
     }
 
     fn on_source_input(&mut self) {
@@ -2806,6 +3098,9 @@ const SHELL: &str = r#"
       <button data-action="insert-image" class="format" data-i18n-title="web_insert_image" title="Image">▧</button>
     </div>
     <div class="group right">
+      <button data-action="focus" data-i18n="web_focus" title="Ctrl+Shift+F"></button>
+      <button data-action="typewriter" data-i18n="web_typewriter" title="Ctrl+Shift+Y"></button>
+      <button data-action="quick-open" data-i18n="web_quick_open" title="Ctrl+P"></button>
       <button data-action="find" title="Ctrl+F">⌕</button>
       <button data-action="outline" data-i18n="web_outline"></button>
       <button data-action="drafts" data-i18n="web_drafts"></button>
@@ -2820,6 +3115,7 @@ const SHELL: &str = r#"
     <button type="button" data-copy-platform="generic" data-i18n="web_copy_rich_generic">通用（掘金 / CSDN）</button>
     <button type="button" data-copy-platform="wechat" data-i18n="web_copy_rich_wechat">微信公众号</button>
     <button type="button" data-copy-platform="zhihu" data-i18n="web_copy_rich_zhihu">知乎</button>
+    <button type="button" data-copy-platform="toutiao" data-i18n="web_copy_rich_toutiao">今日头条</button>
   </div>
   <div id="theme-popup" class="theme-popup" hidden>
     <button type="button" data-theme-value="light" data-i18n="web_theme_light">浅色</button>
@@ -2867,6 +3163,8 @@ const SHELL: &str = r#"
     <span id="status" data-i18n="web_status_ready"></span>
     <span id="lines"></span>
     <span id="chars"></span>
+    <span id="words"></span>
+    <span id="reading"></span>
     <span id="file-name"></span>
   </footer>
   <div class="context-menu" id="context-menu" hidden>
@@ -2927,6 +3225,16 @@ const SHELL: &str = r#"
       <div class="dialog-actions">
         <button data-table-action="confirm" data-i18n="web_table_confirm"></button>
         <button data-table-action="cancel" data-i18n="web_cancel"></button>
+      </div>
+    </div>
+  </div>
+  <div class="dialog-backdrop" id="quick-open-backdrop" hidden>
+    <div class="dialog quick-open-dialog">
+      <div class="dialog-title" data-i18n="web_quick_open_title"></div>
+      <input id="quick-open-input" type="text" data-i18n-title="web_quick_open_hint" autocomplete="off" spellcheck="false" />
+      <div class="quick-open-list" id="quick-open-list"></div>
+      <div class="dialog-actions">
+        <button data-quick-open="close" data-i18n="web_cancel"></button>
       </div>
     </div>
   </div>
@@ -3393,6 +3701,38 @@ fn load_theme() -> Option<String> {
 fn save_theme(theme: &str) {
     if let Some(Some(storage)) = web_sys::window().and_then(|w| w.local_storage().ok()) {
         let _ = storage.set_item(THEME_KEY, theme);
+    }
+}
+
+/// 读取专注模式偏好（默认关闭）。
+fn load_focus_mode() -> bool {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+        .and_then(|storage| storage.get_item(FOCUS_KEY).ok().flatten())
+        .as_deref()
+        == Some("1")
+}
+
+fn save_focus_mode(enabled: bool) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|w| w.local_storage().ok()) {
+        let _ = storage.set_item(FOCUS_KEY, if enabled { "1" } else { "0" });
+    }
+}
+
+/// 读取打字机模式偏好（默认关闭）。
+fn load_typewriter_mode() -> bool {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+        .and_then(|storage| storage.get_item(TYPEWRITER_KEY).ok().flatten())
+        .as_deref()
+        == Some("1")
+}
+
+fn save_typewriter_mode(enabled: bool) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|w| w.local_storage().ok()) {
+        let _ = storage.set_item(TYPEWRITER_KEY, if enabled { "1" } else { "0" });
     }
 }
 

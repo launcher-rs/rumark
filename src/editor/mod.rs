@@ -130,6 +130,10 @@ pub struct Editor {
     table_cells: HashMap<EntityId, CellBinding>,
     /// 编辑器当前呈现的视图。
     pub(crate) view_mode: ViewMode,
+    /// 专注模式：隐藏标题栏、工作区、大纲与状态栏，只留正文。
+    pub(crate) focus_mode: bool,
+    /// 打字机模式：输入时把光标行保持在视口中央。
+    pub(crate) typewriter_mode: bool,
     /// 有 [`Window`] 可用时在渲染阶段应用的延迟焦点目标。
     pending_focus: Option<EntityId>,
     active_entity_id: Option<EntityId>,
@@ -484,6 +488,8 @@ impl Editor {
             document,
             table_cells: HashMap::new(),
             view_mode: ViewMode::Rendered,
+            focus_mode: false,
+            typewriter_mode: false,
             pending_focus: None,
             active_entity_id: None,
             pending_scroll_active_block_into_view: true,

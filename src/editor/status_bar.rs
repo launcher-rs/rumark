@@ -1,7 +1,7 @@
 //! 底部状态栏条目组装：把偏好与实时状态转为框架状态栏的左右条目。
 //!
 //! 框架 `StatusBar` 为纯值驱动（每帧直接收条目，无实体同步），
-//! 本模块只负责按偏好组装条目。字数统计（含单测）保留在此。
+//! 本模块只负责按偏好组装条目。字数统计口径见 crate::text_stats（两端共用）。
 
 use std::path::Path;
 
@@ -11,6 +11,7 @@ use rgpui::*;
 use super::Editor;
 use crate::config::preferences::StatusBarPreferences;
 use crate::i18n::I18nSnapshot;
+use crate::text_stats::{char_count, word_count};
 
 /// 状态栏条带高度（与框架 `StatusBar` 的固定高度一致）。
 const STATUS_BAR_HEIGHT: f32 = 28.0;
@@ -131,12 +132,25 @@ impl Editor {
 
             if prefs.show_word_count {
                 let suffix = i18n.t("status_word_count_suffix", &[]);
-                let label = match stats.selection_words {
+                let mut label = match stats.selection_words {
                     Some(selection_count) => {
                         format!("{selection_count} / {} {suffix}", stats.total_words)
                     }
                     None => format!("{} {suffix}", stats.total_words),
                 };
+                // 字符数与阅读时长：字数口径内已缓存，空闲帧不额外全文扫描。
+                label.push_str(&format!(
+                    " · {} {} · {}",
+                    stats.total_chars,
+                    i18n.t("status_char_count_suffix", &[]),
+                    i18n.t(
+                        "status_reading_time",
+                        &[(
+                            "minutes",
+                            &crate::text_stats::reading_minutes(stats.total_words).to_string()
+                        )]
+                    ),
+                ));
                 right_items.push(StatusBarItem::new(label).id("word-count").muted(true));
             }
         }
@@ -208,10 +222,12 @@ impl Editor {
             }
 
             // 首帧尚无精确状态时，直接用载入文本统计字数，避免触发整篇来源映射。
+            let text = &self.last_stable_source_text;
             return StatusStats {
                 fingerprint: 0,
                 view_mode: self.view_mode,
-                total_words: word_count(&self.last_stable_source_text),
+                total_words: word_count(text),
+                total_chars: char_count(text),
                 cursor_offset: 0,
                 cursor_position: (1, 1),
                 selection_key: 0,
@@ -246,6 +262,7 @@ impl Editor {
                 fingerprint,
                 view_mode: self.view_mode,
                 total_words: word_count(text),
+                total_chars: char_count(text),
                 cursor_offset: caret_offset,
                 cursor_position: cursor_position_in(text, caret_offset),
                 selection_key,
@@ -301,6 +318,8 @@ pub(super) struct StatusStats {
     fingerprint: u64,
     view_mode: super::ViewMode,
     pub(super) total_words: usize,
+    /// 非空白字符数，与字数同帧计算，供状态栏显示字符数与阅读时长。
+    pub(super) total_chars: usize,
     cursor_offset: usize,
     pub(super) cursor_position: (usize, usize),
     selection_key: u64,
@@ -350,61 +369,10 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     index
 }
 
-/// 统计中拉混排文本的字数。
-///
-/// 每个中日韩字符计一词，拉丁词按空白切分。
-pub fn word_count(text: &str) -> usize {
-    let mut count = 0;
-    let mut in_latin_word = false;
-
-    for ch in text.chars() {
-        if is_cjk_char(ch) {
-            if in_latin_word {
-                count += 1;
-                in_latin_word = false;
-            }
-            count += 1;
-        } else if ch.is_whitespace() {
-            if in_latin_word {
-                count += 1;
-                in_latin_word = false;
-            }
-        } else {
-            in_latin_word = true;
-        }
-    }
-    if in_latin_word {
-        count += 1;
-    }
-    count
-}
-
-/// 判断字符是否为中日韩字符。
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        // 中日韩统一表意文字
-        0x4E00..=0x9FFF
-        // 中日韩统一表意文字扩展区 A
-        | 0x3400..=0x4DBF
-        // 中日韩统一表意文字扩展区 B
-        | 0x20000..=0x2A6DF
-        // 中日韩兼容表意文字
-        | 0xF900..=0xFAFF
-        // 中日韩部首补充／康熙部首
-        | 0x2E80..=0x2EFF
-        | 0x2F00..=0x2FDF
-        // 平假名／片假名（日文）
-        | 0x3040..=0x309F
-        | 0x30A0..=0x30FF
-        // 谚文音节（韩文）
-        | 0xAC00..=0xD7AF
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{floor_char_boundary, take_total_word_count_runs, word_count};
+    use super::{floor_char_boundary, take_total_word_count_runs};
+    use crate::text_stats::word_count;
     use rgpui::{AppContext, TestAppContext};
 
     use super::super::{CrossBlockSelection, CrossBlockSelectionEndpoint, Editor};
@@ -484,6 +452,10 @@ mod tests {
         editor.update(&mut cx, |editor, cx| {
             let before = editor.status_stats(cx);
             assert_eq!(before.total_words, 2);
+            assert_eq!(
+                before.total_chars, 9,
+                "alpha(5) + beta(4) 去空白后共 9 字符"
+            );
             assert_eq!(before.selection_words, None);
 
             let first = editor.document.visible_blocks()[0].entity.clone();
@@ -494,6 +466,10 @@ mod tests {
             });
             let after = editor.status_stats(cx);
             assert_eq!(after.total_words, 3, "输入后字数统计应更新");
+            assert_eq!(
+                after.total_chars, 16,
+                "changed gamma(12) + beta(4) 共 16 字符"
+            );
         });
         cx.quit();
     }

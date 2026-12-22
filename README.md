@@ -65,6 +65,8 @@ Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/ruma
 - **双编辑模式**：渲染态所见即所得编辑 + Markdown 源码编辑。
 - **工作区与大纲**：侧栏文件树、跨文件搜索与结果定位、文档大纲跳转。
 - **查找替换**：支持区分大小写、全词匹配与逐个 / 全部替换。
+- **专注模式 / 打字机模式**：`Ctrl+Shift+F` 隐藏外围 UI 只留正文、`Ctrl+Shift+Y` 让光标行保持在视口中央；`Esc` 退出专注模式。
+- **快速打开**：`Ctrl+P` 打开工作区搜索，可按文件名或内容定位文档（Web 端按文件名模糊筛选已打开的文档）。
 - **主题与语言包**：内置 `rumark` / `rumark-light` 两套默认主题，并打包 rgpui 提供的 37 套精选主题（Catppuccin、Gruvbox、Tokyo Night、Solarized 等），可直接在「主题」菜单与偏好设置中切换；也支持导入自定义主题 / 语言配置（`.json` / `.jsonc`），缺失字段回退到默认主题与内置中英文文案。
 - **导出与分享**：导出单文件 HTML / PDF / Word，或把 HTML、Markdown 直接复制到剪贴板。
 - **Windows 集成**：右键菜单与文件关联登记、内嵌应用图标、单文件便携可执行文件。
@@ -81,6 +83,7 @@ Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/ruma
 - 浏览器原生 DOM 所见即所得编辑器（不依赖 `rgpui` canvas），支持块级 Markdown 双向映射。
 - 多文档 tab、浏览器本地草稿、源码 / 预览分栏与同步滚动、标题大纲跳转。
 - 四套内置主题（浅色 / 深色 / 米黄护眼 / 午夜蓝）通过工具栏「主题」弹出菜单选择，当前项带勾选标记，选择保存在浏览器本地。
+- 专注模式 / 打字机模式 / 快速打开：工具栏按钮或 `Ctrl+Shift+F` / `Ctrl+Shift+Y` / `Ctrl+P`，状态保存在浏览器本地；状态栏显示行数、字符数、字数与阅读时长。
 - 查找替换、表格插入与增删行列、本地图片以 `data:` URI 内嵌。
 - Mermaid 图表：复用团队自有的纯 Rust `mermaid-renderer`，作为独立 wasm chunk 按需加载；预览与可折叠源码分离，源码仍是 Markdown 唯一数据源。
 - 首屏加载画面：wasm 下载 / 编译期间显示明确的加载进度与慢网提示，避免手机弱网下误以为白屏或崩溃。
@@ -111,12 +114,13 @@ Windows 构建会内嵌多尺寸应用图标，无需在 EXE 旁额外放置图�
 - **导出 → PDF / Word（DOCX）**：纯 Rust 渲染后另存；PDF 缺中文字体时会弹窗提示。
 - **导出 → 复制 HTML**：不落盘，把同一份单文件 HTML 放进剪贴板，便于发博客或邮件。
 - **导出 → 复制 Markdown**：复制当前文档全文（渲染模式按规范序列化，源码模式复制原始文本）。
-- **导出 → 复制为平台富文本**：把全文排版成带**内联样式**的 HTML 片段写入剪贴板（同时提供 Markdown 纯文本降级），粘贴到平台编辑器无需再调整样式。三个目标：
+- **导出 → 复制为平台富文本**：把全文排版成带**内联样式**的 HTML 片段写入剪贴板（同时提供 Markdown 纯文本降级），粘贴到平台编辑器无需再调整样式。四个目标：
   - **通用**：掘金 / CSDN / 博客后台等兼容标准内联样式的编辑器。
   - **微信公众号**：代码块换行转 `<br>`、空格转 `&nbsp;`，列表项包 `<section>`、嵌套列表扁平化（避免微信多画项目符号），强制黑字防暗色模式。
   - **知乎**：公式转成知乎专有的 `data-eeimg` 图片（alt 保留源码）。
+  - **今日头条**：公式转成 SVG 图片（桌面端渲染，Web 端回退源码），避免头条编辑器不识别 LaTeX 公式。
 
-Web 端工具栏的「复制」按钮提供同样的三个平台选项。核心是 `src/export/rich_text.rs` 的纯 Rust 排版管线，桌面与 Web 共用；样式在渲染时写到每个标签上，不生成 `<style>` 样式表或 class，因为公众号 / 知乎编辑器会剥掉它们。
+Web 端工具栏的「复制」按钮提供同样的四个平台选项。核心是 `src/export/rich_text.rs` 的纯 Rust 排版管线，桌面与 Web 共用；样式在渲染时写到每个标签上，不生成 `<style>` 样式表或 class，因为公众号 / 知乎编辑器会剥掉它们。
 
 导出产物里的原始 HTML 会经过安全清洗：脚本标签、事件属性（`on*`）与 `javascript:` 一类危险协议会被剔除或转义为文本。
 
@@ -136,6 +140,9 @@ cargo test -p rumark
 - 本仓是单 crate；根 `Cargo.toml` 中的显式 `[workspace]` 仅用于固定 `resolver = "3"`，没有 workspace 成员。Mermaid 渲染库已拆分为独立仓 [launcher-rs/mermaid-renderer](https://github.com/launcher-rs/mermaid-renderer)，以 crates.io 版本依赖引入，其回归测试在该仓用 `cargo test` 单独运行。
 
 ## 参考
+
+- [`docs/ROADMAP.md`](./docs/ROADMAP.md)：功能路线图（现状对照与后续优先级）。
+- [`docs/TODO.md`](./docs/TODO.md)：开发进度与验收交接单。
 
 块式编辑交互与界面设计参考了：
 

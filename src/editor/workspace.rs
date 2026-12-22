@@ -69,6 +69,8 @@ pub(super) struct WorkspaceSearchHit {
     /// 匹配在 `preview` 中的字符位置（不是字节位置，便于按字符切片）。
     pub(super) match_start: usize,
     pub(super) match_len: usize,
+    /// 文件名命中（快速打开）：预览即文件名，行号无意义。
+    pub(super) is_filename: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,6 +162,27 @@ fn search_workspace(
         if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_markdown_file(path) {
             continue;
         }
+        // 文件名命中：让 Ctrl+P 快速打开能按文件名定位，行号记为 1。
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !name.is_empty()
+            && let Some(range) =
+                Editor::compute_find_matches(&name, query, options.match_case, options.whole_word)
+                    .into_iter()
+                    .next()
+        {
+            on_hit(WorkspaceSearchHit {
+                path: path.to_path_buf(),
+                line: 1,
+                preview: name.to_string(),
+                match_start: name[..range.start].chars().count(),
+                match_len: name[range.start..range.end].chars().count(),
+                is_filename: true,
+            });
+            count += 1;
+            if count >= WORKSPACE_SEARCH_MAX_HITS {
+                return Ok(WorkspaceSearchOutcome { truncated: true });
+            }
+        }
         let Ok(text) = crate::editor::read_markdown_file(path) else {
             continue;
         };
@@ -183,6 +206,7 @@ fn search_workspace(
                 preview: chars[start..end].iter().collect(),
                 match_start: match_char - start,
                 match_len,
+                is_filename: false,
             });
             count += 1;
             if count >= WORKSPACE_SEARCH_MAX_HITS {
@@ -609,6 +633,22 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.toggle_workspace_drawer(window, cx);
+    }
+
+    /// 响应快速打开动作（Ctrl+P）：打开工作区侧栏并聚焦搜索框。
+    /// 工作区搜索同时匹配文件内容与文件名，输入文件名即可快速定位并打开。
+    pub(crate) fn on_quick_open(
+        &mut self,
+        _: &crate::components::QuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.is_open {
+            self.set_side_panels(true, self.workspace.outline_panel_open);
+            self.sync_workspace_models(cx);
+        }
+        self.open_workspace_search(window, cx);
+        window.activate_window();
     }
 
     /// 文档路径变化后同步工作区模型（打开时即时同步）。
@@ -1125,7 +1165,11 @@ impl Editor {
                                         .flex_shrink_0()
                                         .text_size(px(11.0))
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("L{}", hit.line)),
+                                        .child(if hit.is_filename {
+                                            i18n.t("workspace_search_filename", &[])
+                                        } else {
+                                            format!("L{}", hit.line)
+                                        }),
                                 ),
                         )
                         .child(
@@ -2413,6 +2457,28 @@ mod tests {
         });
         let _ = fs::remove_dir_all(&root);
         cx.quit();
+    }
+
+    #[test]
+    fn workspace_search_matches_file_names_for_quick_open() {
+        let root =
+            std::env::temp_dir().join(format!("rumark-quick-open-test-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create search root");
+        fs::write(root.join("notes.md"), "no keyword in body").expect("write markdown");
+        fs::write(root.join("roadmap.md"), "unrelated").expect("write markdown");
+
+        let mut hits = Vec::new();
+        search_workspace(&root, "roadmap", WorkspaceSearchOptions::default(), |hit| {
+            hits.push(hit)
+        })
+        .expect("search workspace");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.is_filename && hit.path.ends_with("roadmap.md")),
+            "按文件名应命中 roadmap.md"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

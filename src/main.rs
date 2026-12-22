@@ -59,6 +59,8 @@ mod i18n;
 mod net;
 #[cfg(not(target_family = "wasm"))]
 mod text_offsets;
+/// 文本统计（字数/字符数/阅读时长），桌面状态栏与 Web 编辑器共用。
+mod text_stats;
 #[cfg(not(target_family = "wasm"))]
 mod theme;
 #[cfg(not(target_family = "wasm"))]

@@ -10,10 +10,10 @@ use rgpui::*;
 use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
-    CopyMarkdown, CopyRichGeneric, CopyRichWechat, CopyRichZhihu, ExportDocx, ExportHtml,
-    ExportPdf, InstallCliTool, NewDocument, NewWindow, NoRecentFiles, OpenFile, OpenPreferences,
-    OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme,
-    ShowAbout, ToggleWorkspace, UninstallCliTool,
+    CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
+    ExportHtml, ExportPdf, InstallCliTool, NewDocument, NewWindow, NoRecentFiles, OpenFile,
+    OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage,
+    SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -944,6 +944,10 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, _window, cx| {
             editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Zhihu, cx)
         });
+    } else if action.as_any().is::<CopyRichToutiao>() {
+        with_active_editor(cx, |editor, _window, cx| {
+            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Toutiao, cx)
+        });
     } else if action.as_any().is::<ExportPdf>() {
         #[cfg(feature = "export-pdf")]
         with_active_editor(cx, |editor, window, cx| {
@@ -1148,6 +1152,10 @@ fn build_menus(
                                         i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
                                         CopyRichZhihu,
                                     ),
+                                    MenuItem::action(
+                                        i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
+                                        CopyRichToutiao,
+                                    ),
                                 ],
                             }),
                         ],
@@ -1208,6 +1216,10 @@ fn build_menus(
                                 MenuItem::action(
                                     i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
                                     CopyRichZhihu,
+                                ),
+                                MenuItem::action(
+                                    i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
+                                    CopyRichToutiao,
                                 ),
                             ],
                         }),
@@ -1527,6 +1539,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &CopyRichZhihu, cx| {
         dispatch_menu_action(&CopyRichZhihu, cx);
+    });
+    cx.on_action(|_: &CopyRichToutiao, cx| {
+        dispatch_menu_action(&CopyRichToutiao, cx);
     });
     cx.on_action(|action: &SelectTheme, cx| {
         dispatch_menu_action(action, cx);

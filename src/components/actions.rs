@@ -70,6 +70,9 @@ actions!(
         DismissTransientUi,
         ToggleViewMode,
         ToggleWorkspace,
+        ToggleFocusMode,
+        ToggleTypewriterMode,
+        QuickOpen,
         InsertLink,
         InsertImage,
         InsertTable,
@@ -97,6 +100,7 @@ actions!(
         CopyRichGeneric,
         CopyRichWechat,
         CopyRichZhihu,
+        CopyRichToutiao,
         FindInDocument,
         TableInsertRowAbove,
         TableInsertRowBelow,
@@ -207,6 +211,9 @@ pub(crate) enum ShortcutCommand {
     DismissTransientUi,
     ToggleViewMode,
     ToggleWorkspace,
+    ToggleFocusMode,
+    ToggleTypewriterMode,
+    QuickOpen,
     InsertLink,
     InsertImage,
     InsertTable,
@@ -622,6 +629,27 @@ const KEY_BINDINGS: &[ShortcutDefinition] = &[
         id: "toggle_workspace",
         category: ShortcutCategory::Navigation,
         default_keys: &["ctrl-w"],
+        context: None,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::ToggleFocusMode,
+        id: "toggle_focus_mode",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-f"],
+        context: None,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::ToggleTypewriterMode,
+        id: "toggle_typewriter_mode",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-y"],
+        context: None,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::QuickOpen,
+        id: "quick_open",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-p"],
         context: None,
     },
     ShortcutDefinition {
@@ -1076,6 +1104,11 @@ fn key_binding_for(
         ShortcutCommand::DismissTransientUi => KeyBinding::new(key, DismissTransientUi, context),
         ShortcutCommand::ToggleViewMode => KeyBinding::new(key, ToggleViewMode, context),
         ShortcutCommand::ToggleWorkspace => KeyBinding::new(key, ToggleWorkspace, context),
+        ShortcutCommand::ToggleFocusMode => KeyBinding::new(key, ToggleFocusMode, context),
+        ShortcutCommand::ToggleTypewriterMode => {
+            KeyBinding::new(key, ToggleTypewriterMode, context)
+        }
+        ShortcutCommand::QuickOpen => KeyBinding::new(key, QuickOpen, context),
         ShortcutCommand::InsertLink => KeyBinding::new(key, InsertLink, context),
         ShortcutCommand::InsertImage => KeyBinding::new(key, InsertImage, context),
         ShortcutCommand::InsertTable => KeyBinding::new(key, InsertTable, context),
@@ -1197,6 +1230,22 @@ mod tests {
         assert_eq!(
             resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::ToggleWorkspace),
             vec!["ctrl-w".to_string()]
+        );
+    }
+
+    #[test]
+    fn writing_mode_shortcuts_have_expected_defaults() {
+        assert_eq!(
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::ToggleFocusMode),
+            vec!["ctrl-shift-f".to_string()]
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::ToggleTypewriterMode),
+            vec!["ctrl-shift-y".to_string()]
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::QuickOpen),
+            vec!["ctrl-p".to_string()]
         );
     }
 

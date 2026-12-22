@@ -392,6 +392,37 @@ impl Editor {
         self.toggle_view_mode(cx);
     }
 
+    /// 切换专注模式（隐藏标题栏 / 工作区 / 大纲 / 状态栏，只留正文）。
+    pub(crate) fn on_toggle_focus_mode(
+        &mut self,
+        _: &crate::components::ToggleFocusMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_block_pointer_selection_sessions(cx);
+        self.focus_mode = !self.focus_mode;
+        // 进入专注模式时收起工作区与大纲，退出后恢复由用户自行决定。
+        if self.focus_mode {
+            self.workspace.is_open = false;
+            self.workspace.outline_panel_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 切换打字机模式：输入时把光标行保持在视口中央。
+    pub(crate) fn on_toggle_typewriter_mode(
+        &mut self,
+        _: &crate::components::ToggleTypewriterMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.typewriter_mode = !self.typewriter_mode;
+        if self.typewriter_mode {
+            self.request_active_block_scroll_into_view(cx);
+        }
+        cx.notify();
+    }
+
     /// 响应撤销动作。
     pub(crate) fn on_undo(
         &mut self,

@@ -446,7 +446,17 @@ impl Editor {
         let mut offset = self.scroll_handle.offset();
         let mut changed = false;
 
-        if active_bounds.top() < top_limit {
+        if self.typewriter_mode {
+            // 打字机模式：把光标行钉在视口纵向中央，输入长文时视线不必上下追。
+            let caret_center = (active_bounds.top() + active_bounds.bottom()) / 2.0;
+            let viewport_center = viewport.top() + viewport.size.height / 2.0;
+            let delta = viewport_center - caret_center;
+            // 只在偏移确实变化时才写回，避免每帧微小抖动触发重绘。
+            if delta.abs() > px(1.0) {
+                offset.y += delta;
+                changed = true;
+            }
+        } else if active_bounds.top() < top_limit {
             offset.y += top_limit - active_bounds.top();
             changed = true;
         } else if active_bounds.bottom() > bottom_limit {
@@ -1791,6 +1801,9 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_toggle_view_mode_action))
             .on_action(cx.listener(Self::on_toggle_workspace_action))
+            .on_action(cx.listener(Self::on_toggle_focus_mode))
+            .on_action(cx.listener(Self::on_toggle_typewriter_mode))
+            .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_page_up))
             .on_action(cx.listener(Self::on_page_down))
             .on_action(cx.listener(Self::on_jump_to_top))
@@ -1849,7 +1862,7 @@ impl Render for Editor {
         #[cfg(target_os = "android")]
         let base = base.child(self.render_mobile_top_bar(&theme, &i18n, window, cx));
         #[cfg(not(target_os = "android"))]
-        let base = {
+        let base = if !self.focus_mode {
             // 标题栏菜单只在非 macOS 绘制（与原生菜单二选一）。
             let menus = supports_in_window_menu()
                 .then(|| cx.get_menus())
@@ -1903,6 +1916,9 @@ impl Render for Editor {
                 titlebar.pl(px(0.0))
             };
             base.child(titlebar.child(titlebar_content))
+        } else {
+            // 专注模式下不绘制标题栏；用 Ctrl+Shift+F 或 Esc 退出。
+            base
         };
         let workspace_width =
             self.workspace_effective_panel_width(f32::from(window.viewport_size().width));
@@ -1986,7 +2002,7 @@ impl Render for Editor {
         );
         #[cfg(target_os = "android")]
         let base = base.child(self.render_mobile_bottom_toolbar(&theme, &i18n, window, cx));
-        let base = if self.status_bar_enabled(cx) {
+        let base = if !self.focus_mode && self.status_bar_enabled(cx) {
             let bar = self.status_bar_element(&i18n, cx);
             // Android 底部导航栏安全区：让出高度并铺同色底，状态栏不被手势条遮住。
             #[cfg(target_os = "android")]

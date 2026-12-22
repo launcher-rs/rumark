@@ -366,6 +366,19 @@
         display: none;
       }
 
+      /* 专注模式：隐藏工具栏、标签栏、大纲与状态栏，正文铺满视口。 */
+      .app[data-focus="true"] .toolbar,
+      .app[data-focus="true"] .statusbar,
+      .app[data-focus="true"] .tabs,
+      .app[data-focus="true"] .outline-pane {
+        display: none;
+      }
+
+      .app[data-focus="true"] .workspace {
+        top: 0;
+        bottom: 0;
+      }
+
       .outline-title {
         flex: none;
         padding: 10px 14px;
@@ -656,6 +669,51 @@
       }
 
       .draft-panel[hidden],
+
+      /* 快速打开面板：居中的窄对话框，输入即模糊筛选已打开的文档。 */
+      .quick-open-dialog {
+        width: min(520px, calc(100vw - 32px));
+      }
+
+      .quick-open-dialog > input {
+        width: 100%;
+        margin: 8px 0;
+        padding: 8px 10px;
+        box-sizing: border-box;
+        font-size: 16px;
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+      }
+
+      .quick-open-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        max-height: 320px;
+        overflow-y: auto;
+      }
+
+      .quick-open-list button {
+        text-align: left;
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--fg);
+        cursor: pointer;
+      }
+
+      .quick-open-list button:hover {
+        background: var(--panel);
+      }
+
+      .quick-open-empty {
+        padding: 12px 10px;
+        color: var(--muted);
+        font-size: 13px;
+      }
       .dialog-backdrop[hidden] {
         display: none;
       }

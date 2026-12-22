@@ -7,13 +7,16 @@
 //!
 //! 平台差异集中在 [`RichPlatform`]：通用输出标准内联样式；公众号额外处理
 //! 代码块空白、列表 section 包裹与嵌套列表扁平化（否则微信会多加项目符号）；
-//! 知乎把公式转成 `data-eeimg` 图片。图片沿用现有 data URI 内嵌，Mermaid
-//! 在启用 `mermaid-render` 时转 SVG 图片，否则回退等宽源码。
+//! 知乎把公式转成 `data-eeimg` 图片；今日头条把公式转成 SVG 图片（头条服务端
+//! 渲染不认公式源码，只接受图片，与文颜 toutiao 平台一致）。图片沿用现有 data
+//! URI 内嵌，Mermaid 在启用 `mermaid-render` 时转 SVG 图片，否则回退等宽源码。
 
 use std::path::Path;
 
 #[cfg(not(target_family = "wasm"))]
 use base64::Engine as _;
+#[cfg(not(target_family = "wasm"))]
+use rgpui::rgba;
 
 use super::{Align, Block, Inline, ListItem, parse_blocks};
 
@@ -49,6 +52,8 @@ pub(crate) enum RichPlatform {
     Wechat,
     /// 知乎：公式使用知乎专有的 `data-eeimg` 图片格式。
     Zhihu,
+    /// 今日头条：公式渲染为 SVG 图片（头条服务端渲染不认公式源码）。
+    Toutiao,
 }
 
 impl RichPlatform {
@@ -59,6 +64,7 @@ impl RichPlatform {
             Self::Generic => "generic",
             Self::Wechat => "wechat",
             Self::Zhihu => "zhihu",
+            Self::Toutiao => "toutiao",
         }
     }
 
@@ -68,6 +74,7 @@ impl RichPlatform {
         match value {
             "wechat" => Self::Wechat,
             "zhihu" => Self::Zhihu,
+            "toutiao" => Self::Toutiao,
             _ => Self::Generic,
         }
     }
@@ -104,6 +111,8 @@ const FOOTNOTE: &str = "font-size:12px;color:#57606a;vertical-align:super;";
 const MATH_FALLBACK: &str = "font-family:Consolas,Monaco,monospace;font-size:14px;\
      background-color:#f6f8fa;padding:2px 5px;border-radius:3px;";
 const ZHIHU_MATH: &str = "margin:0 auto;width:auto;max-width:100%;display:block;";
+/// 头条公式图片：行内垂直居中，跟随文字行高。
+const TOUTIAO_MATH: &str = "vertical-align:middle;max-width:100%;height:auto;";
 
 /// 把 Markdown 渲染为可直接写入剪贴板 `text/html` 的片段。
 ///
@@ -265,17 +274,37 @@ impl RenderCtx<'_> {
     }
 
     fn render_math(&mut self, code: &str) {
-        if self.platform == RichPlatform::Zhihu {
-            // 知乎编辑器只认 data-eeimg 图片，alt 里保留公式源码供二次编辑。
-            self.out.push_str(&format!(
-                "<img data-eeimg=\"true\" alt=\"{}\" style=\"{ZHIHU_MATH}\">",
-                escape_html_text(code)
-            ));
-        } else {
-            self.out.push_str(&format!(
-                "<code style=\"{MATH_FALLBACK}\">{}</code>",
-                escape_html_text(code)
-            ));
+        match self.platform {
+            RichPlatform::Zhihu => {
+                // 知乎编辑器只认 data-eeimg 图片，alt 里保留公式源码供二次编辑。
+                self.out.push_str(&format!(
+                    "<img data-eeimg=\"true\" alt=\"{}\" style=\"{ZHIHU_MATH}\">",
+                    escape_html_text(code)
+                ));
+            }
+            RichPlatform::Toutiao => {
+                // 头条服务端渲染不认公式源码，必须转成 SVG 图片；alt 保留源码。
+                // Web 端不链接 ratex 排版栈，回退为等宽源码，保证内容不丢。
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(uri) = toutiao_math_data_uri(code) {
+                    self.out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\" style=\"{TOUTIAO_MATH}\">",
+                        escape_html_text(&uri),
+                        escape_html_text(code)
+                    ));
+                    return;
+                }
+                self.out.push_str(&format!(
+                    "<code style=\"{MATH_FALLBACK}\">{}</code>",
+                    escape_html_text(code)
+                ));
+            }
+            _ => {
+                self.out.push_str(&format!(
+                    "<code style=\"{MATH_FALLBACK}\">{}</code>",
+                    escape_html_text(code)
+                ));
+            }
         }
     }
 
@@ -396,6 +425,23 @@ fn align_css(align: Align) -> &'static str {
     }
 }
 
+/// 把 LaTeX 公式渲染成头条可用的 SVG data URI 图片。
+///
+/// ratex 排版栈只在桌面端链接（Web 主 wasm 不携带），因此这里按目标分流；
+/// 渲染失败（公式语法错误）时返回 `None`，调用方回退为等宽源码，保证内容不丢。
+#[cfg(not(target_family = "wasm"))]
+fn toutiao_math_data_uri(code: &str) -> Option<String> {
+    use rgpui::Hsla;
+
+    let svg =
+        crate::components::latex::render_latex_to_svg(code, Hsla::from(rgba(0x24292fff)), 16.0)
+            .ok()?;
+    if !svg.contains("<svg") {
+        return None;
+    }
+    Some(super::mermaid::svg_data_uri(&svg))
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn mime_for_path(path: &Path) -> &'static str {
     match path
@@ -465,15 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn toutiao_math_renders_as_image_or_source_fallback() {
+        let html = render_rich_html("$x^2$", RichPlatform::Toutiao, None);
+        // 桌面端 ratex 可用时为 SVG 图片，Web 端回退等宽源码；两种都保留公式内容。
+        #[cfg(not(target_family = "wasm"))]
+        assert!(
+            html.contains("data:image/svg+xml"),
+            "桌面端头条公式应转 SVG 图片: {html}"
+        );
+        #[cfg(target_family = "wasm")]
+        assert!(html.contains("x^2"), "Web 端回退源码: {html}");
+        assert!(html.contains("x^2"), "alt 或源码应保留公式: {html}");
+    }
+
+    #[test]
     fn platform_roundtrip_is_stable() {
         for platform in [
             RichPlatform::Generic,
             RichPlatform::Wechat,
             RichPlatform::Zhihu,
+            RichPlatform::Toutiao,
         ] {
             assert_eq!(RichPlatform::parse(platform.as_str()), platform);
         }
         assert_eq!(RichPlatform::parse("unknown"), RichPlatform::Generic);
+        assert_eq!(RichPlatform::parse("toutiao"), RichPlatform::Toutiao);
     }
 
     #[test]
