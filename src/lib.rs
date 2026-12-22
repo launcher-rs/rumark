@@ -28,6 +28,7 @@ mod editor_layout;
 mod export;
 mod front_matter;
 mod i18n;
+mod image_upload;
 mod import;
 mod markdown_input;
 mod net;

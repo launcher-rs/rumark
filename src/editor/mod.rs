@@ -109,8 +109,10 @@ pub(crate) struct PendingLinkOpen {
 pub(crate) enum BusyOperation {
     /// 保存文档写盘。
     Saving,
-    /// 导出（HTML / PDF / DOCX）渲染与写盘。
+    /// 导出（HTML / PDF / DOCX / EPUB）渲染与写盘。
     Exporting,
+    /// 图片上传到图床。
+    Uploading,
 }
 
 /// 正在分批构建的大型文档；块实体在载入完成前不挂入可编辑树。

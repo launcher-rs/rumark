@@ -248,6 +248,24 @@ impl Default for PdfPreferences {
     }
 }
 
+/// 图床上传配置草稿：偏好窗口暂存、保存与上传读取共用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageUploadPreferences {
+    pub(crate) endpoint: String,
+    pub(crate) field: String,
+    pub(crate) token: String,
+}
+
+impl Default for ImageUploadPreferences {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            field: "file".to_string(),
+            token: String::new(),
+        }
+    }
+}
+
 /// 保存在应用配置目录下的用户偏好。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppPreferences {
@@ -280,6 +298,12 @@ pub(crate) struct AppPreferences {
     pub(crate) pdf_footer: String,
     /// 博客 / 静态站点发布目录（空串表示发布时询问）。
     pub(crate) publish_dir: String,
+    /// 图床上传端点（空串表示未配置）。
+    pub(crate) image_upload_endpoint: String,
+    /// 图床 multipart 字段名（默认 `file`）。
+    pub(crate) image_upload_field: String,
+    /// 图床 `Authorization` 头原文（可空）。
+    pub(crate) image_upload_token: String,
 }
 
 impl Default for AppPreferences {
@@ -306,6 +330,9 @@ impl Default for AppPreferences {
             pdf_header: String::new(),
             pdf_footer: String::new(),
             publish_dir: String::new(),
+            image_upload_endpoint: String::new(),
+            image_upload_field: "file".to_string(),
+            image_upload_token: String::new(),
         }
     }
 }
@@ -489,6 +516,14 @@ struct PreferencesFile {
     status_bar: StatusBarPreferencesFile,
     keybindings: BTreeMap<String, Vec<String>>,
     update: UpdatePreferencesFile,
+    image_upload: ImageUploadPreferencesFile,
+}
+
+#[derive(Serialize)]
+struct ImageUploadPreferencesFile {
+    endpoint: String,
+    field: String,
+    token: String,
 }
 
 #[derive(Serialize, Default)]
@@ -626,6 +661,11 @@ impl From<&AppPreferences> for PreferencesFile {
             update: UpdatePreferencesFile {
                 custom_mirrors: value.custom_mirrors.clone(),
                 use_mirrors: value.use_mirrors,
+            },
+            image_upload: ImageUploadPreferencesFile {
+                endpoint: value.image_upload_endpoint.clone(),
+                field: value.image_upload_field.clone(),
+                token: value.image_upload_token.clone(),
             },
         }
     }
@@ -966,6 +1006,24 @@ fn app_preferences_from_toml_value(
         .and_then(|update| update.get("use_mirrors"))
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
+    let image_upload_text = |key: &str| {
+        value
+            .get("image_upload")
+            .and_then(|upload| upload.get(key))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let image_upload_endpoint = image_upload_text("endpoint");
+    let image_upload_field = {
+        let field = image_upload_text("field");
+        if field.trim().is_empty() {
+            "file".to_string()
+        } else {
+            field
+        }
+    };
+    let image_upload_token = image_upload_text("token");
 
     AppPreferences {
         startup_open,
@@ -987,6 +1045,9 @@ fn app_preferences_from_toml_value(
         pdf_header,
         pdf_footer,
         publish_dir,
+        image_upload_endpoint,
+        image_upload_field,
+        image_upload_token,
     }
 }
 
@@ -1164,6 +1225,7 @@ pub(crate) fn save_preferences_from_window(
     layout: EditorLayoutPreferences,
     pdf: &PdfPreferences,
     publish_dir: &str,
+    image_upload: &ImageUploadPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1179,6 +1241,7 @@ pub(crate) fn save_preferences_from_window(
         layout,
         pdf,
         publish_dir,
+        image_upload,
         &dirs,
     )
 }
@@ -1198,6 +1261,7 @@ fn save_preferences_from_window_with_dirs(
     layout: EditorLayoutPreferences,
     pdf: &PdfPreferences,
     publish_dir: &str,
+    image_upload: &ImageUploadPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1223,6 +1287,16 @@ fn save_preferences_from_window_with_dirs(
     preferences.pdf_header = pdf.header.trim().to_string();
     preferences.pdf_footer = pdf.footer.trim().to_string();
     preferences.publish_dir = publish_dir.trim().to_string();
+    preferences.image_upload_endpoint = image_upload.endpoint.trim().to_string();
+    preferences.image_upload_field = {
+        let field = image_upload.field.trim();
+        if field.is_empty() {
+            "file".to_string()
+        } else {
+            field.to_string()
+        }
+    };
+    preferences.image_upload_token = image_upload.token.trim().to_string();
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1314,6 +1388,12 @@ pub(crate) struct PreferencesWindow {
     pdf_font_size_slider: Entity<SliderState>,
     pdf_header_input: Entity<InputState>,
     pdf_footer_input: Entity<InputState>,
+    /// 图床上传配置草稿与保存基线。
+    image_upload: ImageUploadPreferences,
+    saved_image_upload: ImageUploadPreferences,
+    upload_endpoint_input: Entity<InputState>,
+    upload_field_input: Entity<InputState>,
+    upload_token_input: Entity<InputState>,
     /// 博客发布目录草稿与保存基线。
     publish_dir: String,
     saved_publish_dir: String,
@@ -1444,6 +1524,41 @@ impl PreferencesWindow {
             },
         )
         .detach();
+        let image_upload = ImageUploadPreferences {
+            endpoint: preferences.image_upload_endpoint.clone(),
+            field: preferences.image_upload_field.clone(),
+            token: preferences.image_upload_token.clone(),
+        };
+        let upload_endpoint_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(image_upload.endpoint.as_str()));
+        let upload_field_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(image_upload.field.as_str()));
+        let upload_token_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(image_upload.token.as_str()));
+        cx.subscribe(
+            &upload_endpoint_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.image_upload.endpoint = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &upload_field_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.image_upload.field = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &upload_token_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.image_upload.token = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
@@ -1548,6 +1663,11 @@ impl PreferencesWindow {
             saved_publish_dir: publish_dir.clone(),
             publish_dir,
             publish_dir_input,
+            saved_image_upload: image_upload.clone(),
+            image_upload,
+            upload_endpoint_input,
+            upload_field_input,
+            upload_token_input,
         }
     }
 
@@ -1572,6 +1692,7 @@ impl PreferencesWindow {
             || (self.font_size - self.saved_font_size).abs() > 1e-4
             || self.pdf != self.saved_pdf
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
+            || self.image_upload != self.saved_image_upload
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1767,6 +1888,7 @@ impl PreferencesWindow {
             },
             &self.pdf,
             &self.publish_dir,
+            &self.image_upload,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1857,6 +1979,7 @@ impl PreferencesWindow {
         self.saved_font_size = layout.font_size;
         self.saved_pdf = self.pdf.clone();
         self.saved_publish_dir = self.publish_dir.clone();
+        self.saved_image_upload = self.image_upload.clone();
         cx.notify();
     }
 
@@ -2149,10 +2272,32 @@ impl PreferencesWindow {
                     });
                 }
             });
-        Self::settings_page(
-            "preferences-page-image",
-            Self::setting_row(&i18n.t("pref_image_insert_behavior", &[]), select, theme),
-        )
+        let page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(Self::setting_row(
+                &i18n.t("pref_image_insert_behavior", &[]),
+                select,
+                theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_image_upload_endpoint", &[]),
+                Input::new(&self.upload_endpoint_input),
+                theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_image_upload_field", &[]),
+                Input::new(&self.upload_field_input),
+                theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_image_upload_token", &[]),
+                Input::new(&self.upload_token_input),
+                theme,
+            ));
+        Self::settings_page("preferences-page-image", page)
     }
 
     /// 返回导出配色的显示文案。
@@ -3170,9 +3315,9 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
-        PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery, PreferencesRecovery,
-        StartupOpenPreference, StatusBarButton, StatusBarPreferences, content_checksum,
-        hotkey_keys_from_values, hotkey_values_from_keys,
+        ImageUploadPreferences, PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery,
+        PreferencesRecovery, StartupOpenPreference, StatusBarButton, StatusBarPreferences,
+        content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
@@ -3487,6 +3632,7 @@ mod tests {
             EditorLayoutPreferences::default(),
             &PdfPreferences::default(),
             "",
+            &ImageUploadPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3568,6 +3714,9 @@ mod tests {
             pdf_header: String::new(),
             pdf_footer: String::new(),
             publish_dir: String::new(),
+            image_upload_endpoint: String::new(),
+            image_upload_field: "file".to_string(),
+            image_upload_token: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3714,6 +3863,9 @@ mod tests {
             pdf_header: String::new(),
             pdf_footer: String::new(),
             publish_dir: String::new(),
+            image_upload_endpoint: String::new(),
+            image_upload_field: "file".to_string(),
+            image_upload_token: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -3740,6 +3892,7 @@ mod tests {
                 footer: "页脚文本".into(),
             },
             "",
+            &ImageUploadPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");
@@ -3807,6 +3960,7 @@ mod tests {
             EditorLayoutPreferences::default(),
             &PdfPreferences::default(),
             "",
+            &ImageUploadPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");

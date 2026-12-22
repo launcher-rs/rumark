@@ -141,7 +141,7 @@ sys-locale = "0.3"
 # 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
 # 其对 rgpui 的要求是 >=1.8.3,<2，与发布版 1.9.0 自动复用同一 crate，无需 patch。
 rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls", "multipart"] }
 
 # Web 端 DOM 所见即所得编辑器与 i18n 层的浏览器绑定，只在 wasm 目标启用。
 [target.'cfg(target_family = "wasm")'.dependencies]

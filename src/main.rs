@@ -65,6 +65,9 @@ mod front_matter;
 /// Web 端只用取词条相关 API，桌面专属的导入/切换接口在 wasm 下放行死代码警告。
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod i18n;
+/// 图片上传到图床（自定义 HTTP 端点）：依赖 reqwest，仅桌面 / Android。
+#[cfg(not(target_family = "wasm"))]
+mod image_upload;
 /// HTML 导入转 Markdown：桌面菜单、拖放与 Web 打开 / 拖入共用。
 mod import;
 /// 输入时的 Markdown 结构识别（有序列表前缀、管道表格行）：桌面与 Web 共用。

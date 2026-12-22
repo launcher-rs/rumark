@@ -370,6 +370,9 @@ impl Editor {
             }
         });
 
+        // 图床未配置时入口禁用：先给出能力位置，配置后即可用。
+        let upload_configured = data.is_local()
+            && crate::image_upload::ImageHostConfig::from_preferences().is_configured();
         let mut menu = menu
             .separator()
             .item(Self::image_item(
@@ -387,6 +390,14 @@ impl Editor {
                 editor,
                 data,
                 Self::on_image_extract_file,
+            ))
+            .item(Self::image_item(
+                strings.t("image_upload_host", &[]),
+                upload_configured,
+                false,
+                editor,
+                data,
+                Self::on_image_upload_to_host,
             ));
         // 内嵌图片点击不再展开源码，改由菜单显式进入源码编辑态。
         if data.is_embedded() {
@@ -661,6 +672,55 @@ impl Editor {
         });
         editor.focus_block(data.block.entity_id());
         cx.notify();
+    }
+
+    /// 把本地图片上传到配置的图床，并用返回的 URL 改写文档引用。
+    ///
+    /// 读盘与网络请求在后台线程完成；成功后复用缩放写回逻辑替换图片地址。
+    pub(super) fn on_image_upload_to_host(
+        editor: &mut Editor,
+        data: &ImageMenuData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        editor.close_context_menu(cx);
+        let Some(path) = data.local_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let config = crate::image_upload::ImageHostConfig::from_preferences();
+        if !config.is_configured() {
+            return;
+        }
+        let error_window = window.window_handle();
+        let executor = cx.background_executor().clone();
+        let data = data.clone();
+        editor.begin_busy(super::BusyOperation::Uploading, cx);
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { crate::image_upload::upload_image(&config, &path) })
+                .await;
+            let outcome = this.update(cx, |editor, cx| {
+                editor.end_busy(super::BusyOperation::Uploading, cx);
+                match result {
+                    Ok(url) => {
+                        let mut updated = data.clone();
+                        updated.src = url.clone();
+                        let markdown = if updated.from_html {
+                            updated.html_form(updated.zoom)
+                        } else {
+                            updated.markdown_with_target(&Editor::markdown_image_target(&url))
+                        };
+                        Self::rewrite_image_block(editor, &data, markdown, cx);
+                        None
+                    }
+                    Err(err) => Some(err.to_string()),
+                }
+            });
+            if let Ok(Some(detail)) = outcome {
+                show_image_action_error_in_window(error_window, detail, cx).await;
+            }
+        })
+        .detach();
     }
 
     /// 用新的图片文本替换块内容（HTML 串落到 HTML 块，否则为段落）。

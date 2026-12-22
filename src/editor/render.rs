@@ -1381,6 +1381,7 @@ impl Editor {
         let label = match operation {
             super::BusyOperation::Saving => i18n.t("status_saving", &[]),
             super::BusyOperation::Exporting => i18n.t("status_exporting", &[]),
+            super::BusyOperation::Uploading => i18n.t("status_uploading", &[]),
         };
         Some(
             div()
