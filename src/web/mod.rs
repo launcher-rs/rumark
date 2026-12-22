@@ -663,6 +663,15 @@ impl WebApp {
                 let Some(el) = event_element(&node) else {
                     return;
                 };
+                if let Some(tag) = el
+                    .closest("[data-tag]")
+                    .ok()
+                    .flatten()
+                    .and_then(|chip| chip.get_attribute("data-tag"))
+                {
+                    app.borrow_mut().open_quick_open_with(&format!("#{tag}"));
+                    return;
+                }
                 let Some(item) = el.closest("[data-outline-index]").ok().flatten() else {
                     return;
                 };
@@ -1477,12 +1486,38 @@ impl WebApp {
 
     /// 打开快速打开面板：列出当前 tab，按文件名模糊筛选。
     fn open_quick_open(&mut self) {
+        self.open_quick_open_with("");
+    }
+
+    /// 带初始查询词打开快速打开面板（标签点击传入 `#标签`）。
+    fn open_quick_open_with(&mut self, query: &str) {
         self.hide_context_menu();
         self.hide_draft_panel();
         self.quick_open.remove_attribute("hidden").ok();
-        self.quick_open_input.set_value("");
+        self.quick_open_input.set_value(query);
         self.render_quick_open_list();
         self.quick_open_input.focus().ok();
+    }
+
+    /// 快速打开的匹配分数：`#标签` 按 Front Matter 标签过滤，其余按文件名子序列匹配。
+    fn quick_open_score(tab: &DocumentTab, query: &str) -> Option<usize> {
+        if let Some(tag) = query.strip_prefix('#') {
+            let tag = tag.trim().to_lowercase();
+            let matched = crate::front_matter::document_tags(&tab.markdown)
+                .iter()
+                .any(|name| tag.is_empty() || name.to_lowercase().contains(&tag));
+            return matched.then_some(0);
+        }
+        if query.is_empty() {
+            return Some(0);
+        }
+        Self::fuzzy_match(&tab.name, query).map(|positions| {
+            positions
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(positions.first().copied().unwrap_or(0))
+        })
     }
 
     fn hide_quick_open(&self) {
@@ -1519,18 +1554,7 @@ impl WebApp {
         let query = query.trim();
         let mut matched: Vec<(usize, usize)> = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
-            let score = if query.is_empty() {
-                Some(0)
-            } else {
-                Self::fuzzy_match(&tab.name, query).map(|positions| {
-                    positions
-                        .last()
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_sub(positions.first().copied().unwrap_or(0))
-                })
-            };
-            if let Some(score) = score {
+            if let Some(score) = Self::quick_open_score(tab, query) {
                 matched.push((score, index));
             }
         }
@@ -1558,26 +1582,14 @@ impl WebApp {
     fn open_quick_open_hit(&mut self, ordered_index: usize) {
         let query = self.quick_open_input.value();
         let query = query.trim();
-        let mut matched: Vec<usize> = Vec::new();
+        let mut matched: Vec<(usize, usize)> = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
-            if query.is_empty() || Self::fuzzy_match(&tab.name, query).is_some() {
-                matched.push(index);
+            if let Some(score) = Self::quick_open_score(tab, query) {
+                matched.push((score, index));
             }
         }
-        matched.sort_by_key(|index| {
-            let score = if query.is_empty() {
-                0
-            } else {
-                let positions =
-                    Self::fuzzy_match(&self.tabs[*index].name, query).unwrap_or_default();
-                positions
-                    .last()
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(positions.first().copied().unwrap_or(0))
-            };
-            (score, *index)
-        });
+        matched.sort_by_key(|(score, index)| (*score, *index));
+        let matched: Vec<usize> = matched.into_iter().map(|(_, index)| index).collect();
         let Some(&tab_index) = matched.get(ordered_index) else {
             return;
         };
@@ -2103,6 +2115,18 @@ impl WebApp {
         let items = markdown::headings(markdown);
         let doc = document();
         dom::clear(&self.outline);
+        // 标签行放在大纲顶部：点击后按标签过滤快速打开面板。
+        let tags = crate::front_matter::document_tags(markdown);
+        if !tags.is_empty() {
+            let row = element(&doc, "div", "outline-tags");
+            for tag in &tags {
+                let chip = element(&doc, "button", "outline-tag");
+                set_attr(&chip, "data-tag", tag);
+                chip.set_text_content(Some(&format!("#{tag}")));
+                append(&row, &chip);
+            }
+            append(self.outline.as_ref(), row.as_ref());
+        }
         if items.is_empty() {
             let empty = element(&doc, "div", "outline-empty");
             empty.set_text_content(Some(&self.t("web_outline_empty")));

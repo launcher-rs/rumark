@@ -272,6 +272,87 @@ pub(crate) fn append_field(raw: &str, key: &str, value: &str) -> (String, usize)
     (lines.join("\n"), caret)
 }
 
+/// 从 Front Matter 的 `tags` 字段提取标签（桌面 / Web 共用）。
+///
+/// 支持行内列表 `[a, b]`、逗号或空白分隔的字符串、块列表续行
+/// （`tags:` 后每行 `- a`），标签前的 `#` 与引号会被去掉，并按不区分大小写去重。
+pub(crate) fn document_tags(markdown: &str) -> Vec<String> {
+    let Some(front) = split(markdown) else {
+        return Vec::new();
+    };
+    let fields = parse_fields(&front.raw);
+    let Some(field) = fields
+        .iter()
+        .find(|field| field.key.eq_ignore_ascii_case("tags"))
+    else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = front.raw.split('\n').collect();
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let yaml = &lines[1..lines.len() - 1];
+    let Some(field_lines) = yaml.get(field.line_range.clone()) else {
+        return Vec::new();
+    };
+
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        for candidate in raw.split(',') {
+            let candidate = candidate.trim();
+            // 带引号的整段视为一个标签（允许空格），否则按空白再切分。
+            let quoted = candidate.starts_with('"') || candidate.starts_with('\'');
+            let pieces: Vec<&str> = if quoted {
+                vec![candidate]
+            } else {
+                candidate.split_whitespace().collect()
+            };
+            for piece in pieces {
+                let tag = piece
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .trim();
+                if tag.is_empty() {
+                    continue;
+                }
+                let key = tag.to_lowercase();
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    tags.push(tag.to_string());
+                }
+            }
+        }
+    };
+
+    for (index, line) in field_lines.iter().enumerate() {
+        let mut content = line.trim();
+        if index == 0 {
+            // 首行是 `tags: 值`：去掉键名，只留值。
+            content = content
+                .split_once(':')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(content);
+        } else {
+            content = content
+                .strip_prefix("- ")
+                .or_else(|| content.strip_prefix("-\t"))
+                .unwrap_or(content)
+                .trim();
+        }
+        let content = content.trim_start_matches('[').trim_end_matches(']');
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        push(content);
+    }
+    tags
+}
+
 /// 删除指定下标的顶层字段（含其续行），返回新原文；下标越界或格式不合法时返回 `None`。
 pub(crate) fn remove_field(raw: &str, index: usize) -> Option<String> {
     let mut lines: Vec<String> = raw.split('\n').map(ToOwned::to_owned).collect();
@@ -288,7 +369,9 @@ pub(crate) fn remove_field(raw: &str, index: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, append_field, parse_fields, remove_field, split, split_lines, strip};
+    use super::{
+        Field, append_field, document_tags, parse_fields, remove_field, split, split_lines, strip,
+    };
 
     #[test]
     fn splits_basic_front_matter_and_keeps_raw() {
@@ -374,6 +457,24 @@ mod tests {
         let removed = remove_field(&added, 1).expect("应能删除字段");
         assert_eq!(removed, raw);
         assert!(remove_field(&added, 9).is_none());
+    }
+
+    #[test]
+    fn document_tags_parses_inline_and_block_forms() {
+        assert_eq!(
+            document_tags("---\ntags: [Rust, markdown, \"#写作\"]\n---\n正文"),
+            vec!["Rust", "markdown", "写作"]
+        );
+        assert_eq!(
+            document_tags("---\ntags: rust, 写作 笔记\n---\n"),
+            vec!["rust", "写作", "笔记"]
+        );
+        assert_eq!(
+            document_tags("---\ntitle: x\ntags:\n  - rust\n  - 笔记\n  - rust\ndate: 2026\n---"),
+            vec!["rust", "笔记"]
+        );
+        assert_eq!(document_tags("# 没有元数据\n"), Vec::<String>::new());
+        assert_eq!(document_tags("---\ntitle: x\n---\n"), Vec::<String>::new());
     }
 
     #[test]

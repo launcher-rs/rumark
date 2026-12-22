@@ -42,6 +42,8 @@ const WORKSPACE_SEARCH_MAX_HITS: usize = 500;
 /// 命中预览在匹配文本前后保留的字符数。
 const WORKSPACE_SEARCH_PREVIEW_BEFORE: usize = 32;
 const WORKSPACE_SEARCH_PREVIEW_AFTER: usize = 120;
+/// 收集标签时每个文档只读开头这么多字节：Front Matter 一定在文档最前面。
+const WORKSPACE_TAG_SCAN_HEAD_BYTES: usize = 8 * 1024;
 /// 版本控制 / 依赖 / 构建产物目录：文件树里没有 Markdown 内容价值，直接跳过。
 const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -256,6 +258,8 @@ pub(super) struct WorkspaceState {
     outline_initialized: bool,
     expanded: HashSet<String>,
     selected: Option<WorkspaceSelection>,
+    /// 工作区内各文档 Front Matter 的标签及出现次数（随文件树扫描刷新）。
+    tags: Vec<(String, usize)>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
@@ -334,6 +338,33 @@ impl Editor {
             self.run_workspace_search(cx);
         }
         cx.notify();
+    }
+
+    /// 点击标签：打开（或复用）侧栏搜索并按标签内容搜索。
+    ///
+    /// 搜索是内容匹配，Front Matter 里的标签行本身就在文件内容中，
+    /// 因此直接以标签作为查询词即可列出所有带该标签的文档。
+    fn open_workspace_search_for_tag(
+        &mut self,
+        tag: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.search.is_none() {
+            self.open_workspace_search(window, cx);
+        }
+        let Some(view) = self.workspace.search.as_ref() else {
+            return;
+        };
+        let query = view.query.clone();
+        query.update(cx, |state, cx| {
+            state.set_value(tag.as_str(), window, cx);
+            let len = state.value().len();
+            state.set_selected_range(0..len, cx);
+            state.focus(window, cx);
+        });
+        self.workspace.search_query_memory = tag;
+        self.run_workspace_search(cx);
     }
 
     /// 关闭侧栏搜索视图，回到文件树（记住本次查询词供下次回填）。
@@ -661,6 +692,10 @@ impl Editor {
         self.workspace.outline_key = None;
         if self.workspace.is_open {
             self.sync_workspace_models(cx);
+            // 保存后 Front Matter 可能变化：文件树根目录不变时也要刷新标签。
+            if let Some(root) = self.workspace.root.clone() {
+                self.workspace.tags = collect_workspace_tags(&root);
+            }
         }
     }
 
@@ -717,6 +752,7 @@ impl Editor {
                 self.workspace.expanded.insert(tree.id.clone());
                 self.workspace.file_tree = Some(tree);
                 self.workspace.file_tree_truncated = truncated;
+                self.workspace.tags = collect_workspace_tags(&root);
                 self.workspace.selected = self
                     .file_path
                     .as_ref()
@@ -1378,26 +1414,64 @@ impl Editor {
             .map(|(ix, row)| render_workspace_file_row(ix, row, selected_path, theme, cx))
             .collect::<Vec<_>>();
 
-        let panel = div()
+        let mut panel = div()
             .w_full()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .px(px(8.0))
-            .py(px(10.0))
-            .child(
+            .py(px(10.0));
+        if !self.workspace.tags.is_empty() {
+            // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
+            let chips = self
+                .workspace
+                .tags
+                .iter()
+                .enumerate()
+                .map(|(index, (tag, count))| {
+                    let tag_text = tag.clone();
+                    div()
+                        .id(("workspace-tag", index))
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.0))
+                        .bg(theme.muted)
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.border))
+                        .child(SharedString::from(format!("#{tag} {count}")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_workspace_search_for_tag(tag_text.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            panel = panel.child(
                 div()
-                    .id("workspace-file-list")
                     .w_full()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .children(row_elements),
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .pb(px(6.0))
+                    .children(chips),
             );
+        }
+        let panel = panel.child(
+            div()
+                .id("workspace-file-list")
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .children(row_elements),
+        );
 
         if self.workspace.file_tree_truncated {
             // 数字走参数，避免常量调整后文案与实际截断值脱节。
@@ -1713,6 +1787,59 @@ fn is_ignored_workspace_dir(path: &Path) -> bool {
     WORKSPACE_IGNORED_DIRS
         .iter()
         .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+/// 读取文件开头若干字节（Front Matter 足够），非 UTF-8 尾部按替换字符降级。
+fn read_file_head(path: &Path, limit: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; limit];
+    let read = file.read(&mut buffer).ok()?;
+    buffer.truncate(read);
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// 汇总工作区文档 Front Matter 里的标签及出现次数（按次数降序、名称升序）。
+fn collect_workspace_tags(root: &Path) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut visited = 0usize;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .max_depth(Some(WORKSPACE_SCAN_MAX_DEPTH))
+        .build();
+    for entry in walker {
+        if visited >= WORKSPACE_SCAN_MAX_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() || !is_markdown_file(path) {
+            continue;
+        }
+        visited += 1;
+        let Some(head) = read_file_head(path, WORKSPACE_TAG_SCAN_HEAD_BYTES) else {
+            continue;
+        };
+        for tag in crate::front_matter::document_tags(&head) {
+            if let Some(slot) = counts
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&tag))
+            {
+                slot.1 += 1;
+            } else {
+                counts.push((tag, 1));
+            }
+        }
+    }
+    counts.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    counts
 }
 
 /// 扫描目录生成工作区文件树（仅目录与 Markdown 文件）。
@@ -2062,9 +2189,9 @@ mod tests {
         WORKSPACE_PANEL_RESIZE_MIN_WIDTH, WORKSPACE_SCAN_MAX_DEPTH, WORKSPACE_SCAN_MAX_ENTRIES,
         WORKSPACE_SEARCH_MAX_HITS, WorkspaceSearchOptions, WorkspaceSelection, WorkspaceState,
         WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
-        clamp_workspace_panel_resize_width, find_outline_line, flatten_file_tree,
-        load_workspace_directory, locate_source_match, outline_tree_item, prune_outline_state,
-        scan_workspace_dir, scan_workspace_dir_at, search_workspace,
+        clamp_workspace_panel_resize_width, collect_workspace_tags, find_outline_line,
+        flatten_file_tree, load_workspace_directory, locate_source_match, outline_tree_item,
+        prune_outline_state, scan_workspace_dir, scan_workspace_dir_at, search_workspace,
         workspace_panel_width_for_viewport,
     };
     use std::collections::HashSet;
@@ -2075,6 +2202,24 @@ mod tests {
 
     use super::super::Editor;
     use crate::components::InlineTextTree;
+
+    #[test]
+    fn workspace_tag_collection_counts_front_matter_tags() {
+        let root = std::env::temp_dir().join(format!("rumark-tags-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("nested")).expect("create dirs");
+        fs::write(root.join("a.md"), "---\ntags: [rust, 写作]\n---\n# A\n").expect("write a");
+        fs::write(
+            root.join("nested").join("b.md"),
+            "---\ntags:\n  - rust\n---\n",
+        )
+        .expect("write b");
+        fs::write(root.join("c.md"), "# 无标签\n").expect("write c");
+        fs::write(root.join("d.txt"), "---\ntags: [rust]\n---").expect("write d");
+
+        let tags = collect_workspace_tags(&root);
+        assert_eq!(tags, vec![("rust".to_string(), 2), ("写作".to_string(), 1)]);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn workspace_scan_keeps_dirs_and_md_files_only() {

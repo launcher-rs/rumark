@@ -460,6 +460,30 @@
         font-size: 12px;
       }
 
+      /* 大纲顶部的文档标签：点击后按标签过滤快速打开面板。 */
+      .outline-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 4px 8px 8px;
+      }
+
+      .outline-tag {
+        padding: 2px 8px;
+        border: 0;
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--accent);
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+
+      .outline-tag:hover {
+        background: var(--accent);
+        color: var(--accent-fg, #fff);
+      }
+
       .doc-area {
         display: flex;
         flex: 1;

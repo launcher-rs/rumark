@@ -13,7 +13,6 @@
 
 ### P1 — 写作效率与组织
 
-- [ ] **标签与文档元数据**（D / W）：从 Front Matter 读取 `tags`，在面板中筛选并与工作区搜索联动。
 - [ ] **通用自动补全与表格对齐**（D / W）：输入时补全列表 / 表格，`Tab` 在表格单元格间跳转。
 - [ ] **拼写检查（可选）**（D / W）：默认关闭，支持中英词典与自定义词库。
 - [ ] **多光标编辑**（D / W）：多选区输入 / 删除 / Esc 退出，源码往返正确。
@@ -37,7 +36,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1174 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1176 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings
