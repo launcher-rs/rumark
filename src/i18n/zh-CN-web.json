@@ -10,6 +10,7 @@
   "web_export_html": "下载 HTML",
   "web_export_pdf": "打印 / 导出 PDF",
   "web_tip_export": "导出（Markdown / HTML / PDF）",
+  "web_tip_more": "更多：专注、打字机、快速打开、草稿、外观、帮助",
   "web_status_exported_html": "已导出 HTML",
   "web_status_ready": "就绪",
   "web_status_loaded": "已加载",

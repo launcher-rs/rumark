@@ -173,6 +173,8 @@ struct WebApp {
     copy_popup: HtmlElement,
     export_toggle: HtmlElement,
     export_popup: HtmlElement,
+    more_toggle: HtmlElement,
+    more_popup: HtmlElement,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -279,6 +281,8 @@ impl WebApp {
             copy_popup: query_el("#copy-popup"),
             export_toggle: query_el("#export-toggle"),
             export_popup: query_el("#export-popup"),
+            more_toggle: query_el("#more-toggle"),
+            more_popup: query_el("#more-popup"),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -530,6 +534,41 @@ impl WebApp {
                     .map(|el| attr(&el, "data-export"));
                 if let Some(target) = target {
                     app.borrow_mut().run_export(&target);
+                }
+            }
+        });
+
+        // 「更多」菜单：收纳专注 / 打字机 / 快速打开 / 草稿 / 外观 / 帮助等次要入口。
+        let more_toggle = self.more_toggle.clone();
+        self.listen(&more_toggle, "click", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().toggle_more_menu();
+            }
+        });
+        let more_popup = self.more_popup.clone();
+        self.listen(&more_popup, "mousedown", |event: Event| {
+            let action = event
+                .target()
+                .and_then(|node| event_element(&node))
+                .and_then(|el| el.closest("[data-action]").ok().flatten())
+                .map(|el| attr(&el, "data-action"));
+            if action.as_deref() == Some("typewriter") {
+                event.prevent_default();
+            }
+        });
+        self.listen(&more_popup, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let action = event
+                    .target()
+                    .and_then(|node| event_element(&node))
+                    .and_then(|el| el.closest("[data-action]").ok().flatten())
+                    .map(|el| attr(&el, "data-action"));
+                if let Some(action) = action {
+                    let mut app = app.borrow_mut();
+                    app.hide_more_menu();
+                    app.run_action(&action);
                 }
             }
         });
@@ -983,6 +1022,8 @@ impl WebApp {
                                 || el.closest("#copy-popup").ok().flatten().is_some()
                                 || el.closest("#export-toggle").ok().flatten().is_some()
                                 || el.closest("#export-popup").ok().flatten().is_some()
+                                || el.closest("#more-toggle").ok().flatten().is_some()
+                                || el.closest("#more-popup").ok().flatten().is_some()
                         })
                         .unwrap_or(false);
                     let mut app = app.borrow_mut();
@@ -993,6 +1034,7 @@ impl WebApp {
                         app.hide_layout_menu();
                         app.hide_copy_menu();
                         app.hide_export_menu();
+                        app.hide_more_menu();
                     }
                 }
             });
@@ -1223,10 +1265,10 @@ impl WebApp {
         self.set_toolbar_active("focus", self.focus_mode);
     }
 
-    /// 同步工具栏按钮的激活高亮状态。
+    /// 同步工具栏按钮的激活高亮状态（按钮可能在「更多」弹层里，故查根节点）。
     fn set_toolbar_active(&self, action: &str, active: bool) {
         if let Ok(Some(node)) = self
-            .toolbar
+            .root
             .query_selector(&format!("[data-action='{action}']"))
             && let Ok(button) = node.dyn_into::<Element>()
         {
@@ -1365,6 +1407,7 @@ impl WebApp {
     fn toggle_layout_menu(&mut self) {
         self.hide_theme_menu();
         self.hide_copy_menu();
+        self.hide_more_menu();
         if self.layout_popup.has_attribute("hidden") {
             self.layout_popup.remove_attribute("hidden").ok();
         } else {
@@ -1379,6 +1422,7 @@ impl WebApp {
     /// 开合主题菜单。用 hidden 属性而非 CSS 类，避免与主题切换时的样式重算耦合。
     fn toggle_theme_menu(&mut self) {
         self.hide_layout_menu();
+        self.hide_more_menu();
         if self.theme_popup.has_attribute("hidden") {
             self.theme_popup.remove_attribute("hidden").ok();
         } else {
@@ -1394,6 +1438,7 @@ impl WebApp {
         // 打开复制菜单时先收起其他菜单，避免多个浮层叠在一起。
         self.hide_theme_menu();
         self.hide_layout_menu();
+        self.hide_more_menu();
         if self.copy_popup.has_attribute("hidden") {
             self.copy_popup.remove_attribute("hidden").ok();
         } else {
@@ -1410,6 +1455,7 @@ impl WebApp {
         self.hide_copy_menu();
         self.hide_theme_menu();
         self.hide_layout_menu();
+        self.hide_more_menu();
         if self.export_popup.has_attribute("hidden") {
             // 菜单贴住「导出」按钮，而不是固定停在工具栏最右侧。
             let rect = self.export_toggle.get_bounding_client_rect();
@@ -1432,6 +1478,23 @@ impl WebApp {
 
     fn hide_export_menu(&mut self) {
         self.export_popup.set_attribute("hidden", "").ok();
+    }
+
+    /// 开合「更多」菜单，同时收起其他浮层。
+    fn toggle_more_menu(&mut self) {
+        self.hide_export_menu();
+        self.hide_copy_menu();
+        self.hide_theme_menu();
+        self.hide_layout_menu();
+        if self.more_popup.has_attribute("hidden") {
+            self.more_popup.remove_attribute("hidden").ok();
+        } else {
+            self.hide_more_menu();
+        }
+    }
+
+    fn hide_more_menu(&mut self) {
+        self.more_popup.set_attribute("hidden", "").ok();
     }
 
     /// 导出菜单项：Markdown / HTML 下载或调用浏览器打印为 PDF。
@@ -1918,7 +1981,7 @@ impl WebApp {
         self.root
             .set_attribute("data-outline", next)
             .expect("设置大纲状态失败");
-        if let Ok(Some(node)) = self.toolbar.query_selector("[data-action='outline']")
+        if let Ok(Some(node)) = self.root.query_selector("[data-action='outline']")
             && let Ok(button) = node.dyn_into::<HtmlElement>()
         {
             button.class_list().toggle_with_force("active", hidden).ok();
@@ -3493,6 +3556,7 @@ impl WebApp {
         self.hide_draft_panel();
         self.hide_layout_menu();
         self.hide_export_menu();
+        self.hide_more_menu();
         if self.pending_close.take().is_some() {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
@@ -3694,25 +3758,30 @@ const SHELL: &str = r#"
       <button data-action="insert-image" class="format" data-i18n-title="web_insert_image" title="Image">▧</button>
     </div>
     <div class="group right">
-      <button data-action="focus" data-i18n="web_focus" data-i18n-title="web_tip_focus"></button>
-      <button data-action="typewriter" data-i18n="web_typewriter" data-i18n-title="web_tip_typewriter"></button>
-      <button data-action="quick-open" data-i18n="web_quick_open" data-i18n-title="web_tip_quick_open"></button>
       <button data-action="find" data-i18n-title="web_tip_find">⌕</button>
       <button data-action="outline" data-i18n="web_outline" data-i18n-title="web_tip_outline"></button>
-      <button data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
       <button data-action="open" data-i18n="web_open" data-i18n-title="web_tip_open"></button>
+      <span class="group-sep" aria-hidden="true"></span>
       <button id="export-toggle" data-i18n="web_export" data-i18n-title="web_tip_export" aria-haspopup="true">导出</button>
-      <button data-action="shortcuts" data-i18n-title="web_tip_shortcuts">?</button>
-      <button data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about">关于</button>
       <button id="copy-toggle" data-i18n="web_copy_rich" data-i18n-title="web_tip_copy_rich" aria-haspopup="true">复制</button>
-      <button id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
+      <span class="group-sep" aria-hidden="true"></span>
       <button id="theme-toggle" data-i18n="web_theme_title" data-i18n-title="web_tip_theme" aria-haspopup="true">主题</button>
+      <button id="more-toggle" data-i18n-title="web_tip_more" aria-haspopup="true">⋯</button>
     </div>
   </header>
   <div id="export-popup" class="theme-popup" hidden>
     <button type="button" data-export="markdown" data-i18n="web_export_markdown">下载 Markdown</button>
     <button type="button" data-export="html" data-i18n="web_export_html">下载 HTML</button>
     <button type="button" data-export="pdf" data-i18n="web_export_pdf">打印 / 导出 PDF</button>
+  </div>
+  <div id="more-popup" class="theme-popup" hidden>
+    <button type="button" data-action="focus" data-i18n="web_focus" data-i18n-title="web_tip_focus"></button>
+    <button type="button" data-action="typewriter" data-i18n="web_typewriter" data-i18n-title="web_tip_typewriter"></button>
+    <button type="button" data-action="quick-open" data-i18n="web_quick_open" data-i18n-title="web_tip_quick_open"></button>
+    <button type="button" data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
+    <button type="button" id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
+    <button type="button" data-action="shortcuts" data-i18n="web_shortcut_title" data-i18n-title="web_tip_shortcuts"></button>
+    <button type="button" data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about"></button>
   </div>
   <div id="copy-popup" class="theme-popup" hidden>
     <button type="button" data-copy-platform="generic" data-i18n="web_copy_rich_generic">通用（掘金 / CSDN）</button>
