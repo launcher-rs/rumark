@@ -107,6 +107,12 @@ impl RumarkConfigDirs {
     pub(crate) fn session_file(&self) -> PathBuf {
         self.root.join("session.json")
     }
+
+    /// 返回保存点版本快照目录（按文档分桶）。
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn snapshots_dir(&self) -> PathBuf {
+        self.root.join("snapshots")
+    }
 }
 
 /// 最近文件历史防抖落盘间隔：连续记录（启动恢复、保存、切换文件）合并成一次写盘。

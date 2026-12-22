@@ -67,6 +67,7 @@ pub(crate) static MENU_BUILD_COUNT: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 mod tests;
 mod tree;
+mod version_history;
 mod window_layout;
 mod workspace;
 

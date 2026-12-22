@@ -99,6 +99,7 @@ actions!(
         ExportEpub,
         ExportDocx,
         PublishToBlog,
+        ShowVersionHistory,
         CopyHtml,
         CopyMarkdown,
         CopyRichGeneric,

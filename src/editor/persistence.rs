@@ -301,7 +301,21 @@ impl Editor {
                 let close_after_save = self.pending_close_after_save;
                 let replace_after_save = self.pending_drop_replace_after_save;
                 let new_document_after_save = self.pending_new_document_after_save;
+                let snapshot_path = saved_path.clone();
+                let snapshot_text = written_markdown.clone();
                 self.apply_successful_save(saved_path, saved_uri, cx);
+                // 保存点版本快照：去重与清理在后台完成，不阻塞界面。
+                if let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = super::version_history::save_snapshot(
+                                &dirs,
+                                &snapshot_path,
+                                &snapshot_text,
+                            );
+                        })
+                        .detach();
+                }
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 let changed_during_write = self.serialized_document_text(cx) != written_markdown;
                 if changed_during_write {
