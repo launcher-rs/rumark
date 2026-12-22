@@ -101,7 +101,37 @@ pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
     for event in Parser::new_ext(&body, parser_options()) {
         builder.handle(event);
     }
-    builder.finish()
+    let blocks = builder.finish();
+    expand_toc_blocks(&blocks, &body);
+    blocks
+}
+
+/// 把恰好为 `[TOC]` 的段落替换成标题目录（`data-toc` 保留标记供序列化还原）。
+fn expand_toc_blocks(blocks: &[HtmlElement], body: &str) {
+    let headings = headings(body);
+    let entries = crate::toc::entries_from_headings(
+        headings
+            .iter()
+            .map(|heading| (heading.level, heading.text.as_str())),
+    );
+    let doc = crate::web_editor::dom::document();
+    for block in blocks {
+        if attr(block, "data-block") != "paragraph"
+            || !crate::toc::is_toc_marker(&block.text_content().unwrap_or_default())
+        {
+            continue;
+        }
+        set_attr(block, "data-toc", "1");
+        clear(block);
+        let toc = element(&doc, "div", "md-toc");
+        for entry in &entries {
+            let row = element(&doc, "div", "md-toc-entry");
+            set_attr(&row, "data-level", &entry.level.to_string());
+            row.set_text_content(Some(&entry.text));
+            append(&toc, &row);
+        }
+        append(block, &toc);
+    }
 }
 
 /// 刷新单个 Mermaid 代码块；非 Mermaid 块直接忽略。
@@ -733,7 +763,14 @@ fn block_to_markdown(el: &Element, counters: &mut Vec<u64>) -> String {
                 inline_to_markdown(el, false)
             )
         }
-        "paragraph" => format!("{prefix}{}", inline_to_markdown(el, false)),
+        "paragraph" => {
+            if attr(el, "data-toc") == "1" {
+                // 目录块渲染成标题列表，但源码始终保留 `[TOC]` 标记本身。
+                format!("{prefix}[TOC]")
+            } else {
+                format!("{prefix}{}", inline_to_markdown(el, false))
+            }
+        }
         "list" => {
             let indent = attr(el, "data-indent").parse::<usize>().unwrap_or(0);
             while counters.len() <= indent {

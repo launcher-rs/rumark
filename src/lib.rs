@@ -28,6 +28,7 @@ mod net;
 mod text_offsets;
 mod text_stats;
 mod theme;
+mod toc;
 mod update;
 mod wiki_link;
 

@@ -121,17 +121,37 @@ impl Editor {
         let image_reference_definitions = self.image_reference_definitions.clone();
         let link_reference_definitions = self.link_reference_definitions.clone();
         let footnote_registry = self.footnote_registry.clone();
+        let toc_entries = self.toc_entries.clone();
         block.update(cx, move |block, cx| {
             block.set_runtime_context(
                 next_base_dir.clone(),
                 image_reference_definitions.clone(),
                 link_reference_definitions.clone(),
                 footnote_registry.clone(),
+                toc_entries.clone(),
             );
             if notify {
                 cx.notify();
             }
         });
+    }
+
+    /// 按可见顺序收集标题，生成 `[TOC]` 段落显示的目录条目。
+    fn collect_toc_entries(&self, cx: &App) -> Vec<crate::toc::TocEntry> {
+        let visible = self.document.visible_blocks();
+        let headings: Vec<(u8, String)> = visible
+            .iter()
+            .filter_map(|visible_block| {
+                let block = visible_block.entity.read(cx);
+                let BlockKind::Heading { level } = block.kind() else {
+                    return None;
+                };
+                Some((level, block.record.title.plain_text().to_string()))
+            })
+            .collect();
+        crate::toc::entries_from_headings(
+            headings.iter().map(|(level, text)| (*level, text.as_str())),
+        )
     }
 
     /// 按可见顺序重建脚注注册表（定义绑定与引用序号）。
@@ -269,6 +289,10 @@ impl Editor {
     pub(super) fn sync_runtime_contexts_inner(&mut self, notify: bool, cx: &mut Context<Self>) {
         let base_dir = self.image_base_dir();
         self.rebuild_footnote_registry(cx);
+        let toc_entries = Arc::new(self.collect_toc_entries(cx));
+        if self.toc_entries != toc_entries {
+            self.toc_entries = toc_entries;
+        }
         let visible = self.document.visible_blocks().to_vec();
         for visible_block in visible {
             self.sync_runtime_context_for_block_inner(

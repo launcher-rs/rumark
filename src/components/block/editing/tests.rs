@@ -1703,6 +1703,7 @@ async fn reference_style_link_resolves_and_expands_preserving_raw_syntax(cx: &mu
                 "[ref-link]: https://example.com",
             )),
             Arc::default(),
+            Arc::default(),
         );
         block
     });
@@ -1749,6 +1750,7 @@ async fn reference_style_link_hit_exposes_raw_prompt_and_resolved_open_target(
             Arc::new(parse_link_reference_definitions(
                 "[ref-links]: https://example.com",
             )),
+            Arc::default(),
             Arc::default(),
         );
         block
@@ -1844,6 +1846,7 @@ async fn projected_reference_target_stays_link_hit_testable(cx: &mut TestAppCont
                 "[ref-link]: https://example.com",
             )),
             Arc::default(),
+            Arc::default(),
         );
         block
     });
@@ -1886,6 +1889,7 @@ async fn projected_reference_syntax_maps_full_delimiter_range_back_to_markdown(
             Arc::new(parse_link_reference_definitions(
                 "[ref-link]: https://example.com",
             )),
+            Arc::default(),
             Arc::default(),
         );
         block
@@ -1991,6 +1995,7 @@ async fn deleting_adjacent_text_preserves_reference_style_link_syntax(cx: &mut T
             Arc::new(parse_link_reference_definitions(
                 "[ref-link]: https://example.com",
             )),
+            Arc::default(),
             Arc::default(),
         );
         block

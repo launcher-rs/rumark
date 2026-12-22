@@ -209,6 +209,8 @@ pub struct Block {
     image_reference_definitions: Arc<ImageReferenceDefinitions>,
     link_reference_definitions: Arc<LinkReferenceDefinitions>,
     footnote_registry: Arc<FootnoteRegistry>,
+    /// 整篇文档的标题目录：`[TOC]` 段落据此渲染并随标题变化自动更新。
+    toc_entries: Arc<Vec<crate::toc::TocEntry>>,
     pub(crate) list_group_separator_candidate: bool,
     numbered_list_restart_requested: bool,
     quote_reparse_requested: bool,
@@ -318,6 +320,7 @@ impl Block {
             image_reference_definitions: Arc::default(),
             link_reference_definitions: Arc::default(),
             footnote_registry: Arc::default(),
+            toc_entries: Arc::default(),
             list_group_separator_candidate: false,
             numbered_list_restart_requested: false,
             quote_reparse_requested: false,
@@ -379,6 +382,7 @@ impl Block {
         image_reference_definitions: Arc<ImageReferenceDefinitions>,
         link_reference_definitions: Arc<LinkReferenceDefinitions>,
         footnote_registry: Arc<FootnoteRegistry>,
+        toc_entries: Arc<Vec<crate::toc::TocEntry>>,
     ) {
         if self.image_base_dir != base_dir {
             self.image_base_dir = base_dir;
@@ -392,7 +396,15 @@ impl Block {
         }
         self.sync_link_reference_definitions(link_reference_definitions);
         self.sync_footnote_registry(footnote_registry);
+        if !Arc::ptr_eq(&self.toc_entries, &toc_entries) && self.toc_entries != toc_entries {
+            self.toc_entries = toc_entries;
+        }
         self.sync_image_runtime();
+    }
+
+    /// 整篇文档的标题目录（`[TOC]` 段落渲染用）。
+    pub(crate) fn toc_entries(&self) -> &[crate::toc::TocEntry] {
+        &self.toc_entries
     }
 
     /// 是否使用纯文本编辑。

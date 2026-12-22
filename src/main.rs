@@ -69,6 +69,8 @@ mod text_offsets;
 mod text_stats;
 #[cfg(not(target_family = "wasm"))]
 mod theme;
+/// 正文目录标记 `[TOC]`：桌面 / Web 渲染与导出共用。
+mod toc;
 #[cfg(not(target_family = "wasm"))]
 mod update;
 /// 双向链接 `[[页面名]]` 的共享规范化、匹配与 Web 改写（桌面与 Web 共用）。

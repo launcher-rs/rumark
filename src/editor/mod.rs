@@ -254,6 +254,8 @@ pub struct Editor {
     image_reference_definitions: Arc<ImageReferenceDefinitions>,
     link_reference_definitions: Arc<LinkReferenceDefinitions>,
     footnote_registry: Arc<FootnoteRegistry>,
+    /// 整篇文档的标题目录：`[TOC]` 段落渲染用，随文档变更重建。
+    toc_entries: Arc<Vec<crate::toc::TocEntry>>,
     /// 序列化文本/源码映射/引用定义的派生缓存，按内容指纹失效。
     derive_cache: RefCell<Option<derive::DerivedDocument>>,
     /// 内容指纹快路：缓存 (全局内容纪元, 树修订号, 指纹)，二者未变时无需逐块扫描。
@@ -579,6 +581,7 @@ impl Editor {
             image_reference_definitions: Arc::default(),
             link_reference_definitions: Arc::default(),
             footnote_registry: Arc::default(),
+            toc_entries: Arc::default(),
             derive_cache: RefCell::new(None),
             fingerprint_cache: Cell::new(None),
             status_stats_cache: RefCell::new(None),

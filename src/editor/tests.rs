@@ -3143,6 +3143,7 @@ async fn removing_link_definition_reverts_shortcut_reference(cx: &mut TestAppCon
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
     });
     assert_eq!(

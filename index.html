@@ -1270,6 +1270,39 @@
         text-decoration-thickness: 2px;
       }
 
+      /* [TOC] 目录块：按标题级别缩进，样式与大纲一致（只读展示）。 */
+      .md-toc {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .md-toc-entry {
+        color: var(--accent);
+        cursor: default;
+      }
+
+      .md-toc-entry[data-level="1"] {
+        font-weight: 600;
+      }
+
+      .md-toc-entry[data-level="2"] {
+        padding-left: 16px;
+      }
+
+      .md-toc-entry[data-level="3"] {
+        padding-left: 32px;
+      }
+
+      .md-toc-entry[data-level="4"] {
+        padding-left: 48px;
+      }
+
+      .md-toc-entry[data-level="5"],
+      .md-toc-entry[data-level="6"] {
+        padding-left: 64px;
+      }
+
       .md-math {
         color: var(--quote);
         font-family: Georgia, serif;

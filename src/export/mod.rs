@@ -187,7 +187,60 @@ pub(crate) fn parse_blocks(markdown: &str) -> Vec<Block> {
     options.insert(Options::ENABLE_GFM);
     // 上下标在部分旧版本不存在时编译失败，故不开启：渲染器遇到未知标签会跳过。
     let mut events = Parser::new_ext(markdown, options).peekable();
-    parse_block_list(&mut events)
+    expand_toc_markers(parse_block_list(&mut events))
+}
+
+/// 把正文中的 `[TOC]` 段落替换为按标题生成的嵌套目录列表（导出时同步生成目录）。
+fn expand_toc_markers(blocks: Vec<Block>) -> Vec<Block> {
+    if !blocks.iter().any(is_toc_marker_block) {
+        return blocks;
+    }
+    let headings = collect_headings(&blocks);
+    let entries = crate::toc::entries_from_headings(
+        headings.iter().map(|(level, text)| (*level, text.as_str())),
+    );
+    let mut index = 0usize;
+    let toc = build_toc_list(&entries, &mut index, 1);
+    blocks
+        .into_iter()
+        .flat_map(|block| {
+            if is_toc_marker_block(&block) {
+                toc.clone().into_iter().collect::<Vec<_>>()
+            } else {
+                vec![block]
+            }
+        })
+        .collect()
+}
+
+/// 段落内容是否恰好是目录标记。
+fn is_toc_marker_block(block: &Block) -> bool {
+    matches!(block, Block::Paragraph(inline) if crate::toc::is_toc_marker(&inline_text(inline)))
+}
+
+/// 按标题级别把目录条目组织成嵌套无序列表。
+fn build_toc_list(entries: &[crate::toc::TocEntry], index: &mut usize, level: u8) -> Option<Block> {
+    let mut items = Vec::new();
+    while *index < entries.len() && entries[*index].level >= level {
+        let entry = entries[*index].clone();
+        *index += 1;
+        let mut item_blocks = vec![Block::Paragraph(vec![Inline::Text(entry.text)])];
+        if *index < entries.len()
+            && entries[*index].level > entry.level
+            && let Some(child) = build_toc_list(entries, index, entries[*index].level)
+        {
+            item_blocks.push(child);
+        }
+        items.push(ListItem {
+            checked: None,
+            blocks: item_blocks,
+        });
+    }
+    (!items.is_empty()).then_some(Block::List {
+        ordered: false,
+        start: 1,
+        items,
+    })
 }
 
 /// 收集一级标题（供目录使用），层级钳制在 1..=6。
@@ -694,7 +747,9 @@ fn block_text_fallback(block: &Block) -> String {
 mod tests {
     #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
     use super::ExportFormat;
-    use super::{Align, Block, Inline, collect_headings, inline_text, parse_blocks};
+    use super::{
+        Align, Block, Inline, collect_headings, inline_text, is_toc_marker_block, parse_blocks,
+    };
 
     #[test]
     fn export_format_extensions_match_dialog_defaults() {
@@ -734,6 +789,26 @@ mod tests {
         };
         assert_eq!(lang.as_deref(), Some("rust"));
         assert!(code.contains("let x = 1;"), "code: {code}");
+    }
+
+    #[test]
+    fn toc_marker_expands_into_nested_heading_list() {
+        let blocks = parse_blocks("# 标题一\n\n## 小节\n\n[TOC]\n\n# 标题二\n\n正文\n");
+        // 标题、标题、目录列表（替换掉标记段落）、标题、正文。
+        assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(blocks[1], Block::Heading { level: 2, .. }));
+        let Block::List { ordered, items, .. } = &blocks[2] else {
+            panic!("expected toc list: {blocks:?}");
+        };
+        assert!(!ordered);
+        assert_eq!(items.len(), 2);
+        let Block::Paragraph(inline) = &items[0].blocks[0] else {
+            panic!("expected toc entry paragraph: {items:?}");
+        };
+        assert_eq!(inline_text(inline), "标题一");
+        assert!(matches!(&items[0].blocks[1], Block::List { items, .. } if items.len() == 1));
+        assert!(matches!(blocks[3], Block::Heading { level: 1, .. }));
+        assert!(!blocks.iter().any(is_toc_marker_block));
     }
 
     #[test]

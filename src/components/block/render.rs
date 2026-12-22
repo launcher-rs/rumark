@@ -2666,6 +2666,19 @@ impl Render for Block {
             .is_some_and(|range| range.is_empty());
 
         let content = match self.kind() {
+            // `[TOC]` 段落：未聚焦时渲染成随标题自动更新的目录，聚焦后回到源码编辑。
+            BlockKind::Paragraph
+                if !focused
+                    && !self.is_source_raw_mode()
+                    && crate::toc::is_toc_marker(&self.record.title.plain_text()) =>
+            {
+                focused_base
+                    .text_size(px(t.text_size))
+                    .text_color(theme.foreground)
+                    .line_height(rems(t.text_line_height))
+                    .child(self.render_toc_content(&theme, t))
+                    .into_any_element()
+            }
             BlockKind::Separator => {
                 let base = focused_base.py(px(d.separator_margin_y));
                 let base = if whole_block_selected {
@@ -4011,6 +4024,33 @@ impl Render for Block {
         };
 
         wrap_with_quote_guides(content, visible_quote_guides(self), &theme)
+    }
+}
+
+impl Block {
+    /// 渲染 `[TOC]` 段落的目录内容：按标题级别缩进，随文档标题自动更新。
+    fn render_toc_content(&self, theme: &Theme, t: &ThemeTypography) -> AnyElement {
+        let entries = self.toc_entries();
+        if entries.is_empty() {
+            return div()
+                .text_size(px(t.text_size))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(crate::toc::TOC_MARKER))
+                .into_any_element();
+        }
+        let mut column = div().flex().flex_col().gap(px(2.0));
+        for entry in entries {
+            let indent = f32::from(entry.level.saturating_sub(1)) * 16.0;
+            column = column.child(
+                div()
+                    .ml(px(indent))
+                    .text_size(px(t.text_size))
+                    .line_height(rems(t.text_line_height))
+                    .text_color(theme.link)
+                    .child(SharedString::from(entry.text.clone())),
+            );
+        }
+        column.into_any_element()
     }
 }
 
