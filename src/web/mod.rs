@@ -1433,9 +1433,12 @@ impl WebApp {
     }
 
     /// 把当前文档导出为独立 HTML 文件（内嵌样式，浏览器直接打开）。
+    ///
+    /// Mermaid 图是异步渲染的：先重建预览，等渲染结束后再取 DOM，
+    /// 否则导出的是「正在渲染」占位符而不是图片。
     fn export_html_file(&mut self) {
         self.commit_tab();
-        let markdown = self.current_markdown();
+        self.render_preview();
         let title = self
             .tabs
             .get(self.active_tab)
@@ -1446,30 +1449,32 @@ impl WebApp {
                     .to_string()
             })
             .unwrap_or_else(|| "untitled".to_string());
-        let html = markdown::standalone_html(&markdown, &title);
-        #[cfg(target_family = "wasm")]
-        {
+        let preview = self.preview.clone();
+        let root = self.root.clone();
+        spawn_after_mermaid_settles(root, 8000, move || {
+            let html =
+                crate::export::standalone_html_document(&clean_preview_html(&preview), &title);
             web_download(&format!("{title}.html"), &html, "text/html;charset=utf-8");
-            self.set_status("web_status_exported_html");
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let _ = html;
-            self.set_status("web_status_error");
-        }
+        });
+        self.set_status("web_status_exported_html");
     }
 
     /// 调用浏览器打印（用户可在打印对话框里另存为 PDF），打印样式只保留正文。
+    ///
+    /// 同样要等 Mermaid 异步渲染完成，否则打印出的图是占位文字；
+    /// 等待结束后再写 `data-print` 并调用 `window.print()`。
     fn print_to_pdf(&mut self) {
         self.commit_tab();
         self.cancel_overlays();
         self.render_preview();
-        self.root.set_attribute("data-print", "preview").ok();
-        #[cfg(target_family = "wasm")]
-        if let Some(window) = web_sys::window() {
-            let _ = window.print();
-        }
-        self.root.remove_attribute("data-print").ok();
+        let root = self.root.clone();
+        spawn_after_mermaid_settles(root.clone(), 8000, move || {
+            root.set_attribute("data-print", "preview").ok();
+            if let Some(window) = web_sys::window() {
+                let _ = window.print();
+            }
+            root.remove_attribute("data-print").ok();
+        });
     }
 
     /// 按目标平台排版全文并写进剪贴板（text/html + text/plain 双分支）。
@@ -4658,3 +4663,60 @@ fn web_download(name: &str, text: &str, mime: &str) {
 
 #[cfg(not(target_family = "wasm"))]
 fn web_download(_name: &str, _text: &str, _mime: &str) {}
+
+/// 导出 HTML 前清理预览副本：去掉 Front Matter 与 Mermaid 源码折叠块，只留正文。
+fn clean_preview_html(preview: &HtmlElement) -> String {
+    let fallback = || preview.inner_html();
+    let Ok(node) = preview.clone_node_with_deep(true) else {
+        return fallback();
+    };
+    let Ok(clone) = node.dyn_into::<HtmlElement>() else {
+        return fallback();
+    };
+    for selector in ["[data-block='front-matter']", ".md-mermaid-source-wrap"] {
+        let Ok(list) = clone.query_selector_all(selector) else {
+            continue;
+        };
+        for index in (0..list.length()).rev() {
+            if let Some(element) = list
+                .get(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            {
+                element.remove();
+            }
+        }
+    }
+    clone.inner_html()
+}
+
+/// 等待预览里的 Mermaid 异步渲染结束（最多 `timeout_ms` 毫秒）后执行导出 / 打印。
+///
+/// 渲染是 `spawn_local` 发起的异步任务：同步读取 DOM 只会拿到「正在渲染」占位符。
+fn spawn_after_mermaid_settles(root: HtmlElement, timeout_ms: i32, task: impl FnOnce() + 'static) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut waited = 0;
+        while waited < timeout_ms && has_pending_mermaid(&root) {
+            sleep_ms(100).await;
+            waited += 100;
+        }
+        task();
+    });
+}
+
+/// 预览里是否还有处于加载状态的 Mermaid 图。
+fn has_pending_mermaid(root: &HtmlElement) -> bool {
+    root.query_selector_all("[data-mermaid-state='loading']")
+        .map(|list| list.length() > 0)
+        .unwrap_or(false)
+}
+
+/// 用 `setTimeout` 实现的异步等待（不引入额外的定时器依赖）。
+async fn sleep_ms(milliseconds: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(window) = web_sys::window() {
+            let _ = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, milliseconds);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}

@@ -1565,6 +1565,9 @@
 
         html,
         body {
+          /* 屏幕布局是「固定视口 + 内部滚动」，打印必须放开高度与裁剪，否则只出第一页。 */
+          height: auto !important;
+          overflow: visible !important;
           background: #fff !important;
           color: #000 !important;
         }
@@ -1588,7 +1591,13 @@
         .app {
           position: static !important;
           inset: auto !important;
+          height: auto !important;
           overflow: visible !important;
+        }
+
+        /* Mermaid 源码折叠块只在编辑时有用，打印 / 导出只保留渲染结果。 */
+        .md-mermaid-source-wrap {
+          display: none !important;
         }
 
         .workspace {
