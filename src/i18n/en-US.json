@@ -430,6 +430,8 @@
   "web_export_pdf": "Print / Export PDF",
   "web_tip_export": "Export (Markdown / HTML / PDF)",
   "web_tip_more": "More: focus, typewriter, quick open, drafts, appearance, help",
+  "web_page_view": "Page view",
+  "web_tip_page_view": "Lay out by the paper size and margins from page setup while writing",
   "web_export_page_setup": "Page setup…",
   "web_print_setup_title": "Print page setup",
   "web_print_paper": "Paper",

@@ -40,6 +40,9 @@ const CONTENT_WIDTH_SCALE_KEY: &str = "rumark-web-content-width-scale";
 const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
 const FONT_SIZE_KEY: &str = "rumark-web-font-size";
 const PRINT_PAGE_KEY: &str = "rumark-web-print-page";
+const PAGE_VIEW_KEY: &str = "rumark-web-page-view";
+/// CSS 像素与毫米换算（96dpi）。
+const PX_PER_MM: f32 = 96.0 / 25.4;
 
 /// Web 打印页面设置：纸张、方向与页边距（毫米），保存在浏览器本地。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +106,37 @@ impl PrintPageSettings {
                 &format!("{}|{orientation}|{}", self.paper, self.margin_mm),
             );
         }
+    }
+
+    /// 纸张尺寸（毫米，宽 × 高），横向时交换。
+    fn paper_size_mm(&self) -> (f32, f32) {
+        let (width, height) = match self.paper.as_str() {
+            "a5" => (148.0, 210.0),
+            "letter" => (215.9, 279.4),
+            _ => (210.0, 297.0),
+        };
+        if self.landscape {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// 把纸张尺寸与页边距写到根元素 CSS 变量，供「纸张视图」排版。
+    ///
+    /// 写作视图的边距至少保留 8mm：打印边距允许为 0，但正文贴纸边无法输入。
+    fn apply_sheet_variables(&self, root: &HtmlElement) {
+        let (width_mm, height_mm) = self.paper_size_mm();
+        let margin_mm = if self.margin_mm == 0 {
+            16.0
+        } else {
+            self.margin_mm as f32
+        }
+        .max(8.0);
+        let style = root.style();
+        let _ = style.set_property("--page-width", &format!("{:.1}px", width_mm * PX_PER_MM));
+        let _ = style.set_property("--page-height", &format!("{:.1}px", height_mm * PX_PER_MM));
+        let _ = style.set_property("--page-margin", &format!("{margin_mm}mm"));
     }
 
     /// 生成打印专用样式：页面尺寸 / 方向与边距。
@@ -271,6 +305,8 @@ struct WebApp {
     print_page: PrintPageSettings,
     /// 打开页面设置时的快照：取消时恢复。
     print_page_snapshot: Option<PrintPageSettings>,
+    /// 纸张视图：正文按纸张尺寸与页边距排成居中纸页。
+    page_view: bool,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -398,6 +434,7 @@ impl WebApp {
             },
             print_page: PrintPageSettings::load(),
             print_page_snapshot: None,
+            page_view: load_page_view(),
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -437,6 +474,7 @@ impl WebApp {
         app.restore_theme();
         app.apply_layout();
         app.apply_print_page_settings();
+        app.apply_page_view();
         app.apply_focus_mode();
         app.apply_typewriter_mode();
 
@@ -1667,10 +1705,11 @@ impl WebApp {
         self.export_popup.set_attribute("hidden", "").ok();
     }
 
-    /// 把打印页面设置同步到下拉框、滑块与动态样式。
+    /// 把打印页面设置同步到下拉框、滑块、动态样式与纸张视图。
     fn apply_print_page_settings(&self) {
         self.print_page_style
             .set_text_content(Some(&self.print_page.css()));
+        self.print_page.apply_sheet_variables(&self.root);
         self.print_paper.set_value(&self.print_page.paper);
         self.print_orientation
             .set_value(if self.print_page.landscape {
@@ -1706,6 +1745,23 @@ impl WebApp {
         self.print_dialog.set_attribute("hidden", "").ok();
     }
 
+    /// 切换纸张视图：写作区按纸张尺寸与页边距排版。
+    fn toggle_page_view(&mut self) {
+        self.page_view = !self.page_view;
+        self.apply_page_view();
+        save_page_view(self.page_view);
+    }
+
+    /// 同步纸张视图标记与按钮高亮。
+    fn apply_page_view(&self) {
+        if self.page_view {
+            self.root.set_attribute("data-page", "true").ok();
+        } else {
+            self.root.remove_attribute("data-page").ok();
+        }
+        self.set_toolbar_active("page-view", self.page_view);
+    }
+
     /// 开合「更多」菜单，同时收起其他浮层。
     fn toggle_more_menu(&mut self) {
         self.hide_export_menu();
@@ -1731,6 +1787,7 @@ impl WebApp {
             "html" => self.export_html_file(),
             "pdf" => self.print_to_pdf(),
             "page-setup" => self.open_print_dialog(),
+            "page-view" => self.toggle_page_view(),
             _ => {}
         }
     }
@@ -4020,6 +4077,7 @@ const SHELL: &str = r#"
     <button type="button" data-action="typewriter" data-i18n="web_typewriter" data-i18n-title="web_tip_typewriter"></button>
     <button type="button" data-action="quick-open" data-i18n="web_quick_open" data-i18n-title="web_tip_quick_open"></button>
     <button type="button" data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
+    <button type="button" data-action="page-view" data-i18n="web_page_view" data-i18n-title="web_tip_page_view"></button>
     <button type="button" id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
     <button type="button" data-action="shortcuts" data-i18n="web_shortcut_title" data-i18n-title="web_tip_shortcuts"></button>
     <button type="button" data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about"></button>
@@ -4715,6 +4773,22 @@ fn save_layout_preferences(layout: EditorLayoutPreferences) {
         );
         let _ = storage.set_item(LINE_HEIGHT_KEY, &layout.line_height.to_string());
         let _ = storage.set_item(FONT_SIZE_KEY, &layout.font_size.to_string());
+    }
+}
+
+/// 读取纸张视图开关（默认关闭）。
+fn load_page_view() -> bool {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+        .and_then(|storage| storage.get_item(PAGE_VIEW_KEY).ok().flatten())
+        .as_deref()
+        == Some("1")
+}
+
+fn save_page_view(enabled: bool) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok()) {
+        let _ = storage.set_item(PAGE_VIEW_KEY, if enabled { "1" } else { "0" });
     }
 }
 

@@ -1600,6 +1600,25 @@
         }
       }
 
+      /* 纸张视图：正文按所选纸张尺寸与页边距排成居中纸页（Office 式写作视图）。
+         尺寸与边距由脚本写入根元素 CSS 变量，和打印页面设置共用同一组值。 */
+      .app[data-page="true"] .doc-area {
+        background: var(--surface);
+      }
+
+      .app[data-page="true"] .doc {
+        box-sizing: border-box;
+        width: var(--page-width, 210mm);
+        max-width: var(--page-width, 210mm);
+        min-height: var(--page-height, 297mm);
+        margin: 24px auto;
+        padding: var(--page-margin, 16mm);
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 2px;
+        box-shadow: 0 4px 24px var(--shadow);
+      }
+
       /* 打印 / 导出 PDF：隐藏整个应用，只打印临时容器 #print-doc（内含导出样式）。 */
       #print-doc {
         display: none;
