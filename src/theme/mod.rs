@@ -526,12 +526,25 @@ impl ThemeTypography {
     };
 }
 
-/// 当前生效的字排：默认字排叠加用户的行距偏好。
+/// 当前生效的字排：默认字排叠加用户的行距与字号偏好。
 ///
-/// 渲染路径统一读取这里的行距，偏好窗口拖动滑块后实时生效。
+/// 渲染路径统一读取这里的字排，偏好窗口拖动滑块后实时生效。
+/// 字号按正文字号相对默认字号的比值同比例缩放正文、各级标题与代码字号，
+/// 对话框等界面字号不受影响。
 pub fn active_typography() -> ThemeTypography {
     let mut typography = ThemeTypography::DEFAULT.clone();
     typography.text_line_height = crate::editor_layout::line_height();
+    let scale = crate::editor_layout::font_size() / ThemeTypography::DEFAULT.text_size;
+    if (scale - 1.0).abs() > f32::EPSILON {
+        typography.text_size *= scale;
+        typography.h1_size *= scale;
+        typography.h2_size *= scale;
+        typography.h3_size *= scale;
+        typography.h4_size *= scale;
+        typography.h5_size *= scale;
+        typography.h6_size *= scale;
+        typography.code_size *= scale;
+    }
     typography
 }
 
@@ -696,5 +709,30 @@ mod tests {
         });
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn active_typography_scales_body_and_heading_sizes_with_font_size() {
+        let previous = crate::editor_layout::current();
+        crate::editor_layout::set_current(crate::editor_layout::EditorLayoutPreferences {
+            font_size: 17.0,
+            ..previous
+        });
+        let base = active_typography();
+        assert!((base.text_size - ThemeTypography::DEFAULT.text_size).abs() < 1e-4);
+        assert!((base.h1_size - ThemeTypography::DEFAULT.h1_size).abs() < 1e-4);
+
+        crate::editor_layout::set_current(crate::editor_layout::EditorLayoutPreferences {
+            font_size: 20.0,
+            ..previous
+        });
+        let scaled = active_typography();
+        let expected = 20.0 / ThemeTypography::DEFAULT.text_size;
+        assert!((scaled.text_size - 20.0).abs() < 1e-4);
+        assert!((scaled.h1_size - ThemeTypography::DEFAULT.h1_size * expected).abs() < 1e-4);
+        assert!((scaled.code_size - ThemeTypography::DEFAULT.code_size * expected).abs() < 1e-4);
+        // 对话框等界面字号不随正文字号缩放。
+        assert!((scaled.dialog_body_size - ThemeTypography::DEFAULT.dialog_body_size).abs() < 1e-4);
+        crate::editor_layout::set_current(previous);
     }
 }

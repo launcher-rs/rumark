@@ -388,10 +388,11 @@ struct HtmlVisualStyle {
 impl HtmlStyle {
     /// 取根样式。
     fn root(theme: &Theme) -> Self {
+        let text_size = crate::theme::active_typography().text_size;
         Self {
             color: theme.foreground,
-            font_size: ThemeTypography::DEFAULT.text_size,
-            root_font_size: ThemeTypography::DEFAULT.text_size,
+            font_size: text_size,
+            root_font_size: text_size,
         }
     }
 }
@@ -1441,7 +1442,7 @@ impl Block {
                         &tree,
                         theme,
                         theme.foreground,
-                        ThemeTypography::DEFAULT.text_size,
+                        crate::theme::active_typography().text_size,
                         font_weight,
                         cx,
                     ));
@@ -1455,7 +1456,7 @@ impl Block {
                             &tree,
                             theme,
                             theme.foreground,
-                            ThemeTypography::DEFAULT.text_size,
+                            crate::theme::active_typography().text_size,
                             font_weight,
                             cx,
                         ));
@@ -1472,7 +1473,7 @@ impl Block {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(px(ThemeTypography::DEFAULT.text_size))
+                .text_size(px(crate::theme::active_typography().text_size))
                 .line_height(rems(crate::theme::text_line_height()))
                 .children(children)
                 .into_any_element(),

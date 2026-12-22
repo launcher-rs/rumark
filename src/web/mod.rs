@@ -38,6 +38,7 @@ const FOCUS_KEY: &str = "rumark-web-focus";
 const TYPEWRITER_KEY: &str = "rumark-web-typewriter";
 const CONTENT_WIDTH_SCALE_KEY: &str = "rumark-web-content-width-scale";
 const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
+const FONT_SIZE_KEY: &str = "rumark-web-font-size";
 
 const SAMPLE_MD: &str = r#"# 拾墨 Web
 
@@ -161,10 +162,12 @@ struct WebApp {
     layout_popup: HtmlElement,
     layout_width: HtmlInputElement,
     layout_line: HtmlInputElement,
+    layout_font: HtmlInputElement,
     layout_width_value: HtmlElement,
     layout_line_value: HtmlElement,
+    layout_font_value: HtmlElement,
     layout_reset: HtmlElement,
-    /// 编辑区排版偏好（内容宽度比例与正文行距）。
+    /// 编辑区排版偏好（内容宽度比例、正文行距与字号）。
     layout: EditorLayoutPreferences,
     copy_toggle: HtmlElement,
     copy_popup: HtmlElement,
@@ -264,8 +267,10 @@ impl WebApp {
             layout_popup: query_el("#layout-popup"),
             layout_width: query_input("#layout-width"),
             layout_line: query_input("#layout-line"),
+            layout_font: query_input("#layout-font"),
             layout_width_value: query_el("#layout-width-value"),
             layout_line_value: query_el("#layout-line-value"),
+            layout_font_value: query_el("#layout-font-value"),
             layout_reset: query_el("#layout-reset"),
             layout: load_layout_preferences(),
             copy_toggle: query_el("#copy-toggle"),
@@ -421,9 +426,11 @@ impl WebApp {
                 let percent = input.value().parse::<f32>().unwrap_or(100.0);
                 let mut app = app.borrow_mut();
                 let line_height = app.layout.line_height;
+                let font_size = app.layout.font_size;
                 app.set_layout(EditorLayoutPreferences {
                     content_width_scale: percent / 100.0,
                     line_height,
+                    font_size,
                 });
             }
         });
@@ -440,9 +447,32 @@ impl WebApp {
                 let percent = input.value().parse::<f32>().unwrap_or(175.0);
                 let mut app = app.borrow_mut();
                 let content_width_scale = app.layout.content_width_scale;
+                let font_size = app.layout.font_size;
                 app.set_layout(EditorLayoutPreferences {
                     content_width_scale,
                     line_height: percent / 100.0,
+                    font_size,
+                });
+            }
+        });
+        let layout_font = self.layout_font.clone();
+        self.listen(&layout_font, "input", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(input) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+                else {
+                    return;
+                };
+                let font_size = input.value().parse::<f32>().unwrap_or(14.0);
+                let mut app = app.borrow_mut();
+                let content_width_scale = app.layout.content_width_scale;
+                let line_height = app.layout.line_height;
+                app.set_layout(EditorLayoutPreferences {
+                    content_width_scale,
+                    line_height,
+                    font_size,
                 });
             }
         });
@@ -1240,14 +1270,23 @@ impl WebApp {
             &format!("{:.0}px", 820.0 * layout.content_width_scale),
         );
         let _ = style.set_property("--line-height", &layout.line_height.to_string());
+        let _ = style.set_property("--font-size", &format!("{}px", layout.font_size));
+        let font_size_label = if (layout.font_size.fract()).abs() < 0.01 {
+            format!("{:.0}px", layout.font_size)
+        } else {
+            format!("{:.1}px", layout.font_size)
+        };
         self.layout_width
             .set_value(&format!("{:.0}", layout.content_width_scale * 100.0));
         self.layout_line
             .set_value(&format!("{:.0}", layout.line_height * 100.0));
+        self.layout_font.set_value(&format!("{}", layout.font_size));
         self.layout_width_value
             .set_text_content(Some(&format!("{:.0}%", layout.content_width_scale * 100.0)));
         self.layout_line_value
             .set_text_content(Some(&format!("{:.2}", layout.line_height)));
+        self.layout_font_value
+            .set_text_content(Some(&font_size_label));
     }
 
     /// 更新排版偏好：实时应用并持久化到浏览器本地。
@@ -3353,6 +3392,13 @@ const SHELL: &str = r#"
       </span>
       <input id="layout-line" type="range" min="120" max="240" step="5" value="175" />
     </label>
+    <label class="layout-row">
+      <span class="layout-row-head">
+        <span data-i18n="web_layout_font_size"></span>
+        <span id="layout-font-value">14px</span>
+      </span>
+      <input id="layout-font" type="range" min="12" max="22" step="0.5" value="14" />
+    </label>
     <button type="button" id="layout-reset" class="layout-reset" data-i18n="web_layout_reset"></button>
   </div>
   <div class="workspace">
@@ -3937,10 +3983,11 @@ fn save_draft(name: &str, markdown: &str) {
     save_drafts(&drafts);
 }
 
-/// Web 端默认排版偏好：行距沿用原样式 1.75。
+/// Web 端默认排版偏好：行距沿用原样式 1.75，正文字号沿用 14px。
 fn web_default_layout() -> EditorLayoutPreferences {
     EditorLayoutPreferences {
         line_height: 1.75,
+        font_size: 14.0,
         ..EditorLayoutPreferences::DEFAULT
     }
 }
@@ -3962,6 +4009,7 @@ fn load_layout_preferences() -> EditorLayoutPreferences {
     EditorLayoutPreferences {
         content_width_scale: read(CONTENT_WIDTH_SCALE_KEY).unwrap_or(defaults.content_width_scale),
         line_height: read(LINE_HEIGHT_KEY).unwrap_or(defaults.line_height),
+        font_size: read(FONT_SIZE_KEY).unwrap_or(defaults.font_size),
     }
     .sanitized_or(defaults)
 }
@@ -3974,6 +4022,7 @@ fn save_layout_preferences(layout: EditorLayoutPreferences) {
             &layout.content_width_scale.to_string(),
         );
         let _ = storage.set_item(LINE_HEIGHT_KEY, &layout.line_height.to_string());
+        let _ = storage.set_item(FONT_SIZE_KEY, &layout.font_size.to_string());
     }
 }
 

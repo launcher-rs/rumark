@@ -25,8 +25,9 @@ use crate::components::{
 };
 use crate::editor_layout::{
     CONTENT_WIDTH_SCALE_DEFAULT, CONTENT_WIDTH_SCALE_MAX, CONTENT_WIDTH_SCALE_MIN,
-    CONTENT_WIDTH_SCALE_STEP, EditorLayoutPreferences, LINE_HEIGHT_DEFAULT, LINE_HEIGHT_MAX,
-    LINE_HEIGHT_MIN, LINE_HEIGHT_STEP,
+    CONTENT_WIDTH_SCALE_STEP, EditorLayoutPreferences, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, LINE_HEIGHT_DEFAULT, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN,
+    LINE_HEIGHT_STEP,
 };
 use crate::i18n::{I18nManager, language_id_from_preferences};
 use crate::theme::{ThemeCatalogEntry, ThemeDimensions, ThemeTypography};
@@ -237,6 +238,8 @@ pub(crate) struct AppPreferences {
     pub(crate) content_width_scale: f32,
     /// 正文行距倍数（默认 1.6）。
     pub(crate) line_height: f32,
+    /// 正文字号（px，默认 17）。
+    pub(crate) font_size: f32,
 }
 
 impl Default for AppPreferences {
@@ -257,6 +260,7 @@ impl Default for AppPreferences {
             use_mirrors: true,
             content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
             line_height: LINE_HEIGHT_DEFAULT,
+            font_size: FONT_SIZE_DEFAULT,
         }
     }
 }
@@ -295,6 +299,7 @@ impl EditorSettings {
                     EditorLayoutPreferences {
                         content_width_scale: p.content_width_scale,
                         line_height: p.line_height,
+                        font_size: p.font_size,
                     }
                     .sanitized(),
                 )
@@ -461,11 +466,21 @@ struct EditorPreferencesFile {
     /// 排版浮点值按两位小数转 f64 写入，避免 f32→f64 的精度尾差让配置比较误判为已变更。
     content_width_scale: f64,
     line_height: f64,
+    font_size: f64,
 }
 
 /// 把排版偏好浮点值规范成两位小数（滑块步长 0.05，两位足够）。
 fn layout_toml_float(value: f32) -> f64 {
     (f64::from(value) * 100.0).round() / 100.0
+}
+
+/// 把正文字号格式化成展示文案：整数不带小数，半像素保留一位。
+fn format_font_size_px(value: f32) -> String {
+    if (value.fract()).abs() < 0.01 {
+        format!("{value:.0} px")
+    } else {
+        format!("{value:.1} px")
+    }
 }
 
 /// 多行文本框内容 → 去尾部斜杠、去空行与重复项的镜像前缀列表。
@@ -540,6 +555,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 image_paste_behavior: value.image_paste_behavior.as_str().into(),
                 content_width_scale: layout_toml_float(value.content_width_scale),
                 line_height: layout_toml_float(value.line_height),
+                font_size: layout_toml_float(value.font_size),
             },
             export: ExportPreferencesFile {
                 include_toc: value.export_include_toc,
@@ -778,6 +794,7 @@ fn app_preferences_from_toml_value(
         content_width_scale: editor_float("content_width_scale")
             .unwrap_or(CONTENT_WIDTH_SCALE_DEFAULT),
         line_height: editor_float("line_height").unwrap_or(LINE_HEIGHT_DEFAULT),
+        font_size: editor_float("font_size").unwrap_or(FONT_SIZE_DEFAULT),
     }
     .sanitized();
     let mut export_include_toc = value
@@ -884,6 +901,7 @@ fn app_preferences_from_toml_value(
         use_mirrors,
         content_width_scale: layout.content_width_scale,
         line_height: layout.line_height,
+        font_size: layout.font_size,
     }
 }
 
@@ -1108,6 +1126,7 @@ fn save_preferences_from_window_with_dirs(
     let layout = layout.sanitized();
     preferences.content_width_scale = layout.content_width_scale;
     preferences.line_height = layout.line_height;
+    preferences.font_size = layout.font_size;
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1156,11 +1175,14 @@ pub(crate) struct PreferencesWindow {
     shortcut_error: Option<String>,
     content_width_scale: f32,
     line_height: f32,
+    font_size: f32,
     saved_content_width_scale: f32,
     saved_line_height: f32,
-    /// 内容宽度与行距滑块（框架 `Slider` 的绑定实体）。
+    saved_font_size: f32,
+    /// 内容宽度、行距与字号滑块（框架 `Slider` 的绑定实体）。
     width_slider: Entity<SliderState>,
     line_height_slider: Entity<SliderState>,
+    font_size_slider: Entity<SliderState>,
     status_bar_enabled: bool,
     status_bar_show_word_count: bool,
     status_bar_show_cursor_position: bool,
@@ -1252,10 +1274,12 @@ impl PreferencesWindow {
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
+            font_size: preferences.font_size,
         }
         .sanitized();
         let content_width_scale = layout.content_width_scale;
         let line_height = layout.line_height;
+        let font_size = layout.font_size;
         let width_slider = cx.new(|_| {
             SliderState::new()
                 .min(CONTENT_WIDTH_SCALE_MIN)
@@ -1270,6 +1294,13 @@ impl PreferencesWindow {
                 .step(LINE_HEIGHT_STEP)
                 .default_value(line_height)
         });
+        let font_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(FONT_SIZE_MIN)
+                .max(FONT_SIZE_MAX)
+                .step(FONT_SIZE_STEP)
+                .default_value(font_size)
+        });
         cx.subscribe(&width_slider, |this, _slider, event, cx| {
             if let SliderEvent::Change(value) = event {
                 this.content_width_scale = value.start();
@@ -1280,6 +1311,13 @@ impl PreferencesWindow {
         cx.subscribe(&line_height_slider, |this, _slider, event, cx| {
             if let SliderEvent::Change(value) = event {
                 this.line_height = value.start();
+                this.preview_layout(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&font_size_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.font_size = value.start();
                 this.preview_layout(cx);
             }
         })
@@ -1304,10 +1342,13 @@ impl PreferencesWindow {
             shortcut_error: None,
             content_width_scale,
             line_height,
+            font_size,
             saved_content_width_scale: content_width_scale,
             saved_line_height: line_height,
+            saved_font_size: font_size,
             width_slider,
             line_height_slider,
+            font_size_slider,
             status_bar_enabled: preferences.status_bar.enabled,
             status_bar_show_word_count: preferences.status_bar.show_word_count,
             status_bar_show_cursor_position: preferences.status_bar.show_cursor_position,
@@ -1346,6 +1387,7 @@ impl PreferencesWindow {
             || self.use_mirrors != self.saved_use_mirrors
             || (self.content_width_scale - self.saved_content_width_scale).abs() > 1e-4
             || (self.line_height - self.saved_line_height).abs() > 1e-4
+            || (self.font_size - self.saved_font_size).abs() > 1e-4
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1353,6 +1395,7 @@ impl PreferencesWindow {
         crate::editor_layout::set_current(EditorLayoutPreferences {
             content_width_scale: self.content_width_scale,
             line_height: self.line_height,
+            font_size: self.font_size,
         });
         cx.refresh_windows();
         cx.notify();
@@ -1430,6 +1473,7 @@ impl PreferencesWindow {
         crate::editor_layout::set_current(EditorLayoutPreferences {
             content_width_scale: self.saved_content_width_scale,
             line_height: self.saved_line_height,
+            font_size: self.saved_font_size,
         });
         cx.refresh_windows();
         window.remove_window();
@@ -1535,6 +1579,7 @@ impl PreferencesWindow {
             EditorLayoutPreferences {
                 content_width_scale: self.content_width_scale,
                 line_height: self.line_height,
+                font_size: self.font_size,
             },
         ) {
             Ok(preferences) => preferences,
@@ -1584,6 +1629,7 @@ impl PreferencesWindow {
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
+            font_size: preferences.font_size,
         }
         .sanitized();
         crate::editor_layout::set_current(layout);
@@ -1619,8 +1665,10 @@ impl PreferencesWindow {
         self.saved_use_mirrors = self.use_mirrors;
         self.content_width_scale = layout.content_width_scale;
         self.line_height = layout.line_height;
+        self.font_size = layout.font_size;
         self.saved_content_width_scale = layout.content_width_scale;
         self.saved_line_height = layout.line_height;
+        self.saved_font_size = layout.font_size;
         cx.notify();
     }
 
@@ -1848,6 +1896,7 @@ impl PreferencesWindow {
         };
         let width_value = format!("{:.0}%", self.content_width_scale * 100.0);
         let line_height_value = format!("{:.2}", self.line_height);
+        let font_size_value = format_font_size_px(self.font_size);
         let page = div()
             .w_full()
             .flex()
@@ -1862,6 +1911,11 @@ impl PreferencesWindow {
                 i18n.t("pref_layout_line_height", &[]),
                 line_height_value,
                 &self.line_height_slider,
+            ))
+            .child(slider_row(
+                i18n.t("pref_layout_font_size", &[]),
+                font_size_value,
+                &self.font_size_slider,
             ))
             .child(
                 div()
@@ -3260,6 +3314,7 @@ mod tests {
             use_mirrors: false,
             content_width_scale: 1.2,
             line_height: 1.9,
+            font_size: 18.5,
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3268,6 +3323,7 @@ mod tests {
         assert_eq!(loaded, preferences);
         assert_eq!(loaded.content_width_scale, 1.2);
         assert_eq!(loaded.line_height, 1.9);
+        assert_eq!(loaded.font_size, 18.5);
 
         let text =
             std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
@@ -3363,6 +3419,7 @@ mod tests {
         let preferences = AppPreferences {
             content_width_scale: 9.0,
             line_height: 0.1,
+            font_size: 99.0,
             ..AppPreferences::default()
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3373,6 +3430,7 @@ mod tests {
             crate::editor_layout::CONTENT_WIDTH_SCALE_MAX
         );
         assert_eq!(loaded.line_height, crate::editor_layout::LINE_HEIGHT_MIN);
+        assert_eq!(loaded.font_size, crate::editor_layout::FONT_SIZE_MAX);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3397,6 +3455,7 @@ mod tests {
             use_mirrors: false,
             content_width_scale: 1.0,
             line_height: 1.6,
+            font_size: 17.0,
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -3414,6 +3473,7 @@ mod tests {
             EditorLayoutPreferences {
                 content_width_scale: 1.25,
                 line_height: 2.0,
+                font_size: 18.0,
             },
             &dirs,
         )
@@ -3421,6 +3481,7 @@ mod tests {
         assert_eq!(saved.default_language_id, "zh-CN");
         assert_eq!(saved.content_width_scale, 1.25);
         assert_eq!(saved.line_height, 2.0);
+        assert_eq!(saved.font_size, 18.0);
         assert_eq!(saved.startup_open, StartupOpenPreference::LastOpenedFile);
         assert_eq!(saved.default_theme_id, "rumark-light");
         assert_eq!(

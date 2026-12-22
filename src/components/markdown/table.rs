@@ -5,7 +5,7 @@
 use rgpui::{Entity, FontStyle, FontWeight, Pixels, SharedString, TextRun, Theme, Window, px};
 
 use crate::components::{Block, InlineTextTree};
-use crate::theme::{ThemeDimensions, ThemeTypography};
+use crate::theme::ThemeDimensions;
 
 /// 表格分隔行声明的水平对齐。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,7 +495,7 @@ fn measure_cell_preferred_width(
         strikethrough: None,
     };
     let runs = measurement_runs(&cache, &base_run);
-    let font_size = px(ThemeTypography::DEFAULT.text_size);
+    let font_size = px(crate::theme::active_typography().text_size);
 
     let text_width = window
         .text_system()
@@ -569,7 +569,7 @@ fn cell_chrome_width() -> Pixels {
 /// 取最小列宽。
 fn minimum_column_width() -> f32 {
     ThemeDimensions::DEFAULT.table_cell_padding_x * 2.0
-        + ThemeTypography::DEFAULT.text_size * 4.0
+        + crate::theme::active_typography().text_size * 4.0
         + 2.0
 }
 

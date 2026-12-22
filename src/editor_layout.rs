@@ -1,4 +1,4 @@
-//! 编辑区排版偏好：内容宽度比例与行距。
+//! 编辑区排版偏好：内容宽度比例、行距与正文字号。
 //!
 //! 桌面偏好窗口与 Web 外观面板共用同一组取值范围与收敛规则。
 //! 运行时值放在进程级原子变量里，渲染路径（文字行高、居中列宽）直接读取，
@@ -28,6 +28,15 @@ pub const LINE_HEIGHT_DEFAULT: f32 = 1.6;
 /// 行距滑块步长。
 pub const LINE_HEIGHT_STEP: f32 = 0.05;
 
+/// 正文字号下限（px）。
+pub const FONT_SIZE_MIN: f32 = 12.0;
+/// 正文字号上限（px）。
+pub const FONT_SIZE_MAX: f32 = 22.0;
+/// 桌面端默认正文字号（与 `ThemeTypography::DEFAULT.text_size` 一致）。
+pub const FONT_SIZE_DEFAULT: f32 = 17.0;
+/// 正文字号滑块步长（px）。
+pub const FONT_SIZE_STEP: f32 = 0.5;
+
 /// 编辑区排版偏好。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorLayoutPreferences {
@@ -35,6 +44,8 @@ pub struct EditorLayoutPreferences {
     pub content_width_scale: f32,
     /// 正文行距倍数。
     pub line_height: f32,
+    /// 正文字号（px，标题与代码字号按同比例缩放）。
+    pub font_size: f32,
 }
 
 impl Default for EditorLayoutPreferences {
@@ -43,6 +54,7 @@ impl Default for EditorLayoutPreferences {
         Self {
             content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
             line_height: LINE_HEIGHT_DEFAULT,
+            font_size: FONT_SIZE_DEFAULT,
         }
     }
 }
@@ -52,6 +64,7 @@ impl EditorLayoutPreferences {
     pub const DEFAULT: Self = Self {
         content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
         line_height: LINE_HEIGHT_DEFAULT,
+        font_size: FONT_SIZE_DEFAULT,
     };
 
     /// 把数值收敛到合法范围；非有限值回退到 `fallback`。
@@ -71,6 +84,12 @@ impl EditorLayoutPreferences {
                 LINE_HEIGHT_MAX,
                 LINE_HEIGHT_DEFAULT,
             ),
+            font_size: sanitize(
+                fallback.font_size,
+                FONT_SIZE_MIN,
+                FONT_SIZE_MAX,
+                FONT_SIZE_DEFAULT,
+            ),
         };
         Self {
             content_width_scale: sanitize(
@@ -84,6 +103,12 @@ impl EditorLayoutPreferences {
                 LINE_HEIGHT_MIN,
                 LINE_HEIGHT_MAX,
                 fallback.line_height,
+            ),
+            font_size: sanitize(
+                self.font_size,
+                FONT_SIZE_MIN,
+                FONT_SIZE_MAX,
+                fallback.font_size,
             ),
         }
     }
@@ -108,12 +133,15 @@ static CONTENT_WIDTH_SCALE_BITS: AtomicU32 =
     AtomicU32::new(f32::to_bits(CONTENT_WIDTH_SCALE_DEFAULT));
 /// 当前正文行距（原子存储，默认 1.6）。
 static LINE_HEIGHT_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(LINE_HEIGHT_DEFAULT));
+/// 当前正文字号（原子存储，默认 17px）。
+static FONT_SIZE_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(FONT_SIZE_DEFAULT));
 
 /// 读取当前生效的排版偏好。
 pub fn current() -> EditorLayoutPreferences {
     EditorLayoutPreferences {
         content_width_scale: content_width_scale(),
         line_height: line_height(),
+        font_size: font_size(),
     }
 }
 
@@ -125,6 +153,7 @@ pub fn set_current(preferences: EditorLayoutPreferences) {
         Ordering::Relaxed,
     );
     LINE_HEIGHT_BITS.store(f32::to_bits(preferences.line_height), Ordering::Relaxed);
+    FONT_SIZE_BITS.store(f32::to_bits(preferences.font_size), Ordering::Relaxed);
 }
 
 /// 当前内容宽度比例。
@@ -137,6 +166,11 @@ pub fn line_height() -> f32 {
     f32::from_bits(LINE_HEIGHT_BITS.load(Ordering::Relaxed))
 }
 
+/// 当前正文字号（px）。
+pub fn font_size() -> f32 {
+    f32::from_bits(FONT_SIZE_BITS.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,10 +180,13 @@ mod tests {
         let defaults = EditorLayoutPreferences::default();
         assert_eq!(defaults.content_width_scale, 1.0);
         assert_eq!(defaults.line_height, 1.6);
+        assert_eq!(defaults.font_size, 17.0);
         assert!(CONTENT_WIDTH_SCALE_MIN < defaults.content_width_scale);
         assert!(defaults.content_width_scale < CONTENT_WIDTH_SCALE_MAX);
         assert!(LINE_HEIGHT_MIN < defaults.line_height);
         assert!(defaults.line_height < LINE_HEIGHT_MAX);
+        assert!(FONT_SIZE_MIN < defaults.font_size);
+        assert!(defaults.font_size < FONT_SIZE_MAX);
     }
 
     #[test]
@@ -157,18 +194,22 @@ mod tests {
         let low = EditorLayoutPreferences {
             content_width_scale: 0.1,
             line_height: 0.5,
+            font_size: 4.0,
         }
         .sanitized();
         assert_eq!(low.content_width_scale, CONTENT_WIDTH_SCALE_MIN);
         assert_eq!(low.line_height, LINE_HEIGHT_MIN);
+        assert_eq!(low.font_size, FONT_SIZE_MIN);
 
         let high = EditorLayoutPreferences {
             content_width_scale: 9.0,
             line_height: 5.0,
+            font_size: 80.0,
         }
         .sanitized();
         assert_eq!(high.content_width_scale, CONTENT_WIDTH_SCALE_MAX);
         assert_eq!(high.line_height, LINE_HEIGHT_MAX);
+        assert_eq!(high.font_size, FONT_SIZE_MAX);
     }
 
     #[test]
@@ -176,14 +217,17 @@ mod tests {
         let base = EditorLayoutPreferences {
             content_width_scale: 1.0,
             line_height: 1.75,
+            font_size: 15.0,
         };
         let broken = EditorLayoutPreferences {
             content_width_scale: f32::NAN,
             line_height: f32::INFINITY,
+            font_size: f32::NAN,
         };
         let fixed = broken.sanitized_or(base);
         assert_eq!(fixed.content_width_scale, base.content_width_scale);
         assert_eq!(fixed.line_height, base.line_height);
+        assert_eq!(fixed.font_size, base.font_size);
     }
 
     #[test]
@@ -192,16 +236,20 @@ mod tests {
         set_current(EditorLayoutPreferences {
             content_width_scale: 1.25,
             line_height: 2.0,
+            font_size: 19.5,
         });
         assert_eq!(content_width_scale(), 1.25);
         assert_eq!(line_height(), 2.0);
+        assert_eq!(font_size(), 19.5);
 
         set_current(EditorLayoutPreferences {
             content_width_scale: f32::NAN,
             line_height: 99.0,
+            font_size: f32::NAN,
         });
         assert_eq!(content_width_scale(), 1.0);
         assert_eq!(line_height(), LINE_HEIGHT_MAX);
+        assert_eq!(font_size(), FONT_SIZE_DEFAULT);
         set_current(previous);
     }
 }
