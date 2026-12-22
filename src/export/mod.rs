@@ -73,6 +73,13 @@ pub(crate) fn standalone_html_document(body: &str, title: &str) -> String {
     )
 }
 
+/// 导出 HTML 的内嵌样式原文（Web 打印时也注入同一份样式）。
+#[cfg(any(target_family = "wasm", test))]
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) fn standalone_html_style() -> &'static str {
+    STYLE
+}
+
 /// 导出 HTML 的内嵌样式：与 Web 编辑器的 `md-*` 类名保持一致。
 #[cfg(any(target_family = "wasm", test))]
 const STYLE: &str = "\

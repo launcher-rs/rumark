@@ -1544,15 +1544,27 @@ impl WebApp {
         self.commit_tab();
         self.cancel_overlays();
         self.render_preview();
-        let root = self.root.clone();
         let preview = self.preview.clone();
-        spawn_after_mermaid_settles(root.clone(), 8000, move || {
+        spawn_after_mermaid_settles(self.root.clone(), 8000, move || {
             normalize_preview_svgs(&preview);
-            root.set_attribute("data-print", "preview").ok();
+            // 打印用独立容器承载纯正文，并注入与 HTML 导出一致的内嵌样式：
+            // 应用本身是「固定视口 + 内部滚动」，直接在它上面打印容易被分页裁切。
+            let doc = document();
+            let Some(parent) = doc.body() else {
+                return;
+            };
+            let style = element(&doc, "style", "");
+            style.set_text_content(Some(crate::export::standalone_html_style()));
+            let print_doc = element(&doc, "div", "md-doc");
+            print_doc.set_id("print-doc");
+            print_doc.set_inner_html(&clean_preview_html(&preview));
+            let _ = parent.append_child(&style);
+            let _ = parent.append_child(&print_doc);
             if let Some(window) = web_sys::window() {
                 let _ = window.print();
             }
-            root.remove_attribute("data-print").ok();
+            let _ = parent.remove_child(&print_doc);
+            let _ = parent.remove_child(&style);
         });
     }
 

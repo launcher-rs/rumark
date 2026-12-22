@@ -1579,93 +1579,40 @@
         }
       }
 
-      /* 打印 / 导出 PDF：只保留正文（预览面板），隐藏工具栏、标签、大纲与状态栏。 */
+      /* 打印 / 导出 PDF：隐藏整个应用，只打印临时容器 #print-doc（内含导出样式）。 */
+      #print-doc {
+        display: none;
+      }
+
       @media print {
         @page {
           /* 边距必须为 0：Chrome 的页眉页脚（URL / 页码）画在页面边距里，
-             只要保留边距就会带上仓库地址。正文留白改由 .doc 的内边距承担。 */
+             只要保留边距就会带上仓库地址。正文留白由 #print-doc 的内边距承担。 */
           margin: 0;
         }
 
         html,
         body {
-          /* 屏幕布局是「固定视口 + 内部滚动」，打印必须放开高度与裁剪，否则只出第一页。 */
           height: auto !important;
           overflow: visible !important;
           background: #fff !important;
           color: #000 !important;
         }
 
-        .toolbar,
-        .tabs,
-        .outline-pane,
-        .statusbar,
-        .theme-popup,
-        .context-menu,
-        .dialog-backdrop,
-        #draft-panel,
-        #find-bar,
-        #boot,
-        .source-pane,
-        .live-pane,
-        .resize-handle {
-          display: none !important;
-        }
-
+        /* 应用本身是固定视口布局，完全不参与打印。 */
         .app {
-          position: static !important;
-          inset: auto !important;
-          height: auto !important;
-          overflow: visible !important;
-        }
-
-        /* Mermaid 源码折叠块只在编辑时有用，打印 / 导出只保留渲染结果。 */
-        .md-mermaid-source-wrap {
           display: none !important;
         }
 
-        .workspace {
-          position: static !important;
+        #print-doc {
           display: block !important;
-          height: auto !important;
-          padding: 0 !important;
-        }
-
-        .doc-area {
-          display: block !important;
-          height: auto !important;
-          min-height: 0 !important;
-        }
-
-        /* 打印动作前会在根元素上写 data-print="preview"，强制显示预览面板。 */
-        .app[data-print="preview"] .preview-pane {
-          display: block !important;
-          flex: none !important;
-          height: auto !important;
-          overflow: visible !important;
-        }
-
-        .doc {
           max-width: none !important;
-          width: auto !important;
-          height: auto !important;
           margin: 0 !important;
-          /* @page 边距为 0，正文留白放在这里，避免内容贴纸边。 */
           padding: 16mm 14mm !important;
-          overflow: visible !important;
-          flex: none !important;
         }
 
-        /* 宽图表按版心等比缩放，避免右侧被裁掉；容器不再裁剪。 */
-        .md-mermaid-block,
-        .md-mermaid-preview {
-          overflow: visible !important;
-          width: 100% !important;
-        }
-
-        /* SVG 带 width 属性时 max-width 不足以收缩，直接强制 100% 由 viewBox 等比缩放；
-           同时限制最大高度，超高的时序图也不会被分页截断。 */
-        .md-mermaid-preview svg {
+        /* 宽图表按版心等比缩放，避免被裁切；高图限制最大高度。 */
+        #print-doc .md-mermaid-preview svg {
           display: block !important;
           width: 100% !important;
           max-width: 100% !important;
@@ -1673,12 +1620,12 @@
           max-height: 235mm !important;
         }
 
-        .doc img {
+        #print-doc img {
           max-width: 100% !important;
           height: auto !important;
         }
 
-        .md-block {
+        #print-doc .md-block {
           break-inside: avoid;
         }
       }
