@@ -622,6 +622,7 @@ impl Editor {
             self.sync_workspace_models(cx);
             window.activate_window();
         }
+        self.sync_view_menu(cx);
         cx.notify();
     }
 
@@ -646,6 +647,7 @@ impl Editor {
         if !self.workspace.is_open {
             self.set_side_panels(true, self.workspace.outline_panel_open);
             self.sync_workspace_models(cx);
+            self.sync_view_menu(cx);
         }
         self.open_workspace_search(window, cx);
         window.activate_window();

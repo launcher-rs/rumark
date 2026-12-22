@@ -31,6 +31,8 @@
   "menu_theme": "主题",
   "menu_view": "视图",
   "menu_theme_more": "更多主题",
+  "menu_exit_focus_mode": "退出专注模式",
+  "menu_exit_typewriter_mode": "退出打字机模式",
   "menu_help": "帮助",
   "menu_language_add_config": "添加语言配置",
   "menu_theme_add_config": "添加主题包",

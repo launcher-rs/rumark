@@ -740,18 +740,42 @@ async fn view_actions_toggle_focus_and_typewriter_modes(cx: &mut TestAppContext)
     cx.dispatch_action(ToggleFocusMode);
     redraw(cx);
     editor.read_with(cx, |editor, _| assert!(editor.focus_mode));
+    cx.update(|_, cx| {
+        assert!(
+            *cx.global::<crate::app_menu::ViewMenuState>()
+                == crate::app_menu::ViewMenuState {
+                    focus_mode: true,
+                    ..Default::default()
+                }
+        );
+    });
 
     cx.dispatch_action(ToggleFocusMode);
     redraw(cx);
     editor.read_with(cx, |editor, _| assert!(!editor.focus_mode));
+    cx.update(|_, cx| {
+        assert!(!cx.global::<crate::app_menu::ViewMenuState>().focus_mode);
+    });
 
     cx.dispatch_action(ToggleTypewriterMode);
     redraw(cx);
     editor.read_with(cx, |editor, _| assert!(editor.typewriter_mode));
+    cx.update(|_, cx| {
+        assert!(
+            cx.global::<crate::app_menu::ViewMenuState>()
+                .typewriter_mode
+        );
+    });
 
     cx.dispatch_action(ToggleTypewriterMode);
     redraw(cx);
     editor.read_with(cx, |editor, _| assert!(!editor.typewriter_mode));
+    cx.update(|_, cx| {
+        assert!(
+            !cx.global::<crate::app_menu::ViewMenuState>()
+                .typewriter_mode
+        );
+    });
 }
 
 #[rgpui::test]

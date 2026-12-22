@@ -9,6 +9,7 @@ use rgpui::*;
 
 use super::Editor;
 use super::render::push_owned_menu_items;
+use crate::i18n::I18nManager;
 
 impl Editor {
     /// 构建标题栏中的一个菜单触发器及其展开的菜单层。
@@ -90,9 +91,18 @@ impl Editor {
         if self.titlebar_menu_open == Some(index) {
             return;
         }
-        let Some(menu) = cx.get_menus().and_then(|menus| menus.get(index).cloned()) else {
+        let Some(mut menu) = cx.get_menus().and_then(|menus| menus.get(index).cloned()) else {
             return;
         };
+        // 「视图」菜单按编辑器当前状态重建，保证勾选与「退出…」文案始终最新。
+        let i18n = cx.global::<I18nManager>().snapshot();
+        let view_menu_name = i18n.t("menu_view", &[]);
+        if menu.name.as_ref() == view_menu_name.as_str() {
+            menu.items = crate::app_menu::build_view_items(&i18n, self.view_menu_state())
+                .into_iter()
+                .map(MenuItem::owned)
+                .collect();
+        }
 
         // 从文档切到菜单时记下焦点，整组菜单收起后归还。
         if self.titlebar_menu_open.is_none() {

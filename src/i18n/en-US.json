@@ -31,6 +31,8 @@
   "menu_theme": "Theme",
   "menu_view": "View",
   "menu_theme_more": "More Themes",
+  "menu_exit_focus_mode": "Exit Focus Mode",
+  "menu_exit_typewriter_mode": "Exit Typewriter Mode",
   "menu_help": "Help",
   "menu_language_add_config": "Add Language Config",
   "menu_theme_add_config": "Add Theme Config",

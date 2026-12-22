@@ -1917,7 +1917,7 @@ impl Render for Editor {
             };
             base.child(titlebar.child(titlebar_content))
         } else {
-            // 专注模式下不绘制标题栏；用 Ctrl+Shift+F 或 Esc 退出。
+            // 专注模式下不绘制标题栏；用右上角「退出专注模式」按钮、Ctrl+Shift+F 或 Esc 退出。
             base
         };
         let workspace_width =
@@ -2065,6 +2065,22 @@ impl Render for Editor {
             self.render_busy_indicator(&theme, &i18n),
             |this, indicator| this.child(indicator),
         );
+        // 专注模式不绘制标题栏与状态栏，右上角保留一个轻量「退出专注模式」按钮，
+        // 与 Esc / 快捷键一起提供回到正常模式的显式入口。
+        #[cfg(not(target_os = "android"))]
+        let base = if self.focus_mode {
+            base.child(
+                div().absolute().top(px(10.0)).right(px(14.0)).child(
+                    Button::new("focus-mode-exit")
+                        .label(i18n.t("menu_exit_focus_mode", &[]))
+                        .ghost()
+                        .compact()
+                        .on_click(cx.listener(Self::on_exit_focus_mode_click)),
+                ),
+            )
+        } else {
+            base
+        };
         // 未保存/替换确认已迁框架 `Dialog`（由对话框层渲染，此处只挂载）。
         base.when_some(Root::render_dialog_layer(window, cx), |this, layer| {
             this.child(layer)

@@ -397,6 +397,21 @@ impl Editor {
         self.toggle_view_mode(cx);
     }
 
+    /// 当前「视图」菜单相关的开关状态。
+    pub(crate) fn view_menu_state(&self) -> crate::app_menu::ViewMenuState {
+        crate::app_menu::ViewMenuState {
+            focus_mode: self.focus_mode,
+            typewriter_mode: self.typewriter_mode,
+            source_view: matches!(self.view_mode, ViewMode::Source),
+            workspace_open: self.workspace.is_open,
+        }
+    }
+
+    /// 把当前视图开关同步到全局菜单（勾选与「退出…」文案随之更新）。
+    pub(super) fn sync_view_menu(&self, cx: &mut Context<Self>) {
+        crate::app_menu::sync_view_menu_state(cx, self.view_menu_state());
+    }
+
     /// 切换专注模式（隐藏标题栏 / 工作区 / 大纲 / 状态栏，只留正文）。
     pub(crate) fn on_toggle_focus_mode(
         &mut self,
@@ -411,7 +426,20 @@ impl Editor {
             self.workspace.is_open = false;
             self.workspace.outline_panel_open = false;
         }
+        self.sync_view_menu(cx);
         cx.notify();
+    }
+
+    /// 点击专注模式右上角「退出专注模式」按钮：回到正常模式。
+    pub(crate) fn on_exit_focus_mode_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_mode {
+            self.on_toggle_focus_mode(&crate::components::ToggleFocusMode, window, cx);
+        }
     }
 
     /// 切换打字机模式：输入时把光标行保持在视口中央。
@@ -425,6 +453,7 @@ impl Editor {
         if self.typewriter_mode {
             self.request_active_block_scroll_into_view(cx);
         }
+        self.sync_view_menu(cx);
         cx.notify();
     }
 
@@ -551,6 +580,7 @@ impl Editor {
         self.dismiss_contextual_overlays(cx);
         self.sync_table_axis_visuals(cx);
         self.refresh_stable_document_snapshot(cx);
+        self.sync_view_menu(cx);
         cx.notify();
     }
 

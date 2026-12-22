@@ -78,6 +78,34 @@ pub(crate) struct MobileMenus(pub(crate) Vec<OwnedMenu>);
 
 impl Global for MobileMenus {}
 
+/// 「视图」菜单的当前勾选状态，由活动编辑器在切换相关模式时同步。
+///
+/// 菜单是应用级全局数据，而专注 / 打字机 / 视图模式 / 工作区是窗口级状态；
+/// 这里保留最近一次同步的值，让「视图」菜单能显示勾选与「退出专注模式」
+/// 这类动态文案，而不是永远只有「切换…」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewMenuState {
+    pub(crate) focus_mode: bool,
+    pub(crate) typewriter_mode: bool,
+    pub(crate) source_view: bool,
+    pub(crate) workspace_open: bool,
+}
+
+impl Global for ViewMenuState {}
+
+/// 同步「视图」菜单状态；状态变化时重建菜单让勾选与文案立即更新。
+pub(crate) fn sync_view_menu_state(cx: &mut App, state: ViewMenuState) {
+    let changed = !cx.has_global::<ViewMenuState>() || *cx.global::<ViewMenuState>() != state;
+    if !changed {
+        return;
+    }
+    cx.set_global(state);
+    // 极简上下文（部分单测）可能尚未初始化 i18n 或主题全局，此时只记录状态。
+    if cx.has_global::<I18nManager>() && cx.has_global::<Theme>() {
+        install_menus(cx);
+    }
+}
+
 /// 正在逐窗处理的应用退出请求。
 #[derive(Default)]
 struct PendingApplicationQuit(bool);
@@ -1084,12 +1112,57 @@ const COMMON_THEME_IDS: &[&str] = &[
     "Solarized Dark",
 ];
 
-/// 按主题、语言与最近文件构造全部菜单。
+/// 构造「视图」菜单项：按当前状态勾选开关项，已开启的专注 / 打字机模式
+/// 文案改为「退出…」，让用户一眼看出怎样回到正常模式。
+pub(crate) fn build_view_items(
+    i18n: &crate::i18n::I18nSnapshot,
+    state: ViewMenuState,
+) -> Vec<MenuItem> {
+    let focus_label = if state.focus_mode {
+        i18n.t("menu_exit_focus_mode", &[])
+    } else {
+        i18n.t("keys_toggle_focus_mode", &[])
+    };
+    let typewriter_label = if state.typewriter_mode {
+        i18n.t("menu_exit_typewriter_mode", &[])
+    } else {
+        i18n.t("keys_toggle_typewriter_mode", &[])
+    };
+    vec![
+        MenuItem::action(i18n.t("keys_toggle_view_mode", &[]), ToggleViewMode)
+            .checked(state.source_view),
+        MenuItem::action(i18n.t("keys_toggle_workspace", &[]), ToggleWorkspace)
+            .checked(state.workspace_open),
+        MenuItem::separator(),
+        MenuItem::action(focus_label, ToggleFocusMode).checked(state.focus_mode),
+        MenuItem::action(typewriter_label, ToggleTypewriterMode).checked(state.typewriter_mode),
+    ]
+}
+
+/// 按主题、语言与最近文件构造全部菜单（视图菜单使用默认未勾选状态，测试用）。
+#[cfg(test)]
 fn build_menus(
     active_theme_id: &str,
     theme_entries: &[crate::theme::ThemeCatalogEntry],
     i18n_manager: &I18nManager,
     recent_files: &[PathBuf],
+) -> Vec<Menu> {
+    build_menus_with_view_state(
+        active_theme_id,
+        theme_entries,
+        i18n_manager,
+        recent_files,
+        ViewMenuState::default(),
+    )
+}
+
+/// 按主题、语言、最近文件与当前视图状态构造全部菜单。
+fn build_menus_with_view_state(
+    active_theme_id: &str,
+    theme_entries: &[crate::theme::ThemeCatalogEntry],
+    i18n_manager: &I18nManager,
+    recent_files: &[PathBuf],
+    view_state: ViewMenuState,
 ) -> Vec<Menu> {
     let theme_action = |entry: &crate::theme::ThemeCatalogEntry| -> MenuItem {
         let label = if entry.id.as_str() == active_theme_id {
@@ -1361,22 +1434,7 @@ fn build_menus(
         MenuItem::action(i18n_manager.t("menu_help_about", &[]), ShowAbout),
     ];
 
-    let view_items = vec![
-        MenuItem::action(i18n_manager.t("keys_toggle_view_mode", &[]), ToggleViewMode),
-        MenuItem::action(
-            i18n_manager.t("keys_toggle_workspace", &[]),
-            ToggleWorkspace,
-        ),
-        MenuItem::separator(),
-        MenuItem::action(
-            i18n_manager.t("keys_toggle_focus_mode", &[]),
-            ToggleFocusMode,
-        ),
-        MenuItem::action(
-            i18n_manager.t("keys_toggle_typewriter_mode", &[]),
-            ToggleTypewriterMode,
-        ),
-    ];
+    let view_items = build_view_items(&i18n_manager.snapshot(), view_state);
 
     let mut menus = initial_menus;
     menus.extend([
@@ -1408,11 +1466,17 @@ fn build_menus(
 pub(crate) fn install_menus(cx: &mut App) {
     let recent_files = recent_files_for_menu();
     let theme_entries = crate::theme::available_theme_catalog(cx);
-    let menus = build_menus(
+    let view_state = if cx.has_global::<ViewMenuState>() {
+        *cx.global::<ViewMenuState>()
+    } else {
+        ViewMenuState::default()
+    };
+    let menus = build_menus_with_view_state(
         &crate::theme::active_theme_id(cx),
         &theme_entries,
         cx.global::<I18nManager>(),
         &recent_files,
+        view_state,
     );
     #[cfg(target_os = "android")]
     {
@@ -1679,6 +1743,7 @@ pub(crate) fn init(cx: &mut App) {
     }
     cx.set_global(MenuState::default());
     cx.set_global(PendingApplicationQuit::default());
+    cx.set_global(ViewMenuState::default());
     let subscription = cx.on_window_closed(handle_window_closed);
     cx.global_mut::<MenuState>().window_closed_subscription = Some(subscription);
 
@@ -2384,5 +2449,42 @@ mod tests {
             }
             _ => panic!("expected about action item"),
         }
+    }
+
+    #[test]
+    fn view_menu_marks_active_modes_and_offers_exit_labels() {
+        let i18n_manager = I18nManager::default();
+        let entries = crate::theme::bundled_theme_catalog();
+        let active = super::ViewMenuState {
+            focus_mode: true,
+            typewriter_mode: true,
+            source_view: true,
+            workspace_open: true,
+        };
+        let menus =
+            super::build_menus_with_view_state(THEME_ID_DARK, &entries, &i18n_manager, &[], active);
+        let view_items = &menus[VIEW_MENU_INDEX].items;
+        assert_eq!(view_items.len(), 5);
+        assert!(view_items[0].is_checked());
+        assert!(view_items[1].is_checked());
+        assert!(matches!(view_items[2], MenuItem::Separator));
+        assert_eq!(action_name(&view_items[3]), "Exit Focus Mode");
+        assert!(view_items[3].is_checked());
+        assert_eq!(action_name(&view_items[4]), "Exit Typewriter Mode");
+        assert!(view_items[4].is_checked());
+
+        // 关闭后回到「切换…」文案且不勾选。
+        let inactive = super::build_menus_with_view_state(
+            THEME_ID_DARK,
+            &entries,
+            &i18n_manager,
+            &[],
+            super::ViewMenuState::default(),
+        );
+        let view_items = &inactive[VIEW_MENU_INDEX].items;
+        assert!(!view_items[0].is_checked());
+        assert_eq!(action_name(&view_items[3]), "Toggle Focus Mode");
+        assert!(!view_items[3].is_checked());
+        assert_eq!(action_name(&view_items[4]), "Toggle Typewriter Mode");
     }
 }

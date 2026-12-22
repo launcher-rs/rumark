@@ -177,6 +177,7 @@ impl Editor {
         } else if self.focus_mode {
             // 专注模式下按 Esc 退出，不继续向上传播。
             self.focus_mode = false;
+            self.sync_view_menu(cx);
             cx.notify();
             cx.stop_propagation();
         } else {

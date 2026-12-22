@@ -391,6 +391,7 @@ impl Editor {
         self.read_mode = false;
         self.read_mode_restore_focus = None;
         self.view_mode = ViewMode::Rendered;
+        self.sync_view_menu(cx);
         self.document.replace_roots(roots, cx);
         self.table_cells.clear();
         if was_deferred_load {
