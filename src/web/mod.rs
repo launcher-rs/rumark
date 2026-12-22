@@ -13,7 +13,7 @@ use std::rc::Rc;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{
     Document, DragEvent, Element, Event, EventTarget, HtmlElement, HtmlInputElement,
-    HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
+    HtmlSelectElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
 use crate::editor_layout::EditorLayoutPreferences;
@@ -39,6 +39,92 @@ const TYPEWRITER_KEY: &str = "rumark-web-typewriter";
 const CONTENT_WIDTH_SCALE_KEY: &str = "rumark-web-content-width-scale";
 const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
 const FONT_SIZE_KEY: &str = "rumark-web-font-size";
+const PRINT_PAGE_KEY: &str = "rumark-web-print-page";
+
+/// Web 打印页面设置：纸张、方向与页边距（毫米），保存在浏览器本地。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrintPageSettings {
+    paper: String,
+    landscape: bool,
+    margin_mm: u32,
+}
+
+impl Default for PrintPageSettings {
+    fn default() -> Self {
+        Self {
+            paper: "a4".to_string(),
+            landscape: false,
+            margin_mm: 0,
+        }
+    }
+}
+
+impl PrintPageSettings {
+    /// 读取本地保存的设置，非法值回退默认。
+    fn load() -> Self {
+        let value = web_sys::window()
+            .and_then(|window| window.local_storage().ok())
+            .flatten()
+            .and_then(|storage| storage.get_item(PRINT_PAGE_KEY).ok().flatten());
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let mut parts = value.split('|');
+        let paper = match parts.next().unwrap_or("a4") {
+            "a5" => "a5",
+            "letter" => "letter",
+            _ => "a4",
+        }
+        .to_string();
+        let landscape = parts.next() == Some("landscape");
+        let margin_mm = parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(30);
+        Self {
+            paper,
+            landscape,
+            margin_mm,
+        }
+    }
+
+    fn save(&self) {
+        if let Some(Some(storage)) =
+            web_sys::window().and_then(|window| window.local_storage().ok())
+        {
+            let orientation = if self.landscape {
+                "landscape"
+            } else {
+                "portrait"
+            };
+            let _ = storage.set_item(
+                PRINT_PAGE_KEY,
+                &format!("{}|{orientation}|{}", self.paper, self.margin_mm),
+            );
+        }
+    }
+
+    /// 生成打印专用样式：页面尺寸 / 方向与边距。
+    ///
+    /// 边距为 0 时改用正文容器内边距，既保留视觉留白，又不给浏览器页眉页脚留位置。
+    fn css(&self) -> String {
+        let orientation = if self.landscape {
+            "landscape"
+        } else {
+            "portrait"
+        };
+        let padding = if self.margin_mm == 0 {
+            "16mm 14mm"
+        } else {
+            "0"
+        };
+        format!(
+            "@media print {{\n  @page {{ size: {} {}; margin: {}mm; }}\n  #print-doc {{ padding: {padding} !important; }}\n}}\n",
+            self.paper, orientation, self.margin_mm
+        )
+    }
+}
 
 const SAMPLE_MD: &str = r#"# Rumark Web
 
@@ -175,6 +261,16 @@ struct WebApp {
     export_popup: HtmlElement,
     more_toggle: HtmlElement,
     more_popup: HtmlElement,
+    print_dialog: HtmlElement,
+    print_paper: HtmlSelectElement,
+    print_orientation: HtmlSelectElement,
+    print_margin: HtmlInputElement,
+    print_margin_value: HtmlElement,
+    /// 注入到 `<head>` 的动态打印样式（@page 尺寸与边距）。
+    print_page_style: HtmlElement,
+    print_page: PrintPageSettings,
+    /// 打开页面设置时的快照：取消时恢复。
+    print_page_snapshot: Option<PrintPageSettings>,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -283,6 +379,25 @@ impl WebApp {
             export_popup: query_el("#export-popup"),
             more_toggle: query_el("#more-toggle"),
             more_popup: query_el("#more-popup"),
+            print_dialog: query_el("#print-dialog-backdrop"),
+            print_paper: query_el("#print-paper")
+                .dyn_into::<HtmlSelectElement>()
+                .expect("纸张选择框"),
+            print_orientation: query_el("#print-orientation")
+                .dyn_into::<HtmlSelectElement>()
+                .expect("方向选择框"),
+            print_margin: query_input("#print-margin"),
+            print_margin_value: query_el("#print-margin-value"),
+            print_page_style: {
+                let style = element(&doc, "style", "");
+                style.set_id("print-page-style");
+                if let Some(head) = doc.query_selector("head").ok().flatten() {
+                    let _ = head.append_child(&style);
+                }
+                style
+            },
+            print_page: PrintPageSettings::load(),
+            print_page_snapshot: None,
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -321,6 +436,7 @@ impl WebApp {
         app.apply_i18n();
         app.restore_theme();
         app.apply_layout();
+        app.apply_print_page_settings();
         app.apply_focus_mode();
         app.apply_typewriter_mode();
 
@@ -569,6 +685,77 @@ impl WebApp {
                     let mut app = app.borrow_mut();
                     app.hide_more_menu();
                     app.run_action(&action);
+                }
+            }
+        });
+
+        // 打印页面设置：纸张 / 方向 / 边距即时生效并保存到浏览器本地。
+        let print_paper = self.print_paper.clone();
+        self.listen(&print_paper, "change", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Some(select) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlSelectElement>().ok())
+                {
+                    let mut app = app.borrow_mut();
+                    app.print_page.paper = select.value();
+                    app.print_page.save();
+                    app.apply_print_page_settings();
+                }
+            }
+        });
+        let print_orientation = self.print_orientation.clone();
+        self.listen(&print_orientation, "change", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Some(select) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlSelectElement>().ok())
+                {
+                    let mut app = app.borrow_mut();
+                    app.print_page.landscape = select.value() == "landscape";
+                    app.print_page.save();
+                    app.apply_print_page_settings();
+                }
+            }
+        });
+        let print_margin = self.print_margin.clone();
+        self.listen(&print_margin, "input", {
+            let app = app.clone();
+            move |event: Event| {
+                if let Some(input) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+                {
+                    let mut app = app.borrow_mut();
+                    app.print_page.margin_mm = input.value().parse::<u32>().unwrap_or(0).min(30);
+                    app.print_page.save();
+                    app.apply_print_page_settings();
+                }
+            }
+        });
+        let print_dialog = self.print_dialog.clone();
+        self.listen(&print_dialog, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let target = event.target().and_then(|node| event_element(&node));
+                let action = target
+                    .as_ref()
+                    .and_then(|el| el.closest("[data-print-action]").ok().flatten())
+                    .map(|el| attr(&el, "data-print-action"));
+                let mut app = app.borrow_mut();
+                match action.as_deref() {
+                    Some("confirm") => app.close_print_dialog(false),
+                    Some("cancel") => app.close_print_dialog(true),
+                    // 点击遮罩空白处等价于取消。
+                    _ if target
+                        .as_ref()
+                        .is_some_and(|el| el.id() == "print-dialog-backdrop") =>
+                    {
+                        app.close_print_dialog(true)
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1480,6 +1667,45 @@ impl WebApp {
         self.export_popup.set_attribute("hidden", "").ok();
     }
 
+    /// 把打印页面设置同步到下拉框、滑块与动态样式。
+    fn apply_print_page_settings(&self) {
+        self.print_page_style
+            .set_text_content(Some(&self.print_page.css()));
+        self.print_paper.set_value(&self.print_page.paper);
+        self.print_orientation
+            .set_value(if self.print_page.landscape {
+                "landscape"
+            } else {
+                "portrait"
+            });
+        self.print_margin
+            .set_value(&self.print_page.margin_mm.to_string());
+        self.print_margin_value
+            .set_text_content(Some(&format!("{} mm", self.print_page.margin_mm)));
+    }
+
+    /// 打开打印页面设置对话框（记录当前值供取消时恢复）。
+    fn open_print_dialog(&mut self) {
+        self.print_page_snapshot = Some(self.print_page.clone());
+        self.print_dialog.remove_attribute("hidden").ok();
+    }
+
+    /// 关闭页面设置对话框；`restore` 为真时撤销未确认的修改。
+    fn close_print_dialog(&mut self, restore: bool) {
+        if restore && let Some(snapshot) = self.print_page_snapshot.take() {
+            self.print_page = snapshot;
+            self.apply_print_page_settings();
+        }
+        self.print_page_snapshot = None;
+        self.print_dialog.set_attribute("hidden", "").ok();
+    }
+
+    /// 直接隐藏（Esc / 点击遮罩），保留已生效的设置。
+    fn hide_print_dialog(&mut self) {
+        self.print_page_snapshot = None;
+        self.print_dialog.set_attribute("hidden", "").ok();
+    }
+
     /// 开合「更多」菜单，同时收起其他浮层。
     fn toggle_more_menu(&mut self) {
         self.hide_export_menu();
@@ -1504,6 +1730,7 @@ impl WebApp {
             "markdown" => self.download_file(),
             "html" => self.export_html_file(),
             "pdf" => self.print_to_pdf(),
+            "page-setup" => self.open_print_dialog(),
             _ => {}
         }
     }
@@ -3569,6 +3796,7 @@ impl WebApp {
         self.hide_layout_menu();
         self.hide_export_menu();
         self.hide_more_menu();
+        self.hide_print_dialog();
         if self.pending_close.take().is_some() {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
@@ -3785,6 +4013,7 @@ const SHELL: &str = r#"
     <button type="button" data-export="markdown" data-i18n="web_export_markdown">下载 Markdown</button>
     <button type="button" data-export="html" data-i18n="web_export_html">下载 HTML</button>
     <button type="button" data-export="pdf" data-i18n="web_export_pdf">打印 / 导出 PDF</button>
+    <button type="button" data-export="page-setup" data-i18n="web_export_page_setup">页面设置…</button>
   </div>
   <div id="more-popup" class="theme-popup" hidden>
     <button type="button" data-action="focus" data-i18n="web_focus" data-i18n-title="web_tip_focus"></button>
@@ -3937,6 +4166,35 @@ const SHELL: &str = r#"
       <div class="dialog-actions">
         <button data-table-action="confirm" data-i18n="web_table_confirm"></button>
         <button data-table-action="cancel" data-i18n="web_cancel"></button>
+      </div>
+    </div>
+  </div>
+  <div class="dialog-backdrop" id="print-dialog-backdrop" hidden>
+    <div class="dialog print-dialog">
+      <div class="dialog-title" data-i18n="web_print_setup_title"></div>
+      <div class="table-fields">
+        <label><span data-i18n="web_print_paper"></span>
+          <select id="print-paper">
+            <option value="a4">A4</option>
+            <option value="a5">A5</option>
+            <option value="letter">Letter</option>
+          </select>
+        </label>
+        <label><span data-i18n="web_print_orientation"></span>
+          <select id="print-orientation">
+            <option value="portrait" data-i18n="web_print_portrait"></option>
+            <option value="landscape" data-i18n="web_print_landscape"></option>
+          </select>
+        </label>
+        <label><span data-i18n="web_print_margin"></span>
+          <input id="print-margin" type="range" min="0" max="30" step="1" value="0" />
+          <span id="print-margin-value">0 mm</span>
+        </label>
+      </div>
+      <div class="dialog-note" data-i18n="web_print_margin_hint"></div>
+      <div class="dialog-actions">
+        <button data-print-action="confirm" data-i18n="web_print_apply"></button>
+        <button data-print-action="cancel" data-i18n="web_cancel"></button>
       </div>
     </div>
   </div>
