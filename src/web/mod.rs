@@ -1024,9 +1024,25 @@ impl WebApp {
                     wasm_bindgen_futures::spawn_local(async move {
                         let mut loaded = 0;
                         let mut imported_html = false;
+                        let mut imported_docx = false;
+                        let mut failed_docx = false;
                         for file in markdown_files {
+                            let raw_name = file.name();
+                            if is_docx_file_name(&raw_name) {
+                                let converted = read_file_bytes(&file).await.and_then(|bytes| {
+                                    crate::import::docx::docx_to_markdown(&bytes)
+                                });
+                                if let Some(markdown) = converted {
+                                    app.borrow_mut()
+                                        .load_document(&docx_document_name(&raw_name), &markdown);
+                                    imported_docx = true;
+                                    loaded += 1;
+                                } else {
+                                    failed_docx = true;
+                                }
+                                continue;
+                            }
                             if let Some(text) = read_file_text(&file).await {
-                                let raw_name = file.name();
                                 let html = is_html_file_name(&raw_name);
                                 let markdown = if html {
                                     crate::import::html_to_markdown(&text)
@@ -1054,11 +1070,15 @@ impl WebApp {
                             }
                         }
                         if loaded > 0 {
-                            if imported_html {
+                            if imported_docx {
+                                app.borrow_mut().set_status("web_status_docx_imported");
+                            } else if imported_html {
                                 app.borrow_mut().set_status("web_status_html_imported");
                             } else {
                                 app.borrow_mut().set_status("web_status_files_loaded");
                             }
+                        } else if failed_docx {
+                            app.borrow_mut().set_status("web_status_import_failed");
                         } else if inserted > 0 {
                             app.borrow_mut().set_status("web_status_image_inserted");
                         }
@@ -3023,7 +3043,20 @@ impl WebApp {
             let app: Rc<RefCell<WebApp>> =
                 APP.with(|cell| cell.borrow().as_ref().cloned().expect("应用实例应已初始化"));
             wasm_bindgen_futures::spawn_local(async move {
-                if let Some((name, text)) = web_file_picker().await {
+                if let Some((name, bytes)) = web_file_picker().await {
+                    let mut app = app.borrow_mut();
+                    if is_docx_file_name(&name) {
+                        match crate::import::docx::docx_to_markdown(&bytes) {
+                            Some(markdown) => {
+                                app.load_document(&docx_document_name(&name), &markdown);
+                                app.set_status("web_status_docx_imported");
+                            }
+                            None => app.set_status("web_status_import_failed"),
+                        }
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
                     let html = is_html_file_name(&name);
                     let markdown = if html {
                         crate::import::html_to_markdown(&text)
@@ -3035,7 +3068,6 @@ impl WebApp {
                     } else {
                         name
                     };
-                    let mut app = app.borrow_mut();
                     app.load_document(&name, &markdown);
                     if html {
                         app.set_status("web_status_html_imported");
@@ -4073,7 +4105,7 @@ fn save_typewriter_mode(enabled: bool) {
     }
 }
 
-/// 判断拖入的文件是否是可当作 Markdown 打开的文件（含可导入转换的 HTML）。
+/// 判断拖入的文件是否是可当作 Markdown 打开的文件（含可导入转换的 HTML / Word）。
 fn is_markdown_file(file: &web_sys::File) -> bool {
     let name = file.name().to_lowercase();
     if [
@@ -4084,6 +4116,7 @@ fn is_markdown_file(file: &web_sys::File) -> bool {
         ".txt",
         ".html",
         ".htm",
+        ".docx",
     ]
     .iter()
     .any(|extension| name.ends_with(extension))
@@ -4092,7 +4125,10 @@ fn is_markdown_file(file: &web_sys::File) -> bool {
     }
     matches!(
         file.type_().as_str(),
-        "text/markdown" | "text/plain" | "text/html"
+        "text/markdown"
+            | "text/plain"
+            | "text/html"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
 }
 
@@ -4102,10 +4138,23 @@ fn is_html_file_name(name: &str) -> bool {
     lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
-/// 把 HTML 文件名改成对应的 Markdown 文件名，避免 tab 上仍显示 `.html`。
+/// 判断文件名是否为 Word 文档（`.docx`）。
+fn is_docx_file_name(name: &str) -> bool {
+    name.to_lowercase().ends_with(".docx")
+}
+
+/// 把 HTML / Word 文件名改成对应的 Markdown 文件名，避免 tab 上仍显示原扩展名。
 fn html_document_name(name: &str) -> String {
+    replace_document_extension(name, &[".html", ".htm"])
+}
+
+fn docx_document_name(name: &str) -> String {
+    replace_document_extension(name, &[".docx"])
+}
+
+fn replace_document_extension(name: &str, suffixes: &[&str]) -> String {
     let lower = name.to_lowercase();
-    for suffix in [".html", ".htm"] {
+    for suffix in suffixes {
         if lower.ends_with(suffix) && name.len() >= suffix.len() {
             return format!("{}.md", &name[..name.len() - suffix.len()]);
         }
@@ -4130,6 +4179,27 @@ async fn read_file_text(file: &web_sys::File) -> Option<String> {
     });
     reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
     reader.read_as_text(file).ok()?;
+    receiver.await.ok()
+}
+
+/// 把本地文件读成字节数组，供 DOCX（ZIP）导入解析使用。
+async fn read_file_bytes(file: &web_sys::File) -> Option<Vec<u8>> {
+    use futures::channel::oneshot;
+
+    let reader = web_sys::FileReader::new().ok()?;
+    let (sender, receiver) = oneshot::channel::<Vec<u8>>();
+    let on_load = Closure::once_into_js({
+        let reader = reader.clone();
+        move || {
+            if let Ok(result) = reader.result()
+                && let Some(buffer) = result.dyn_ref::<js_sys::ArrayBuffer>()
+            {
+                let _ = sender.send(js_sys::Uint8Array::new(buffer).to_vec());
+            }
+        }
+    });
+    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    reader.read_as_array_buffer(file).ok()?;
     receiver.await.ok()
 }
 
@@ -4228,13 +4298,13 @@ async fn web_image_picker() -> Vec<(String, String)> {
 }
 
 #[cfg(target_family = "wasm")]
-async fn web_file_picker() -> Option<(String, String)> {
+async fn web_file_picker() -> Option<(String, Vec<u8>)> {
     use web_sys::HtmlInputElement;
 
     let document = document();
     let input: HtmlInputElement = document.create_element("input").ok()?.dyn_into().ok()?;
     input.set_type("file");
-    input.set_accept(".md,.markdown,.txt,.html,.htm,text/markdown,text/plain,text/html");
+    input.set_accept(".md,.markdown,.txt,.html,.htm,.docx,text/markdown,text/plain,text/html,application/vnd.openxmlformats-officedocument.wordprocessingml.document");
     input.style().set_property("display", "none").ok()?;
     document.body()?.append_child(&input).ok()?;
 
@@ -4251,12 +4321,17 @@ async fn web_file_picker() -> Option<(String, String)> {
     input.click();
     let file = receiver.await.ok()?;
     input.remove();
-    let text = read_file_text(&file).await?;
-    Some((file.name(), text))
+    let name = file.name();
+    let bytes = if is_docx_file_name(&name) {
+        read_file_bytes(&file).await?
+    } else {
+        read_file_text(&file).await?.into_bytes()
+    };
+    Some((name, bytes))
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn web_file_picker() -> Option<(String, String)> {
+async fn web_file_picker() -> Option<(String, Vec<u8>)> {
     None
 }
 

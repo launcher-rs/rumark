@@ -20,6 +20,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures = "0.3"
 pulldown-cmark = "0.13"
+# DOCX 导入：纯 Rust 的 ZIP（仅 deflate）与 XML 解析，桌面与 Web 共用。
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = { version = "0.21", default-features = false }
 # 以下导出与高亮依赖为可选，由 features 门控；保留在通用段供原生 release 构建使用。
 # Mermaid 渲染库由独立仓 launcher-rs/mermaid-renderer 维护。桌面走 mermaid-render
 # feature，Web 走独立的 web-mermaid 懒加载模块；两者共用这一份可选依赖。
@@ -110,9 +113,9 @@ tui = ["rgpui-platform/tui-text"]
 # 需要在终端里保留像素图形协议时用 `cargo tui-full`（产物 target/tui-full）。
 tui-full = ["tui", "rgpui-platform/tui"]
 
-# 以下依赖只在原生平台使用：wasm 下要么拉 C 库（zip 的 bzip2/zstd/lzma-sys），
-# 要么依赖原生 TLS（reqwest blocking），要么提供桌面专属的更新组件（rgpui-extra/ui），
-# 均无法编译到 wasm。更新检查与扩展组件在 Web 端整体禁用，见源码 cfg。
+# 以下依赖只在原生平台使用：wasm 下要么依赖原生 TLS（reqwest blocking），
+# 要么提供桌面专属的更新组件（rgpui-extra/ui），均无法编译到 wasm。
+# 更新检查与扩展组件在 Web 端整体禁用，见源码 cfg；zip/roxmltree 已改用纯 Rust 配置放在通用段。
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # 桌面块编辑器与平台适配：Web 端改走 src/web 的 DOM 编辑器，不需要这些依赖。
 # 注意 rgpui 在 wasm 下由下方 target 段以 default-features=false 提供（i18n 层需要）。
@@ -137,8 +140,6 @@ sys-locale = "0.3"
 # 其对 rgpui 的要求是 >=1.8.3,<2，与发布版 1.9.0 自动复用同一 crate，无需 patch。
 rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls"] }
-# 检查更新：解压 GitHub Release 的单文件 zip 包（原先仅测试用，现正式构建也需要）。
-zip = "2"
 
 # Web 端 DOM 所见即所得编辑器与 i18n 层的浏览器绑定，只在 wasm 目标启用。
 [target.'cfg(target_family = "wasm")'.dependencies]

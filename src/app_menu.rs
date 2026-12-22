@@ -11,10 +11,10 @@ use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
     CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
-    ExportHtml, ExportPdf, ImportHtml, InstallCliTool, NewDocument, NewWindow, NoRecentFiles,
-    OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs,
-    SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode,
-    ToggleWorkspace, UninstallCliTool,
+    ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument, NewWindow,
+    NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument,
+    SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode, ToggleTypewriterMode,
+    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -984,6 +984,8 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         prompt_and_open_files(cx);
     } else if action.as_any().is::<ImportHtml>() {
         prompt_and_import_html(cx);
+    } else if action.as_any().is::<ImportDocx>() {
+        prompt_and_import_docx(cx);
     } else if action.as_any().is::<OpenPreferences>() {
         open_preferences_window(cx);
     } else if let Some(action) = action.as_any().downcast_ref::<OpenRecentFile>() {
@@ -1276,6 +1278,7 @@ fn build_menus_with_view_state(
                     MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
                     MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
                     MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
+                    MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_file_recent", &[]).into(),
@@ -1341,6 +1344,7 @@ fn build_menus_with_view_state(
                 MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
                 MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
                 MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
+                MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_file_recent", &[]).into(),
@@ -1586,6 +1590,77 @@ fn prompt_and_import_html(cx: &mut App) {
     .detach();
 }
 
+/// 弹出文件选择框并导入所选 Word（.docx）文件为 Markdown 文档。
+fn prompt_and_import_docx(cx: &mut App) {
+    let error_window = cx.active_window();
+    let prompt_title = cx
+        .global::<I18nManager>()
+        .t("dialog_import_docx_prompt", &[]);
+    let prompt = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some(prompt_title.into()),
+    });
+    let executor = cx.background_executor().clone();
+
+    cx.spawn(async move |cx| match prompt.await {
+        Ok(Ok(Some(paths))) => {
+            // 读取 ZIP、解析 XML 与内嵌图片编解码都在后台执行，避免阻塞界面。
+            let results = executor
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let path: PathBuf = path.into();
+                            let result = std::fs::read(&path)
+                                .map_err(|err| err.to_string())
+                                .and_then(|bytes| {
+                                    crate::import::docx::docx_to_markdown(&bytes)
+                                        .ok_or_else(String::new)
+                                });
+                            (path, result)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            cx.update(move |cx| {
+                for (path, result) in results {
+                    match result {
+                        Ok(markdown) => open_imported_markdown(cx, markdown),
+                        Err(detail) => {
+                            let i18n = cx.global::<I18nManager>().snapshot();
+                            let title = i18n.t("message_import_failed", &[]);
+                            let detail = if detail.is_empty() {
+                                format!(
+                                    "{}\n{}",
+                                    path.display(),
+                                    i18n.t("message_import_docx_empty", &[])
+                                )
+                            } else {
+                                format!("{}\n{detail}", path.display())
+                            };
+                            show_window_prompt(error_window, &title, &detail, cx);
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Err(err)) => {
+            let detail = err.to_string();
+            cx.update(move |cx| {
+                let title = cx
+                    .global::<I18nManager>()
+                    .snapshot()
+                    .t("message_import_failed", &[]);
+                show_window_prompt(error_window, &title, &detail, cx);
+            });
+        }
+        Ok(Ok(None)) | Err(_) => {}
+    })
+    .detach();
+}
+
 /// 打开导入得到的 Markdown：优先复用当前空白窗口，否则新建窗口，并标记为未保存。
 pub(crate) fn open_imported_markdown(cx: &mut App, markdown: String) {
     if let Some(window) = cx
@@ -1758,6 +1833,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ImportHtml, cx| {
         dispatch_menu_action(&ImportHtml, cx);
+    });
+    cx.on_action(|_: &ImportDocx, cx| {
+        dispatch_menu_action(&ImportDocx, cx);
     });
     cx.on_action(|_: &OpenPreferences, cx| {
         dispatch_menu_action(&OpenPreferences, cx);
@@ -2019,16 +2097,20 @@ mod tests {
         assert_eq!(action_name(&menus[1].items[4]), "Import HTML as Markdown");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(action_name(&menus[0].items[4]), "Import HTML as Markdown");
+        #[cfg(target_os = "macos")]
+        assert_eq!(action_name(&menus[1].items[5]), "Import Word as Markdown");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[0].items[5]), "Import Word as Markdown");
 
         // 最近文件子菜单位置因平台而异。
         #[cfg(target_os = "macos")]
         assert_eq!(
-            submenu(&menus[1].items[5]).name.to_string(),
+            submenu(&menus[1].items[6]).name.to_string(),
             "Open Recent File"
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            submenu(&menus[0].items[5]).name.to_string(),
+            submenu(&menus[0].items[6]).name.to_string(),
             "Open Recent File"
         );
 
@@ -2042,7 +2124,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[0].items[0]), "Preferences");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[6]), "Preferences");
+        assert_eq!(action_name(&menus[0].items[7]), "Preferences");
 
         assert_eq!(
             action_name(&menus[LANGUAGE_MENU_INDEX].items[0]),
@@ -2066,12 +2148,12 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(
-            submenu(&menus[1].items[5]).name.to_string(),
+            submenu(&menus[1].items[6]).name.to_string(),
             i18n_manager.t("menu_file_recent", &[])
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            submenu(&menus[0].items[5]).name.to_string(),
+            submenu(&menus[0].items[6]).name.to_string(),
             i18n_manager.t("menu_file_recent", &[])
         );
 
@@ -2100,6 +2182,10 @@ mod tests {
         assert_eq!(action_name(&menus[1].items[4]), "导入 HTML 为 Markdown");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(action_name(&menus[0].items[4]), "导入 HTML 为 Markdown");
+        #[cfg(target_os = "macos")]
+        assert_eq!(action_name(&menus[1].items[5]), "导入 Word 为 Markdown");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[0].items[5]), "导入 Word 为 Markdown");
         assert_eq!(
             action_name(&menus[LANGUAGE_MENU_INDEX].items[0]),
             "✓ 简体中文"
@@ -2141,9 +2227,9 @@ mod tests {
 
         // macOS 下文件菜单序号为 1，其中打开最近文件为第 3 项；其他平台文件菜单序号为 0，同样第 3 项。
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[5]);
+        let recent_menu = submenu(&menus[1].items[6]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[5]);
+        let recent_menu = submenu(&menus[0].items[6]);
 
         assert_eq!(recent_menu.name.to_string(), "Open Recent File");
         assert_eq!(recent_menu.items.len(), 1);
@@ -2171,9 +2257,9 @@ mod tests {
         );
 
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[5]);
+        let recent_menu = submenu(&menus[1].items[6]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[5]);
+        let recent_menu = submenu(&menus[0].items[6]);
 
         assert_eq!(recent_menu.items.len(), 4);
         assert_eq!(action_name(&recent_menu.items[0]), r"C:\docs\one.md");
@@ -2212,9 +2298,9 @@ mod tests {
         );
 
         #[cfg(target_os = "macos")]
-        let recent_menu = submenu(&menus[1].items[5]);
+        let recent_menu = submenu(&menus[1].items[6]);
         #[cfg(not(target_os = "macos"))]
-        let recent_menu = submenu(&menus[0].items[5]);
+        let recent_menu = submenu(&menus[0].items[6]);
 
         let label = action_name(&recent_menu.items[0]);
         assert!(label.chars().count() <= super::RECENT_MENU_LABEL_MAX_CHARS);

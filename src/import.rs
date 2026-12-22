@@ -3,6 +3,10 @@
 //! 不引入 HTML 解析依赖：内置容错分词与轻量树构建，覆盖标题、段落、列表（含嵌套与任务列表）、
 //! 引用、代码块、行内样式、链接、图片、表格、分隔线与常见 HTML 实体；脚本、样式与文档头会被忽略。
 //! 输出面向 CommonMark / GFM，可直接载入编辑器继续编辑。
+//!
+//! `docx` 子模块把 Word 文档先转成语义 HTML，再复用这里的转换管线。
+
+pub(crate) mod docx;
 
 /// 把 HTML 文本转换为 Markdown；无法提取内容时返回空字符串。
 pub(crate) fn html_to_markdown(html: &str) -> String {
@@ -923,7 +927,7 @@ fn render_inline_element(element: &Element, out: &mut String) {
         }
         "img" => {
             let src = element.attr("src").map(str::trim).unwrap_or("");
-            if !src.is_empty() && !is_unsafe_href(src) {
+            if !src.is_empty() && (is_safe_image_data_uri(src) || !is_unsafe_href(src)) {
                 let alt =
                     collapse_inline(&element.attr("alt").unwrap_or("").replace(['[', ']'], ""));
                 let dest = format_link_dest(src);
@@ -1066,6 +1070,32 @@ fn is_unsafe_href(href: &str) -> bool {
     lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:")
 }
 
+/// `<img>` 上下文允许内嵌图片 data URI（与 HTML 清洗口径一致），链接仍禁用 data:。
+fn is_safe_image_data_uri(src: &str) -> bool {
+    let Some(rest) = src.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some((mime, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpeg"
+            | "jpg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "svg+xml"
+            | "x-icon"
+            | "vnd.microsoft.icon"
+    ) && !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
 fn format_link_dest(url: &str) -> String {
     if url
         .chars()
@@ -1192,5 +1222,14 @@ mod tests {
     fn drops_unsafe_links_and_keeps_plain_text() {
         let html = r#"<p><a href="javascript:alert(1)">点我</a> <img src="javascript:void(0)" alt="坏图"></p>"#;
         assert_eq!(html_to_markdown(html), "点我\n");
+    }
+
+    #[test]
+    fn keeps_safe_image_data_uris_and_drops_other_data_uris() {
+        let html = r#"<p><img src="data:image/png;base64,AAAA" alt="内嵌"> <img src="data:application/javascript;base64,AAAA" alt="坏图"> <a href="data:image/png;base64,AAAA">坏链</a></p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "![内嵌](data:image/png;base64,AAAA)  坏链\n"
+        );
     }
 }

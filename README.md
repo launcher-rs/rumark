@@ -70,7 +70,7 @@ Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/ruma
 - **排版调节**：偏好设置 → 排版 中用滑块调整编辑区宽度（60%–140%）与正文行距（1.2–2.4），拖动即时预览，保存后持久化。
 - **快速打开**：`Ctrl+P` 打开工作区搜索，可按文件名或内容定位文档（Web 端按文件名模糊筛选已打开的文档）。
 - **Front Matter**：识别文档开头的 YAML Front Matter 并保留原文，常规视图显示为字段面板，可增删顶层字段，编辑正文后保存不改写元数据；导出 PDF / DOCX / HTML 与平台富文本复制时自动跳过元数据。
-- **导入 HTML**：通过「文件 → 导入 HTML 为 Markdown」或直接拖入 `.html` / `.htm` 文件，将网页 / 邮件内容转换为可编辑 Markdown，覆盖标题、段落、列表（含嵌套与任务列表）、引用、代码块、行内样式、链接、图片、表格与常见 HTML 实体。
+- **导入 HTML / Word**：通过「文件 → 导入 HTML 为 Markdown」「文件 → 导入 Word 为 Markdown」或直接拖入 `.html` / `.htm` / `.docx` 文件，将网页、邮件或 Word 文档转换为可编辑 Markdown，覆盖标题、段落、列表（含嵌套与任务列表）、引用、代码块、行内样式、链接、图片（内嵌为 base64）与表格。
 - **主题与语言包**：内置 `rumark` / `rumark-light` 两套默认主题，并打包 rgpui 提供的 37 套精选主题（Catppuccin、Gruvbox、Tokyo Night、Solarized 等），可直接在「主题」菜单与偏好设置中切换；也支持导入自定义主题 / 语言配置（`.json` / `.jsonc`），缺失字段回退到默认主题与内置中英文文案。
 - **导出与分享**：导出单文件 HTML / PDF / Word，或把 HTML、Markdown 直接复制到剪贴板。
 - **Windows 集成**：右键菜单与文件关联登记、内嵌应用图标、单文件便携可执行文件。
@@ -91,7 +91,7 @@ Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/ruma
 - 专注模式 / 打字机模式 / 快速打开：工具栏按钮或 `Ctrl+Shift+F` / `Ctrl+Shift+Y` / `Ctrl+P`，状态保存在浏览器本地；状态栏显示行数、字符数、字数与阅读时长。
 - 查找替换、表格插入与增删行列、本地图片以 `data:` URI 内嵌。
 - Front Matter：文档开头的 YAML Front Matter 以独立元数据块显示并原样保留，正文编辑与保存不影响元数据。
-- 导入 HTML：打开或拖入 `.html` / `.htm` 文件时自动转换为 Markdown 并新建文档，脚本、样式与文档头会被忽略。
+- 导入 HTML / Word：打开或拖入 `.html` / `.htm` / `.docx` 文件时自动转换为 Markdown 并新建文档，HTML 脚本、样式与文档头会被忽略，Word 内嵌图片会转成 base64 内嵌图片。
 - Mermaid 图表：复用团队自有的纯 Rust `mermaid-renderer`，作为独立 wasm chunk 按需加载；预览与可折叠源码分离，源码仍是 Markdown 唯一数据源。
 - 首屏加载画面：wasm 下载 / 编译期间显示明确的加载进度与慢网提示，避免手机弱网下误以为白屏或崩溃。
 - 移动端适配：安全区避让、软键盘避让、触摸目标放大、大纲抽屉；窄屏工具栏保持单行横向滚动，不挤压正文。

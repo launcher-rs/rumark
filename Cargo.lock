@@ -6265,6 +6265,7 @@ dependencies = [
  "rgpui-android",
  "rgpui-extra",
  "rgpui-platform",
+ "roxmltree",
  "schemars",
  "serde",
  "serde_json",

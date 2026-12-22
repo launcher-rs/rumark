@@ -11,6 +11,13 @@ use super::{BusyOperation, Editor, ViewMode};
 use crate::components::{Block, BlockKind, BlockRecord, PastedImageSource};
 use crate::i18n::I18nManager;
 
+/// 拖入 `.docx` 的后台解析结果：区分读盘失败与无正文/非法文档，便于提示不同文案。
+enum DroppedDocx {
+    Markdown(String),
+    Empty,
+    ReadFailed(anyhow::Error),
+}
+
 impl Editor {
     /// 判断路径是否为 Markdown 文件（`md`/`markdown` 后缀）。
     pub(super) fn is_markdown_file_path(path: &Path) -> bool {
@@ -43,11 +50,27 @@ impl Editor {
             })
     }
 
+    /// 判断路径是否为可导入的 Word 文件（`.docx` 后缀）。
+    pub(super) fn is_docx_file_path(path: &Path) -> bool {
+        path.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("docx"))
+    }
+
     /// 从拖放路径列表中取出第一个 HTML 文件路径。
     fn first_dropped_html_path(paths: &[PathBuf]) -> Option<PathBuf> {
         paths
             .iter()
             .find(|path| Self::is_html_file_path(path))
+            .cloned()
+    }
+
+    /// 从拖放路径列表中取出第一个 Word 文件路径。
+    fn first_dropped_docx_path(paths: &[PathBuf]) -> Option<PathBuf> {
+        paths
+            .iter()
+            .find(|path| Self::is_docx_file_path(path))
             .cloned()
     }
 
@@ -71,6 +94,10 @@ impl Editor {
     ) {
         if let Some(path) = Self::first_dropped_html_path(paths.paths()) {
             self.open_dropped_html(path, window, cx);
+            return;
+        }
+        if let Some(path) = Self::first_dropped_docx_path(paths.paths()) {
+            self.open_dropped_docx(path, window, cx);
             return;
         }
 
@@ -124,6 +151,59 @@ impl Editor {
             cx.update(|cx: &mut App| {
                 crate::app_menu::open_imported_markdown(cx, markdown);
             });
+        })
+        .detach();
+    }
+
+    /// 把拖入的 Word（`.docx`）文件转换为 Markdown：空窗口就地载入，否则另开窗口。
+    ///
+    /// 读取 ZIP、解析 XML 与内嵌图片编码在后台完成，回到主线程再替换或新建窗口。
+    fn open_dropped_docx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(window_handle) = window.window_handle().downcast::<Editor>() else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        let read_path = path.clone();
+        cx.spawn(async move |_: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = executor
+                .spawn(async move {
+                    match std::fs::read(&read_path) {
+                        Ok(bytes) => match crate::import::docx::docx_to_markdown(&bytes) {
+                            Some(markdown) if !markdown.trim().is_empty() => {
+                                DroppedDocx::Markdown(markdown)
+                            }
+                            _ => DroppedDocx::Empty,
+                        },
+                        Err(err) => DroppedDocx::ReadFailed(anyhow::Error::from(err)),
+                    }
+                })
+                .await;
+            let pending_markdown = window_handle.update(cx, |editor, window, cx| match result {
+                DroppedDocx::Markdown(markdown) if editor.is_blank_document(cx) => {
+                    editor.replace_document_from_markdown(markdown, None, cx);
+                    editor.mark_dirty(cx);
+                    window.activate_window();
+                    None
+                }
+                DroppedDocx::Markdown(markdown) => Some(markdown),
+                DroppedDocx::Empty => {
+                    let detail = cx
+                        .global::<I18nManager>()
+                        .t("message_import_docx_empty", &[]);
+                    editor.show_drop_open_failed_prompt(detail, window, cx);
+                    None
+                }
+                DroppedDocx::ReadFailed(err) => {
+                    let detail = Self::open_error_detail(&err, &path, cx);
+                    editor.show_drop_open_failed_prompt(detail, window, cx);
+                    None
+                }
+            });
+            if let Ok(Some(markdown)) = pending_markdown {
+                cx.update(|cx: &mut App| {
+                    crate::app_menu::open_imported_markdown(cx, markdown);
+                });
+            }
         })
         .detach();
     }
