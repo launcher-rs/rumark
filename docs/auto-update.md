@@ -2,7 +2,7 @@
 
 ## 目标与约束
 
-拾墨以**单执行文件**分发：GitHub Release 资产是压缩包（Windows `rumark-windows-x86_64.zip`，
+Rumark 以**单执行文件**分发：GitHub Release 资产是压缩包（Windows `rumark-windows-x86_64.zip`，
 Linux `rumark-linux-x86_64.tar.gz`，macOS `rumark-macos-aarch64.tar.gz`），解压后是单个可执行文件。
 
 需求约束（来自用户）：

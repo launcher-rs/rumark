@@ -148,7 +148,7 @@ pub struct SelectLanguage {
 #[action(namespace = rumark)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRecentFile {
-    /// 存放在拾墨最近文件历史中的路径。
+    /// 存放在 Rumark 最近文件历史中的路径。
     pub path: String,
 }
 

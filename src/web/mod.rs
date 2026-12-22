@@ -1,4 +1,4 @@
-//! 拾墨 Web：浏览器原生 DOM 承载的所见即所得 Markdown 编辑器。
+//! Rumark Web：浏览器原生 DOM 承载的所见即所得 Markdown 编辑器。
 //!
 //! 这一版不再把 Markdown 记号和预览拆成两块：正文就是渲染后的 DOM，用户直接修改
 //! 标题、列表、引用和行内样式，Rust 侧维护 DOM 与 Markdown 的双向映射。
@@ -40,7 +40,7 @@ const CONTENT_WIDTH_SCALE_KEY: &str = "rumark-web-content-width-scale";
 const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
 const FONT_SIZE_KEY: &str = "rumark-web-font-size";
 
-const SAMPLE_MD: &str = r#"# 拾墨 Web
+const SAMPLE_MD: &str = r#"# Rumark Web
 
 这是一份可以直接编辑的 Markdown 文档。标题、列表和强调样式都**所见即所得**，不再显示 `#`、`**` 这类记号。
 

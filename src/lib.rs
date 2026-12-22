@@ -1,4 +1,4 @@
-//! 拾墨 Rumark 的 Android 库入口。
+//! Rumark 的 Android 库入口。
 //!
 //! 桌面入口在 `main.rs`（bin），Android NativeActivity 需要 `cdylib` 导出 `android_main`。
 //! 本文件只在 Android 目标编译：复用与桌面相同的模块集合和初始化顺序，

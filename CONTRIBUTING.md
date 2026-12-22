@@ -1,6 +1,6 @@
 # Contributing to Rumark
 
-感谢你对 Rumark（拾墨）的关注！本文档面向外部贡献者，说明如何构建、测试和提交代码。更完整的内部约定见 [AGENTS.md](AGENTS.md)。
+感谢你对 Rumark 的关注！本文档面向外部贡献者，说明如何构建、测试和提交代码。更完整的内部约定见 [AGENTS.md](AGENTS.md)。
 
 ## 开发环境
 

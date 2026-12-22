@@ -302,7 +302,7 @@ fn supports_in_window_menu() -> bool {
 
 /// 标题栏开头品牌槽的展示文本（将来有图标时在此槽位拼接图标 + 名称）。
 #[cfg(not(target_os = "android"))]
-const TITLEBAR_BRAND_LABEL: &str = "拾墨";
+const TITLEBAR_BRAND_LABEL: &str = "Rumark";
 
 /// 把原生菜单项逐项装入框架弹出菜单（递归处理子菜单）。
 /// 点击后经窗口标准分发路由到已注册的动作处理。

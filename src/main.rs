@@ -1,4 +1,4 @@
-//! 拾墨 Rumark：基于 rgpui 的块式 Markdown 编辑器。
+//! Rumark：基于 rgpui 的块式 Markdown 编辑器。
 //!
 //! 从命令行参数读取文件路径，每个文件打开一个窗口；无参数时创建单个空窗口。
 

@@ -198,7 +198,7 @@ mod tests {
     fn command_and_icons_quote_spaces_and_unicode_paths() {
         for executable in [
             r"C:\Program Files\Rumark\rumark.exe",
-            r"C:\应用 程序\拾墨\rumark.exe",
+            r"C:\应用 程序\Rumark\rumark.exe",
             r"\\server\共享 目录\Rumark\rumark.exe",
             r"C:\Apps & Tools\100%,中文\rumark.exe",
         ] {

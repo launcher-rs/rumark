@@ -39,7 +39,7 @@ fn take_recent_path_key_calls() -> usize {
     RECENT_PATH_KEY_CALLS.with(|count| count.replace(0))
 }
 
-/// 拾墨拥有的跨平台配置目录。
+/// Rumark 拥有的跨平台配置目录。
 #[derive(Debug, Clone)]
 pub(crate) struct RumarkConfigDirs {
     root: PathBuf,

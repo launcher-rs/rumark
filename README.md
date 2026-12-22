@@ -1,4 +1,4 @@
-# 拾墨 Rumark
+# Rumark
 
 [![CI](https://img.shields.io/github/actions/workflow/status/launcher-rs/rumark/ci.yml?branch=main&label=CI)](https://github.com/launcher-rs/rumark/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/launcher-rs/rumark?label=Release)](https://github.com/launcher-rs/rumark/releases)

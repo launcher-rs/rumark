@@ -2657,7 +2657,7 @@ impl PreferencesWindow {
         i18n: &crate::i18n::I18nSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // 开关行：标签 + rgpui 开关组件（选中色沿用拾墨主题强调色）。
+        // 开关行：标签 + rgpui 开关组件（选中色沿用 Rumark 主题强调色）。
         let accent = theme.button_primary;
         let switch_row = |label: &str,
                           checked: bool,
