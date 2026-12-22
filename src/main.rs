@@ -61,6 +61,8 @@ mod front_matter;
 mod i18n;
 /// HTML 导入转 Markdown：桌面菜单、拖放与 Web 打开 / 拖入共用。
 mod import;
+/// 输入时的 Markdown 结构识别（有序列表前缀、管道表格行）：桌面与 Web 共用。
+mod markdown_input;
 #[cfg(not(target_family = "wasm"))]
 mod net;
 #[cfg(not(target_family = "wasm"))]

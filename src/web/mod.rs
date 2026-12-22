@@ -2342,25 +2342,30 @@ impl WebApp {
             return;
         }
         let value = Self::editable_text(&block);
-        let (prefix, transform): (&str, &str) = [
-            ("###### ", "heading6"),
-            ("##### ", "heading5"),
-            ("#### ", "heading4"),
-            ("### ", "heading3"),
-            ("## ", "heading2"),
-            ("# ", "heading1"),
-            ("- [x] ", "task-done"),
-            ("- [ ] ", "task"),
-            ("> ", "quote"),
-            ("- ", "bullet"),
-            ("* ", "bullet"),
-            ("+ ", "bullet"),
-            ("1. ", "ordered"),
-            ("```", "code"),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| value.starts_with(prefix))
-        .unwrap_or(("", ""));
+        // 有序列表支持任意起始号（与桌面 `detect_block_shortcut` 一致），如 `3. `。
+        let ordered = crate::markdown_input::ordered_list_prefix(&value);
+        let (prefix, transform): (&str, &str) = if let Some((prefix_len, _)) = ordered {
+            (&value[..prefix_len], "ordered")
+        } else {
+            [
+                ("###### ", "heading6"),
+                ("##### ", "heading5"),
+                ("#### ", "heading4"),
+                ("### ", "heading3"),
+                ("## ", "heading2"),
+                ("# ", "heading1"),
+                ("- [x] ", "task-done"),
+                ("- [ ] ", "task"),
+                ("> ", "quote"),
+                ("- ", "bullet"),
+                ("* ", "bullet"),
+                ("+ ", "bullet"),
+                ("```", "code"),
+            ]
+            .into_iter()
+            .find(|(prefix, _)| value.starts_with(prefix))
+            .unwrap_or(("", ""))
+        };
         if transform.is_empty() {
             return;
         }
@@ -2406,7 +2411,8 @@ impl WebApp {
                 } else {
                     // 有序列表补起始序号；无序列表清掉可能从任务项继承来的序号。
                     if transform == "ordered" {
-                        set_attr(&list, "data-number", "1");
+                        let start = ordered.map(|(_, start)| start).unwrap_or(1);
+                        set_attr(&list, "data-number", &start.to_string());
                     } else {
                         let _ = list.remove_attribute("data-number");
                     }
@@ -2539,10 +2545,18 @@ impl WebApp {
         }
 
         match key.key().as_str() {
-            "Enter" if !key.shift_key() && self.split_block() => key.prevent_default(),
+            "Enter" if !key.shift_key() => {
+                // 紧跟在表格后面的管道行按回车时并入表格（与桌面行为一致）。
+                if self.try_extend_table_from_typed_row() || self.split_block() {
+                    key.prevent_default();
+                }
+            }
             "Tab" => {
                 key.prevent_default();
-                self.indent_block(key.shift_key());
+                // 表格内 Tab / Shift+Tab 在单元格间移动（与桌面一致），其余块仍是缩进。
+                if !self.move_table_cell_focus(key.shift_key()) {
+                    self.indent_block(key.shift_key());
+                }
             }
             "Backspace" if self.merge_with_previous() => key.prevent_default(),
             _ => {}
@@ -2959,9 +2973,84 @@ impl WebApp {
                     self.editor.focus().ok();
                 }
             }
+            "align-left" | "align-center" | "align-right" => {
+                // 列对齐写在表头单元格的 data-align 上，序列化时分隔行据此生成。
+                let first_row = dom::element_children(&ctx.body)
+                    .into_iter()
+                    .find(|el| el.tag_name() == "TR");
+                if let Some(row) = first_row {
+                    for cell in dom::element_children(&row) {
+                        if cell.tag_name() != "TH" {
+                            continue;
+                        }
+                        if action == "align-left" {
+                            // 与桌面「左对齐」一致：无标记即默认左对齐。
+                            let _ = cell.remove_attribute("data-align");
+                        } else {
+                            let value = if action == "align-center" {
+                                "center"
+                            } else {
+                                "right"
+                            };
+                            set_attr(&cell, "data-align", value);
+                        }
+                    }
+                }
+            }
             _ => return,
         }
         self.sync_from_editor();
+    }
+
+    /// 表格之后输入 `| a | b |` 并回车：把该行并入上一张表格。
+    ///
+    /// 列数按表头补齐或截断，单元格内 `\|` 还原为字面竖线；返回 `true` 表示已处理。
+    fn try_extend_table_from_typed_row(&mut self) -> bool {
+        let Some(block) = self.current_block() else {
+            return false;
+        };
+        if attr(&block, "data-block") != "paragraph" {
+            return false;
+        }
+        let Some(cells) = crate::markdown_input::parse_pipe_row(&Self::editable_text(&block))
+        else {
+            return false;
+        };
+        // 排除分隔行：它属于建表语法，不应作为数据行并入。
+        if crate::markdown_input::is_table_divider_row(&cells) {
+            return false;
+        }
+        let Some(previous) = previous_block(&self.editor, &block) else {
+            return false;
+        };
+        if attr(&previous, "data-block") != "table" {
+            return false;
+        }
+        let Some(body) = previous.query_selector("tbody").ok().flatten() else {
+            return false;
+        };
+        let columns = count_columns(&body);
+        if columns == 0 {
+            return false;
+        }
+        let doc = document();
+        let row = dom::element(&doc, "tr", "");
+        for column in 0..columns {
+            let cell = dom::element(&doc, "td", "");
+            cell.set_content_editable("true");
+            let value = cells.get(column).map(String::as_str).unwrap_or("");
+            dom::append(&cell, &dom::text(&doc, value));
+            dom::append(&row, &cell);
+        }
+        dom::append(&body, &row);
+        // 并入后删掉临时行，并保证表格下方仍有可继续输入的段落。
+        block.remove();
+        self.ensure_trailing_block();
+        if let Some(first) = nth_cell(&row, 0) {
+            focus_cell(&self.editor, &first);
+        }
+        self.sync_from_editor();
+        true
     }
 
     /// 回车分块：返回 `true` 表示事件已被处理，需要阻止默认行为。
@@ -3006,6 +3095,12 @@ impl WebApp {
         let next = new_block(&document(), next_tag, next_kind);
         for name in ["data-quote", "data-list", "data-indent", "data-checked"] {
             if let Some(value) = block.get_attribute(name) {
+                // 任务列表续行与桌面一致：新项一律未勾选，不继承上一项的完成状态。
+                let value = if name == "data-checked" {
+                    "0".to_string()
+                } else {
+                    value
+                };
                 set_attr(&next, name, &value);
             }
         }
@@ -3022,6 +3117,49 @@ impl WebApp {
         focus_block(&next);
         set_caret(&next, 0);
         self.sync_from_editor();
+        true
+    }
+
+    /// 在表格单元格间用 Tab / Shift+Tab 移动；不在表格内返回 false（交给缩进逻辑）。
+    fn move_table_cell_focus(&mut self, backward: bool) -> bool {
+        let Some(range) = dom::selected_range(&document()) else {
+            return false;
+        };
+        let Some(ctx) = dom::table_cell_context(&range) else {
+            return false;
+        };
+        let rows: Vec<Element> = dom::element_children(&ctx.body)
+            .into_iter()
+            .filter(|el| el.tag_name() == "TR")
+            .collect();
+        let mut cells: Vec<Element> = Vec::new();
+        let mut current = 0usize;
+        for (row_index, row) in rows.iter().enumerate() {
+            let row_cells: Vec<Element> = dom::element_children(row)
+                .into_iter()
+                .filter(|el| matches!(el.tag_name().as_str(), "TD" | "TH"))
+                .collect();
+            if row_index == ctx.row_index {
+                current = cells.len() + ctx.column.min(row_cells.len().saturating_sub(1));
+            }
+            cells.extend(row_cells);
+        }
+        if cells.is_empty() {
+            return false;
+        }
+        let target = if backward {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(cells.len() - 1)
+        };
+        let cell = &cells[target];
+        focus_block(cell);
+        let len = cell
+            .text_content()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count();
+        set_caret(cell, len);
         true
     }
 
@@ -3553,6 +3691,10 @@ const SHELL: &str = r#"
     <button data-context="row-below" data-scope="table" data-i18n="web_ctx_row_below"></button>
     <button data-context="col-left" data-scope="table" data-i18n="web_ctx_col_left"></button>
     <button data-context="col-right" data-scope="table" data-i18n="web_ctx_col_right"></button>
+    <div class="menu-sep" data-scope="table"></div>
+    <button data-context="align-left" data-scope="table" data-i18n="web_ctx_align_left"></button>
+    <button data-context="align-center" data-scope="table" data-i18n="web_ctx_align_center"></button>
+    <button data-context="align-right" data-scope="table" data-i18n="web_ctx_align_right"></button>
     <div class="menu-sep" data-scope="table"></div>
     <button data-context="row-delete" data-scope="table" data-i18n="web_ctx_row_delete"></button>
     <button data-context="col-delete" data-scope="table" data-i18n="web_ctx_col_delete"></button>
