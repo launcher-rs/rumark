@@ -1028,6 +1028,18 @@ impl WebApp {
         } else {
             let _ = self.root.remove_attribute("data-focus");
         }
+        self.set_toolbar_active("focus", self.focus_mode);
+    }
+
+    /// 同步工具栏按钮的激活高亮状态。
+    fn set_toolbar_active(&self, action: &str, active: bool) {
+        if let Ok(Some(node)) = self
+            .toolbar
+            .query_selector(&format!("[data-action='{action}']"))
+            && let Ok(button) = node.dyn_into::<Element>()
+        {
+            button.class_list().toggle_with_force("active", active).ok();
+        }
     }
 
     /// 切换打字机模式：输入后把光标行滚动到编辑器视口中央。
@@ -1047,6 +1059,7 @@ impl WebApp {
         } else {
             let _ = self.root.remove_attribute("data-typewriter");
         }
+        self.set_toolbar_active("typewriter", self.typewriter_mode);
     }
 
     /// 把当前光标所在行滚动到 editors 视口纵向中央。
@@ -3136,17 +3149,17 @@ const SHELL: &str = r#"
       <button data-action="insert-image" class="format" data-i18n-title="web_insert_image" title="Image">▧</button>
     </div>
     <div class="group right">
-      <button data-action="focus" data-i18n="web_focus" title="Ctrl+Shift+F"></button>
-      <button data-action="typewriter" data-i18n="web_typewriter" title="Ctrl+Shift+Y"></button>
-      <button data-action="quick-open" data-i18n="web_quick_open" title="Ctrl+P"></button>
-      <button data-action="find" title="Ctrl+F">⌕</button>
-      <button data-action="outline" data-i18n="web_outline"></button>
-      <button data-action="drafts" data-i18n="web_drafts"></button>
-      <button data-action="open" data-i18n="web_open"></button>
-      <button data-action="download" data-i18n="web_download"></button>
-      <button data-action="shortcuts" title="F1">?</button>
-      <button id="copy-toggle" data-i18n="web_copy_rich" title="Copy rich text" aria-haspopup="true">复制</button>
-      <button id="theme-toggle" data-i18n="web_theme_title" title="Theme" aria-haspopup="true">主题</button>
+      <button data-action="focus" data-i18n="web_focus" data-i18n-title="web_tip_focus"></button>
+      <button data-action="typewriter" data-i18n="web_typewriter" data-i18n-title="web_tip_typewriter"></button>
+      <button data-action="quick-open" data-i18n="web_quick_open" data-i18n-title="web_tip_quick_open"></button>
+      <button data-action="find" data-i18n-title="web_tip_find">⌕</button>
+      <button data-action="outline" data-i18n="web_outline" data-i18n-title="web_tip_outline"></button>
+      <button data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
+      <button data-action="open" data-i18n="web_open" data-i18n-title="web_tip_open"></button>
+      <button data-action="download" data-i18n="web_download" data-i18n-title="web_tip_download"></button>
+      <button data-action="shortcuts" data-i18n-title="web_tip_shortcuts">?</button>
+      <button id="copy-toggle" data-i18n="web_copy_rich" data-i18n-title="web_tip_copy_rich" aria-haspopup="true">复制</button>
+      <button id="theme-toggle" data-i18n="web_theme_title" data-i18n-title="web_tip_theme" aria-haspopup="true">主题</button>
     </div>
   </header>
   <div id="copy-popup" class="theme-popup" hidden>
@@ -3280,6 +3293,8 @@ const SHELL: &str = r#"
     <div class="dialog shortcut-dialog">
       <div class="dialog-title" data-i18n="web_shortcut_title"></div>
       <div class="shortcut-body">
+        <h4 data-i18n="web_shortcut_group_features"></h4>
+        <div data-i18n="web_shortcut_features" data-i18n-html></div>
         <h4 data-i18n="web_shortcut_group_format"></h4>
         <div data-i18n="web_shortcut_format" data-i18n-html></div>
         <h4 data-i18n="web_shortcut_group_block"></h4>
