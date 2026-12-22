@@ -3654,7 +3654,10 @@ impl WebApp {
 const SHELL: &str = r#"
 <div class="shell">
   <header class="toolbar">
-    <div class="brand" data-i18n="web_brand"></div>
+    <div class="brand">
+      <svg class="brand-mark" viewBox="275 292 536 536" aria-hidden="true"><path fill="currentColor" d="M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z"/></svg>
+      <span data-i18n="web_brand"></span>
+    </div>
     <div class="group">
       <button data-action="mode-live" data-i18n="web_mode_live"></button>
       <button data-action="mode-source" data-i18n="web_mode_source"></button>

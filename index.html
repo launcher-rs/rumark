@@ -244,9 +244,21 @@
       }
 
       .brand {
+        display: flex;
+        align-items: center;
+        gap: 6px;
         font-size: 15px;
         font-weight: 700;
         white-space: nowrap;
+      }
+
+      /* 品牌图标：单色 SVG，颜色跟随工具栏文字。 */
+      .brand-mark {
+        display: block;
+        width: 20px;
+        height: 20px;
+        flex: none;
+        color: var(--accent);
       }
 
       .group {
