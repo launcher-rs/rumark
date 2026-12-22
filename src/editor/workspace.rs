@@ -899,6 +899,59 @@ impl Editor {
         self.request_dropped_markdown_replace(path, window, cx);
     }
 
+    /// 双向链接的候选搜索根目录：工作区根优先，其次当前文档所在目录。
+    pub(crate) fn wiki_link_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(root) = self.workspace.root.as_ref() {
+            roots.push(root.clone());
+        }
+        if let Some(parent) = self.file_path.as_deref().and_then(Path::parent) {
+            let parent = parent.to_path_buf();
+            if !roots.contains(&parent) {
+                roots.push(parent);
+            }
+        }
+        roots
+    }
+
+    /// 跟随双向链接 `[[页面名]]`：优先激活已打开同一文件的窗口，否则在工作区查找并打开。
+    pub(crate) fn follow_wiki_link(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roots = self.wiki_link_roots();
+        let cache = cx.default_global::<crate::wiki_link::WikiLinkCache>();
+        let Some(entry) = cache.resolve(&roots, target) else {
+            let detail = cx
+                .global::<crate::i18n::I18nManager>()
+                .t("message_wiki_link_not_found", &[("target", target)]);
+            self.show_drop_open_failed_prompt(detail, window, cx);
+            return;
+        };
+
+        // 跳过正在更新的当前窗口：窗口在更新栈上时不允许再次读取。
+        let current_window_id = window.window_handle().window_id();
+        let matching_window = cx
+            .windows()
+            .into_iter()
+            .filter(|handle| handle.window_id() != current_window_id)
+            .filter_map(|handle| handle.downcast::<Editor>())
+            .find(|other| {
+                other
+                    .read_with(cx, |editor, _| {
+                        editor.file_path.as_deref() == Some(entry.path.as_path())
+                    })
+                    .unwrap_or(false)
+            });
+        if let Some(other) = matching_window {
+            let _ = other.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        self.open_workspace_file(entry.path, window, cx);
+    }
+
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
     pub(super) fn workspace_effective_panel_width(&self, viewport_width: f32) -> f32 {
         let base = match self.workspace.panel_width {

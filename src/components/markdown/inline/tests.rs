@@ -1153,6 +1153,34 @@ fn parses_any_standalone_autolink_and_preserves_syntax() {
 }
 
 #[test]
+fn parses_wiki_links_and_preserves_syntax() {
+    let markdown = "见 [[项目笔记]] 与 [[docs/设计稿.md]]";
+    let tree = InlineTextTree::from_markdown(markdown);
+
+    assert_eq!(tree.plain_text(), "见 项目笔记 与 docs/设计稿.md");
+    assert_eq!(
+        tree.render_cache().link_hit_at(4),
+        Some(&InlineLinkHit {
+            prompt_target: "项目笔记".to_string(),
+            open_target: "wiki:项目笔记".to_string(),
+        })
+    );
+    assert_eq!(tree.serialize_markdown(), markdown);
+}
+
+#[test]
+fn empty_or_unclosed_wiki_brackets_stay_plain_text() {
+    for markdown in ["[[]]", "[[未闭合", "![[嵌入图片]]"] {
+        let tree = InlineTextTree::from_markdown(markdown);
+        assert_eq!(tree.serialize_markdown(), markdown);
+    }
+    let empty = InlineTextTree::from_markdown("[[]]");
+    assert_eq!(empty.render_cache().link_at(0), None);
+    let unclosed = InlineTextTree::from_markdown("[[未闭合");
+    assert_eq!(unclosed.render_cache().link_at(0), None);
+}
+
+#[test]
 fn parses_nested_inline_marks_inside_link_label() {
     let tree = InlineTextTree::from_markdown("[**go** now](https://example.com)");
     let cache = tree.render_cache();

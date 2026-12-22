@@ -29,6 +29,7 @@ mod text_offsets;
 mod text_stats;
 mod theme;
 mod update;
+mod wiki_link;
 
 use app_menu::{init as init_app_menu, open_editor_window, open_editor_window_loading};
 use components::init_with_keybindings as init_editor;
@@ -64,6 +65,7 @@ fn android_main(app: android_activity::AndroidApp) {
         theme::init(cx, &preferences.default_theme_id);
         config::EditorSettings::init(cx, preferences.table_headers_visible);
         net::install_http_client(cx);
+        cx.set_global(wiki_link::WikiLinkCache::default());
         rgpui::input_ui::init(cx);
         init_editor(cx, &preferences.keybindings);
         rgpui::tree::init(cx);

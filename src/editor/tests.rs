@@ -1440,6 +1440,47 @@ async fn open_file_reuses_active_blank_window_instead_of_opening_another(cx: &mu
     let _ = fs::remove_file(opened_path);
 }
 
+/// 双向链接按当前文档所在目录解析，并切换到目标文档。
+#[rgpui::test]
+async fn follow_wiki_link_opens_matching_document_in_same_directory(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let current = temp_markdown_path("wiki-link-current");
+    let notes = temp_markdown_path("wiki-link-notes");
+    let target = notes
+        .file_stem()
+        .expect("temp file has a stem")
+        .to_string_lossy()
+        .to_string();
+    fs::write(&current, format!("见 [[{target}]]")).expect("write current markdown");
+    fs::write(&notes, "# 笔记\n\n目标正文").expect("write notes markdown");
+
+    let window = cx.update(|cx| crate::app_menu::open_editor_window(cx, String::new(), None));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        crate::app_menu::open_file_preferring_blank_window(cx, current.clone(), cx.active_window())
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |editor, window, cx| {
+            editor.follow_wiki_link(&target, window, cx);
+        })
+        .expect("window stays open");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |editor, _window, cx| {
+            assert_eq!(editor.file_path.as_deref(), Some(notes.as_path()));
+            assert!(editor.current_document_source(cx).contains("目标正文"));
+        })
+        .expect("window stays open");
+
+    let _ = crate::config::remove_recent_file(&current);
+    let _ = crate::config::remove_recent_file(&notes);
+    let _ = fs::remove_file(&current);
+    let _ = fs::remove_file(&notes);
+}
+
 #[rgpui::test]
 async fn open_file_opens_new_window_when_active_window_has_content(cx: &mut TestAppContext) {
     init_editor_test_app(cx);

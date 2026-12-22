@@ -787,7 +787,7 @@ impl Editor {
     }
 
     /// 弹出拖放文件打开失败的提示框，并作废可能残留的搜索定位请求。
-    fn show_drop_open_failed_prompt(
+    pub(super) fn show_drop_open_failed_prompt(
         &mut self,
         detail: String,
         window: &mut Window,

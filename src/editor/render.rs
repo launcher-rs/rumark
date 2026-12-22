@@ -548,6 +548,11 @@ impl Editor {
             return;
         };
 
+        if let Some(target) = crate::wiki_link::wiki_target_from_open_target(&link.open_target) {
+            self.follow_wiki_link(target, window, cx);
+            return;
+        }
+
         let i18n = cx.global::<I18nManager>().snapshot();
         let open_text = i18n.t("dialog_open_link_open", &[]);
         let cancel_text = i18n.t("dialog_open_link_cancel", &[]);

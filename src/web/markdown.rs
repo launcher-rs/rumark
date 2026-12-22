@@ -96,7 +96,9 @@ pub fn render(md: &str, editable: bool) -> Vec<HtmlElement> {
     } else {
         md
     };
-    for event in Parser::new_ext(body, parser_options()) {
+    // `[[页面名]]` 先改写成 `wiki:` 链接交给 pulldown-cmark，序列化时再由 data-wiki 还原。
+    let body = crate::wiki_link::rewrite_wiki_links_for_web(body);
+    for event in Parser::new_ext(&body, parser_options()) {
         builder.handle(event);
     }
     builder.finish()
@@ -451,6 +453,15 @@ impl BlockBuilder {
                 let link = element(&self.doc, "a", "md-link");
                 set_attr(&link, "href", &dest_url);
                 set_attr(&link, "data-href", &dest_url);
+                if let Some(target) = crate::wiki_link::wiki_target_from_open_target(&dest_url) {
+                    // 双向链接：保留原页面名，供点击跳转与序列化还原 `[[页面名]]`。
+                    set_attr(
+                        &link,
+                        "data-wiki",
+                        &crate::wiki_link::unescape_wiki_dest(target),
+                    );
+                    link.set_class_name("md-link md-wiki-link");
+                }
                 self.push_inline_element(link);
             }
             Tag::Image { dest_url, .. } => {
@@ -898,6 +909,11 @@ pub fn inline_to_markdown(node: &Node, code_mode: bool) -> String {
             }
         }
         "A" => {
+            let wiki = attr(el, "data-wiki");
+            if !wiki.is_empty() {
+                // 双向链接还原为 `[[页面名]]`，不走普通链接的 `[文本](地址)`。
+                return format!("[[{wiki}]]");
+            }
             let label = children(code_mode);
             let href = attr(el, "data-href");
             if href.is_empty() {

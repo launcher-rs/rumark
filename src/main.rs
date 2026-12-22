@@ -71,6 +71,8 @@ mod text_stats;
 mod theme;
 #[cfg(not(target_family = "wasm"))]
 mod update;
+/// 双向链接 `[[页面名]]` 的共享规范化、匹配与 Web 改写（桌面与 Web 共用）。
+mod wiki_link;
 #[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "windows")]
 mod windows_integration;
@@ -274,6 +276,7 @@ fn main() {
         crate::theme::init(cx, &preferences.default_theme_id);
         config::EditorSettings::init(cx, preferences.table_headers_visible);
         net::install_http_client(cx);
+        cx.set_global(wiki_link::WikiLinkCache::default());
         // 注册 rgpui 输入控件的 Enter、Backspace、Delete 等按键动作。
         rgpui::input_ui::init(cx);
         init_editor(cx, &preferences.keybindings);

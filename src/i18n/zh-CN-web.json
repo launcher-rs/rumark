@@ -103,6 +103,7 @@
   "web_status_html_imported": "已将 HTML 导入为 Markdown",
   "web_status_docx_imported": "已将 Word 导入为 Markdown",
   "web_status_import_failed": "导入失败",
+  "web_status_wiki_not_found": "未找到双向链接对应的已打开文档：{target}",
   "web_table_dialog_title": "插入表格",
   "web_table_rows": "行数",
   "web_table_cols": "列数",

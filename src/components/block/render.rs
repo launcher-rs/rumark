@@ -5,6 +5,8 @@
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
 
+use std::path::PathBuf;
+
 const EDITOR_KEY_CONTEXT: &str = "BlockEditor";
 
 use super::element::{CodeLanguageBarElement, TextBlockElement};
@@ -22,6 +24,56 @@ use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
 
 const TASK_CHECK: &str = "\u{2713}";
+
+/// 双向链接的悬停呈现：正常链接给出目标路径与摘要，断链给出警示文案。
+enum WikiLinkPresentation {
+    NotWiki,
+    Resolved(String),
+    Broken(String),
+}
+
+/// 计算双向链接的悬停预览与断链状态（带短时缓存，避免每帧重复扫描目录）。
+fn wiki_link_presentation(open_target: &str, cx: &App) -> WikiLinkPresentation {
+    let Some(target) = crate::wiki_link::wiki_target_from_open_target(open_target) else {
+        return WikiLinkPresentation::NotWiki;
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for handle in cx.windows() {
+        let Some(editor) = handle.downcast::<Editor>() else {
+            continue;
+        };
+        if let Ok(candidate) = editor.read_with(cx, |editor, _| editor.wiki_link_roots()) {
+            for root in candidate {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    let entry = cx
+        .try_global::<crate::wiki_link::WikiLinkCache>()
+        .and_then(|cache| cache.resolve(&roots, target));
+    let i18n = cx
+        .try_global::<I18nManager>()
+        .map(|manager| manager.snapshot());
+    match entry {
+        Some(entry) => {
+            let path = entry.path.to_string_lossy();
+            let preview = entry.preview;
+            WikiLinkPresentation::Resolved(match i18n {
+                Some(i18n) => i18n.t(
+                    "message_wiki_link_preview",
+                    &[("path", &path), ("preview", &preview)],
+                ),
+                None => format!("{path}\n{preview}"),
+            })
+        }
+        None => WikiLinkPresentation::Broken(match i18n {
+            Some(i18n) => i18n.t("message_wiki_link_not_found", &[("target", target)]),
+            None => target.to_string(),
+        }),
+    }
+}
 
 /// 按嵌套层级取项目符号几何图形（不依赖字体字形）。
 ///
@@ -1174,10 +1226,19 @@ impl Block {
             return div().into_any_element();
         }
 
-        let mut color = if span.link.is_some() || span.footnote.is_some() {
-            theme.link
-        } else {
-            base_color
+        let wiki_presentation = span
+            .link
+            .as_ref()
+            .map(|link| wiki_link_presentation(&link.open_target, cx))
+            .unwrap_or(WikiLinkPresentation::NotWiki);
+        let mut color = match &wiki_presentation {
+            WikiLinkPresentation::Broken(_) => theme.danger,
+            WikiLinkPresentation::Resolved(_) | WikiLinkPresentation::NotWiki
+                if span.link.is_some() || span.footnote.is_some() =>
+            {
+                theme.link
+            }
+            _ => base_color,
         };
         if let Some(style) = span.html_style
             && let Some(html_color) = style.color
@@ -1240,16 +1301,38 @@ impl Block {
                 )
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(move |block, event: &MouseUpEvent, _window, cx| {
-                        if event.modifiers.secondary() {
-                            block.open_rendered_link(&link, cx);
+                    cx.listener({
+                        let link = link.clone();
+                        move |block, event: &MouseUpEvent, _window, cx| {
+                            if event.modifiers.secondary() {
+                                block.open_rendered_link(&link, cx);
+                            }
                         }
                     }),
                 );
-            return LinkCursor {
-                child: element.into_any_element(),
-            }
-            .into_any_element();
+            let tooltip = match wiki_presentation {
+                WikiLinkPresentation::Resolved(text) | WikiLinkPresentation::Broken(text) => {
+                    Some(text)
+                }
+                WikiLinkPresentation::NotWiki => None,
+            };
+            let child: AnyElement = if let Some(tooltip) = tooltip {
+                // 悬停提示只在有稳定元素 id 的 Stateful 元素上提供：用文本与目标哈希保证同块内多个链接互不冲突。
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                cx.entity_id().as_u64().hash(&mut hasher);
+                text.hash(&mut hasher);
+                link.open_target.hash(&mut hasher);
+                element
+                    .id(("wiki-link-tooltip", hasher.finish() as usize))
+                    .tooltip(move |window, cx| {
+                        rgpui::Tooltip::new(SharedString::from(tooltip.clone())).build(window, cx)
+                    })
+                    .into_any_element()
+            } else {
+                element.into_any_element()
+            };
+            return LinkCursor { child }.into_any_element();
         }
 
         element.into_any_element()

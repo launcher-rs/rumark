@@ -246,6 +246,10 @@ impl Editor {
         self.cancel_draft_save();
         self.clear_draft(cx);
         self.sync_workspace_after_document_path_change(cx);
+        // 文档内容已变更：让双向链接悬停预览缓存失效，避免显示旧摘要。
+        if let Some(cache) = cx.try_global::<crate::wiki_link::WikiLinkCache>() {
+            cache.invalidate();
+        }
         // 保存成功也写入最近文件：Android 重启后据此恢复上次编辑的文档。
         if let Some(path) = self.file_path.clone() {
             crate::app_menu::record_recent_file_from_editor(&path, cx);

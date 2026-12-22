@@ -13,7 +13,6 @@
 
 ### P1 — 写作效率与组织
 
-- [ ] **双向链接 `[[wiki]]`**（D / W / A）：解析 `[[页面名]]`，点击跳转到工作区对应文档，悬停预览，断链提示。
 - [ ] **标签与文档元数据**（D / W）：从 Front Matter 读取 `tags`，在面板中筛选并与工作区搜索联动。
 - [ ] **正文 TOC 语法**（D / W）：插入 `[TOC]` 块后随标题变化自动更新，导出同步生成目录。
 - [ ] **通用自动补全与表格对齐**（D / W）：输入时补全列表 / 表格，`Tab` 在表格单元格间跳转。
@@ -39,7 +38,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1163 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1170 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings

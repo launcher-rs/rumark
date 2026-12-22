@@ -103,6 +103,7 @@
   "web_status_html_imported": "Imported HTML as Markdown",
   "web_status_docx_imported": "Imported Word as Markdown",
   "web_status_import_failed": "Import failed",
+  "web_status_wiki_not_found": "No open document matches wiki link: {target}",
   "web_table_dialog_title": "Insert table",
   "web_table_rows": "Rows",
   "web_table_cols": "Columns",

@@ -370,6 +370,13 @@ fn parse_until(
                 continue;
             }
 
+            if let Some(next_index) =
+                parse_wiki_link(tokens, index, extra_style, extra_html_style, builder)
+            {
+                index = next_index;
+                continue;
+            }
+
             if let Some(next_index) = parse_inline_link(
                 tokens,
                 index,
@@ -736,6 +743,72 @@ fn parse_inline_link(
     }
 
     Some(located.end_index + 1)
+}
+
+/// 解析双向链接 `[[页面名]]`：可见文本即页面名，源码经序列化原样还原。
+fn parse_wiki_link(
+    tokens: &[InlineCharToken],
+    index: usize,
+    extra_style: InlineStyle,
+    extra_html_style: Option<HtmlInlineStyle>,
+    builder: &mut InlineNormalizer,
+) -> Option<usize> {
+    if tokens[index].ch != '['
+        || !tokens.get(index + 1).is_some_and(|token| token.ch == '[')
+        || index > 0 && tokens[index - 1].ch == '!'
+    {
+        return None;
+    }
+    let mut end_index = None;
+    let mut cursor = index + 2;
+    while cursor + 1 < tokens.len() {
+        if tokens[cursor].ch == ']' && tokens[cursor + 1].ch == ']' {
+            end_index = Some(cursor);
+            break;
+        }
+        cursor += 1;
+    }
+    let end_index = end_index?;
+    let target_tokens = &tokens[index + 2..end_index];
+    let target = tokens_to_string(target_tokens);
+    if !crate::wiki_link::is_valid_wiki_target(&target) {
+        return None;
+    }
+
+    let normalized_start = builder.normalized_len;
+    let target_len = target.len();
+    builder.visible_to_normalized
+        [tokens[index].source_range.start..=tokens[index + 1].source_range.end]
+        .fill(normalized_start);
+
+    let mut local_boundary = 0usize;
+    for token in target_tokens {
+        let token_len = token.source_range.len();
+        for delta in 0..=token_len {
+            builder.visible_to_normalized[token.source_range.start + delta] =
+                normalized_start + local_boundary + delta;
+        }
+        local_boundary += token_len;
+    }
+
+    let normalized_end = normalized_start + target_len;
+    builder.visible_to_normalized
+        [tokens[end_index].source_range.start..=tokens[end_index + 1].source_range.end]
+        .fill(normalized_end);
+
+    push_merged_fragment(
+        &mut builder.fragments,
+        InlineFragment {
+            text: target.clone(),
+            style: extra_style,
+            html_style: extra_html_style,
+            link: Some(InlineLink::Wiki { target }),
+            footnote: None,
+            math: None,
+        },
+    );
+    builder.normalized_len += target_len;
+    Some(end_index + 2)
 }
 
 /// 解析自动链接。

@@ -320,6 +320,8 @@ pub enum InlineLink {
     },
     /// 自动链接目标，来自 `<scheme:target>` 或类邮箱语法。
     Autolink { target: String },
+    /// 双向链接 `[[页面名]]`，目标是工作区中的文档名（不含方括号）。
+    Wiki { target: String },
 }
 
 /// 命中测试与打开链接提示用的链接目标对。
@@ -330,11 +332,14 @@ pub struct InlineLinkHit {
 }
 
 impl InlineLink {
-    /// 取打开目标。
-    pub fn open_target(&self) -> &str {
+    /// 取打开目标（双向链接返回内部 `wiki:` 协议目标）。
+    pub fn open_target(&self) -> String {
         match self {
-            Self::Inline { destination, .. } | Self::Reference { destination, .. } => destination,
-            Self::Autolink { target } => target,
+            Self::Inline { destination, .. } | Self::Reference { destination, .. } => {
+                destination.clone()
+            }
+            Self::Autolink { target } => target.clone(),
+            Self::Wiki { target } => crate::wiki_link::wiki_open_target(target),
         }
     }
 
@@ -343,7 +348,7 @@ impl InlineLink {
         match self {
             Self::Inline { destination, .. } => destination,
             Self::Reference { label, .. } => label,
-            Self::Autolink { target } => target,
+            Self::Autolink { target } | Self::Wiki { target } => target,
         }
     }
 
@@ -351,19 +356,23 @@ impl InlineLink {
     pub(crate) fn hit(&self) -> InlineLinkHit {
         InlineLinkHit {
             prompt_target: self.raw_target().to_string(),
-            open_target: self.open_target().to_string(),
+            open_target: self.open_target(),
         }
     }
 
     /// 判断是否为保留源码的链接。
     pub(crate) fn is_source_preserving(&self) -> bool {
-        matches!(self, Self::Reference { .. } | Self::Autolink { .. })
+        matches!(
+            self,
+            Self::Reference { .. } | Self::Autolink { .. } | Self::Wiki { .. }
+        )
     }
 
     /// 取链接起始标记。
     pub(crate) fn open_marker(&self) -> &'static str {
         match self {
             Self::Autolink { .. } => "<",
+            Self::Wiki { .. } => "[[",
             Self::Inline { .. } | Self::Reference { .. } => "[",
         }
     }
@@ -379,7 +388,7 @@ impl InlineLink {
             Self::Reference {
                 ref_bracket: None, ..
             } => None,
-            Self::Autolink { .. } => None,
+            Self::Autolink { .. } | Self::Wiki { .. } => None,
         }
     }
 
@@ -390,7 +399,7 @@ impl InlineLink {
                 Some(format_inline_link_target(destination, title.as_deref()))
             }
             Self::Reference { label, .. } => Some(label.clone()),
-            Self::Autolink { .. } => None,
+            Self::Autolink { .. } | Self::Wiki { .. } => None,
         }
     }
 
@@ -404,7 +413,7 @@ impl InlineLink {
                 Some(format_inline_link_target(destination, title.as_deref()))
             }
             Self::Reference { ref_bracket, .. } => ref_bracket.clone(),
-            Self::Autolink { .. } => None,
+            Self::Autolink { .. } | Self::Wiki { .. } => None,
         }
     }
 
@@ -414,6 +423,7 @@ impl InlineLink {
             Self::Inline { .. } => ")",
             Self::Reference { .. } => "]",
             Self::Autolink { .. } => ">",
+            Self::Wiki { .. } => "]]",
         }
     }
 }

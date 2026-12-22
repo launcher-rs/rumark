@@ -551,6 +551,12 @@ impl WebApp {
                     }
                     return;
                 }
+                if let Some(wiki) = el.closest("a[data-wiki]").ok().flatten() {
+                    event.prevent_default();
+                    let target = wiki.get_attribute("data-wiki").unwrap_or_default();
+                    app.borrow_mut().follow_wiki_link(&target);
+                    return;
+                }
                 if el.closest("a").ok().flatten().is_some() {
                     event.prevent_default();
                 }
@@ -2043,6 +2049,28 @@ impl WebApp {
             }
             _ => {}
         }
+    }
+
+    /// 跟随双向链接 `[[页面名]]`：切换到同名（或路径后缀匹配）的已打开 tab。
+    ///
+    /// Web 没有工作区目录扫描能力，只能在已打开文档中查找；找不到时在状态栏提示。
+    fn follow_wiki_link(&mut self, target: &str) {
+        let normalized = crate::wiki_link::normalize_wiki_target(target);
+        let hit = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                crate::wiki_link::wiki_match_score(&normalized, &tab.name)
+                    .map(|score| (score, index))
+            })
+            .min_by_key(|(score, _)| *score);
+        if let Some((_, index)) = hit {
+            self.activate_tab(index, true);
+            return;
+        }
+        let message = self.t_args("web_status_wiki_not_found", &[("target", target)]);
+        self.status.set_text_content(Some(&message));
     }
 
     fn activate_tab(&mut self, index: usize, commit: bool) {
