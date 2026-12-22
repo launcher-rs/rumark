@@ -1895,19 +1895,20 @@ impl Render for Editor {
                 .items_center()
                 .gap(px(d.menu_bar_gap))
                 .pl(TITLE_BAR_LEFT_PADDING)
-                // 开头品牌槽位：将来有标题栏图标时在此拼接图标 + 名称。
-                // 品牌比菜单大一档（14px 加粗），与 13px 菜单形成层级。
-                // 行高与菜单统一为 1.0，避免中英文混排时基线差 1px；
-                // 右侧复用菜单间距再垫 4px，品牌-首菜单 8px、菜单间 4px。
+                // 开头品牌槽位：图标代替文字品牌，颜色随主题前景（调试时改 text_color 即可）。
+                // 右侧复用菜单间距，品牌-首菜单与菜单间保持同样节奏。
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(d.titlebar_brand_text_size))
-                        .line_height(relative(1.0))
-                        .font_weight(rgpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.button_secondary_foreground)
+                        .flex()
+                        .items_center()
                         .pr(px(d.menu_bar_gap))
-                        .child(i18n.t("win_app_name", &[])),
+                        .child(
+                            svg()
+                                .data(include_bytes!("../../assets/brand-mark.svg"))
+                                .size(px(18.0))
+                                .text_color(theme.button_secondary_foreground),
+                        ),
                 )
                 .children(menu_buttons);
             // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。
