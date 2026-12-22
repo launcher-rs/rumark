@@ -350,6 +350,7 @@ impl WebApp {
                     | Some("quote")
                     | Some("list")
                     | Some("task")
+                    | Some("typewriter")
                     | Some("rule")
                     | Some("table")
                     | Some("insert-image")
@@ -1160,23 +1161,23 @@ impl WebApp {
         {
             caret = web_sys::Node::from(parent);
         }
+        // 选区不在正文里（例如焦点在查找框）时不要跟着乱滚。
+        if !self.editor.contains(Some(&caret)) {
+            return;
+        }
         let Ok(el) = caret.dyn_into::<web_sys::Element>() else {
             return;
         };
         let line = el.closest("[data-block]").ok().flatten().unwrap_or(el);
-        let pane = self
-            .editor
-            .parent_element()
-            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            .unwrap_or_else(|| self.editor.clone());
+        // 实际滚动容器就是正文根节点 `.doc` 自身，`.pane` 只负责布局不滚动。
         let line_rect = line.get_bounding_client_rect();
-        let pane_rect = pane.get_bounding_client_rect();
+        let pane_rect = self.editor.get_bounding_client_rect();
         if line_rect.height() <= 0.0 || pane_rect.height() <= 0.0 {
             return;
         }
-        let target = line_rect.top() - pane_rect.top() + pane.scroll_top() as f64
+        let target = line_rect.top() - pane_rect.top() + self.editor.scroll_top() as f64
             - (pane_rect.height() - line_rect.height()) / 2.0;
-        web_sys::Element::set_scroll_top(&pane, target.max(0.0) as i32);
+        web_sys::Element::set_scroll_top(&self.editor, target.max(0.0) as i32);
     }
 
     /// Web 端内置主题，与 index.html 的 `body[data-theme]` 选择器及主题菜单项的 data-theme-value 一一对应。
