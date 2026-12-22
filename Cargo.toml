@@ -57,7 +57,7 @@ tree-sitter-yaml = { version = "=0.7.2", optional = true }
 tree-sitter-toml = { package = "adot-tree-sitter-toml", version = "=0.1.0", optional = true }
 
 [features]
-default = ["gui", "code-highlight-core", "code-highlight-official", "code-highlight-config", "html-native", "export-pdf", "export-docx"]
+default = ["gui", "code-highlight-core", "code-highlight-official", "code-highlight-config", "html-native", "export-pdf", "export-docx", "export-epub"]
 # Mermaid 图渲染（mermaid-renderer + ratex 排版栈）。随 GUI/导出启用；纯 TUI 构建
 # （--no-default-features --features tui）关闭，Mermaid 围栏退化为源码文本显示——
 # Text 模式本就不显示图片，渲染 SVG 是纯浪费。
@@ -83,6 +83,8 @@ gui = [
 # 导出功能按格式独立门控：最小构建用 `--no-default-features` 裁掉两者。
 export-pdf = ["dep:printpdf", "dep:image", "dep:resvg", "dep:usvg", "mermaid-render"]
 export-docx = ["dep:docx-rs", "dep:image", "dep:resvg", "dep:usvg", "mermaid-render"]
+# EPUB 导出：ZIP + XHTML 全用已有纯 Rust 依赖，无需额外 crate。
+export-epub = []
 code-highlight-core = ["dep:tree-sitter", "dep:tree-sitter-highlight"]
 html-native = ["dep:tree-sitter", "dep:tree-sitter-html"]
 code-highlight-official = [

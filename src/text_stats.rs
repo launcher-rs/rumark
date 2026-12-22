@@ -4,7 +4,7 @@
 //! 纯函数、无平台依赖，可在 wasm 下编译。
 
 /// 判断字符是否为中日韩文字（含韩文谚文）。
-fn is_cjk_char(ch: char) -> bool {
+pub(crate) fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
         // 中日韩统一表意文字

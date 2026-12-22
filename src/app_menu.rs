@@ -11,10 +11,10 @@ use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
     CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
-    ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument, NewWindow,
-    NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument,
-    SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode, ToggleTypewriterMode,
-    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
+    ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
+    NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, QuitApplication,
+    SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode,
+    ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -1039,6 +1039,11 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.export_document_with_format(crate::export::ExportFormat::Docx, window, cx)
         });
+    } else if action.as_any().is::<ExportEpub>() {
+        #[cfg(feature = "export-epub")]
+        with_active_editor(cx, |editor, window, cx| {
+            editor.export_document_with_format(crate::export::ExportFormat::Epub, window, cx)
+        });
     } else if let Some(action) = action.as_any().downcast_ref::<SelectTheme>() {
         match apply_configured_theme(cx, &action.theme_id) {
             Ok(changed) => {
@@ -1296,6 +1301,8 @@ fn build_menus_with_view_state(
                             MenuItem::action(i18n_manager.t("menu_export_pdf", &[]), ExportPdf),
                             #[cfg(feature = "export-docx")]
                             MenuItem::action(i18n_manager.t("menu_export_docx", &[]), ExportDocx),
+                            #[cfg(feature = "export-epub")]
+                            MenuItem::action(i18n_manager.t("menu_export_epub", &[]), ExportEpub),
                             MenuItem::action(
                                 i18n_manager.t("menu_export_copy_html", &[]),
                                 CopyHtml,
@@ -1366,6 +1373,8 @@ fn build_menus_with_view_state(
                         MenuItem::action(i18n_manager.t("menu_export_pdf", &[]), ExportPdf),
                         #[cfg(feature = "export-docx")]
                         MenuItem::action(i18n_manager.t("menu_export_docx", &[]), ExportDocx),
+                        #[cfg(feature = "export-epub")]
+                        MenuItem::action(i18n_manager.t("menu_export_epub", &[]), ExportEpub),
                         MenuItem::action(i18n_manager.t("menu_export_copy_html", &[]), CopyHtml),
                         MenuItem::action(
                             i18n_manager.t("menu_export_copy_markdown", &[]),
@@ -1869,6 +1878,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ExportDocx, cx| {
         dispatch_menu_action(&ExportDocx, cx);
+    });
+    cx.on_action(|_: &ExportEpub, cx| {
+        dispatch_menu_action(&ExportEpub, cx);
     });
     cx.on_action(|_: &CopyHtml, cx| {
         dispatch_menu_action(&CopyHtml, cx);

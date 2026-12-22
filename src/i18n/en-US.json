@@ -60,6 +60,7 @@
   "export_toc_title": "Contents",
   "menu_export_pdf": "PDF",
   "menu_export_docx": "Word (DOCX)",
+  "menu_export_epub": "EPUB E-book",
   "menu_help_about": "About",
   "menu_help_install_cli": "Install CLI Command",
   "menu_help_uninstall_cli": "Uninstall CLI Command",

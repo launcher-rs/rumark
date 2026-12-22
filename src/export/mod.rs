@@ -14,6 +14,8 @@
 #[cfg(all(not(target_family = "wasm"), feature = "export-docx"))]
 pub(crate) mod docx;
 // 图片/公式内嵌依赖桌面专属的 net / base64，Web 端 rich_text 走透传分支，不编译这两块。
+#[cfg(all(not(target_family = "wasm"), feature = "export-epub"))]
+pub(crate) mod epub;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod image;
 #[cfg(not(target_family = "wasm"))]
@@ -41,6 +43,9 @@ pub(crate) enum ExportFormat {
     /// 原生 Word 文档（`docx-rs` 直写，无外部依赖）。
     #[cfg(feature = "export-docx")]
     Docx,
+    /// EPUB 3 电子书（ZIP 容器 + XHTML 章节，纯 Rust 生成）。
+    #[cfg(feature = "export-epub")]
+    Epub,
 }
 
 impl ExportFormat {
@@ -51,6 +56,8 @@ impl ExportFormat {
             Self::Pdf => "pdf",
             #[cfg(feature = "export-docx")]
             Self::Docx => "docx",
+            #[cfg(feature = "export-epub")]
+            Self::Epub => "epub",
         }
     }
 }
@@ -745,7 +752,11 @@ fn block_text_fallback(block: &Block) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+    #[cfg(any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "export-epub"
+    ))]
     use super::ExportFormat;
     use super::{
         Align, Block, Inline, collect_headings, inline_text, is_toc_marker_block, parse_blocks,

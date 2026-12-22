@@ -60,6 +60,7 @@
   "export_toc_title": "目录",
   "menu_export_pdf": "PDF",
   "menu_export_docx": "Word（DOCX）",
+  "menu_export_epub": "EPUB 电子书",
   "menu_help_about": "关于",
   "menu_help_install_cli": "安装CLI命令",
   "menu_help_uninstall_cli": "卸载CLI命令",

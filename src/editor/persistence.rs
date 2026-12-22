@@ -10,7 +10,11 @@ use anyhow::Context as _;
 use rgpui::*;
 
 use super::{BusyOperation, Editor};
-#[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "export-epub"
+))]
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
 
@@ -774,7 +778,11 @@ impl Editor {
     ///
     /// 渲染失败（如中文 PDF 缺中文字体）弹窗说明；渲染不再占用 UI 线程，
     /// 长文档导出期间窗口仍可交互。
-    #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+    #[cfg(any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "export-epub"
+    ))]
     pub(crate) fn export_document_with_format(
         &mut self,
         format: ExportFormat,
@@ -856,13 +864,20 @@ fn export_error_detail(format: ExportFormat, err: &anyhow::Error, cjk_font_hint:
 }
 
 /// 无 PDF 功能时只有普通错误文案。
-#[cfg(all(not(feature = "export-pdf"), feature = "export-docx"))]
+#[cfg(all(
+    not(feature = "export-pdf"),
+    any(feature = "export-docx", feature = "export-epub")
+))]
 fn export_error_detail(_format: ExportFormat, err: &anyhow::Error, _cjk_font_hint: &str) -> String {
     err.to_string()
 }
 
 /// 在后台线程渲染导出字节（纯函数，不触碰任何 UI 上下文）。
-#[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "export-epub"
+))]
 fn render_export_bytes(
     format: ExportFormat,
     markdown: &str,
@@ -873,6 +888,8 @@ fn render_export_bytes(
         ExportFormat::Pdf => crate::export::pdf::render_pdf_bytes(markdown, options),
         #[cfg(feature = "export-docx")]
         ExportFormat::Docx => crate::export::docx::render_docx_bytes(markdown, options),
+        #[cfg(feature = "export-epub")]
+        ExportFormat::Epub => crate::export::epub::render_epub_bytes(markdown, options),
     }
 }
 

@@ -19,7 +19,11 @@ mod components;
 mod config;
 mod editor;
 mod editor_layout;
-#[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "export-epub"
+))]
 mod export;
 mod front_matter;
 mod i18n;

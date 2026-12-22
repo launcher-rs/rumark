@@ -96,6 +96,7 @@ actions!(
         ConvertParagraph,
         ExportHtml,
         ExportPdf,
+        ExportEpub,
         ExportDocx,
         CopyHtml,
         CopyMarkdown,
