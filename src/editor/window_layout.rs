@@ -715,12 +715,12 @@ mod tests {
         let marker = i18n.t("win_dirty_marker", &[]);
         assert_eq!(dirty, format!("{marker} Rumark - notes.md (tmp)"));
 
-        // 中文界面用中文品牌名。
+        // 主品牌统一为 Rumark：中文界面也不把副名称「茹墨」放进窗口标题。
         let zh = crate::i18n::I18nManager::new_with_language_id("zh-CN").snapshot();
-        assert_eq!(Editor::window_title(None, false, &zh), "茹墨");
+        assert_eq!(Editor::window_title(None, false, &zh), "Rumark");
         assert_eq!(
             Editor::window_title(Some(std::path::Path::new("docs/notes.md")), false, &zh),
-            "茹墨 - notes.md (docs)"
+            "Rumark - notes.md (docs)"
         );
     }
 

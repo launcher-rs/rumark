@@ -1,5 +1,5 @@
 {
-  "web_brand": "茹墨 Web",
+  "web_brand": "Rumark Web",
   "web_mode_split": "分栏",
   "web_mode_live": "所见即所得",
   "web_mode_source": "源码",
@@ -23,8 +23,8 @@
   "web_theme_title": "主题",
   "web_about": "关于",
   "web_tip_about": "关于：查看项目说明与 GitHub 仓库链接。",
-  "web_about_title": "关于茹墨",
-  "web_about_desc": "茹墨（Rumark）是一个开源的 Markdown 编辑器，支持桌面、Android 与 Web。",
+  "web_about_title": "关于 Rumark",
+  "web_about_desc": "Rumark（茹墨）是一个开源的 Markdown 编辑器，支持桌面、Android 与 Web。",
   "web_about_github": "GitHub 仓库",
   "web_layout_title": "外观",
   "web_tip_layout": "外观：调整编辑区宽度、正文行距与字号，实时生效并自动保存。",

@@ -2221,7 +2221,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["茹墨", "文件", "视图", "语言", "主题", "帮助"]
+            vec!["Rumark", "文件", "视图", "语言", "主题", "帮助"]
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(menu_names, vec!["文件", "视图", "语言", "主题", "帮助"]);

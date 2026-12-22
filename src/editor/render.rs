@@ -1906,8 +1906,10 @@ impl Render for Editor {
                         .child(
                             svg()
                                 .data(include_bytes!("../../assets/brand-mark.svg"))
-                                .size(px(18.0))
-                                .text_color(theme.button_secondary_foreground),
+                                .size(px(d.titlebar_brand_icon_size))
+                                // 颜色取自主题强调色：切换主题时随重绘一起变化；
+                                // 想改成前景色 / 自定义色只改这一处 text_color。
+                                .text_color(theme.accent),
                         ),
                 )
                 .children(menu_buttons);
