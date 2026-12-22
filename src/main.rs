@@ -35,6 +35,8 @@ mod app_identity;
 mod app_menu;
 #[cfg(not(target_family = "wasm"))]
 mod atomic_file;
+/// 成对符号自动补全：桌面与 Web 共用配对规则。
+mod auto_pair;
 #[cfg(not(target_family = "wasm"))]
 mod components;
 #[cfg(not(target_family = "wasm"))]

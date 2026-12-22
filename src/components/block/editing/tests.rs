@@ -340,6 +340,47 @@ fn display_offset(
         .unwrap_or_else(|| panic!("no display offset for clean {clean}"))
 }
 
+#[rgpui::test]
+async fn typing_brackets_auto_pairs_and_skips_closing(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let block = cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph(String::new())));
+
+    fn type_text(block: &rgpui::Entity<Block>, text: &str, cx: &mut rgpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            block.update(cx, |block, block_cx| {
+                <Block as EntityInputHandler>::replace_text_in_range(
+                    block, None, text, window, block_cx,
+                );
+            });
+        });
+    }
+
+    type_text(&block, "(", cx);
+    block.read_with(cx, |block, _cx| {
+        assert_eq!(block.record.title.serialize_markdown(), "()");
+        assert_eq!(block.selected_range, 1..1);
+    });
+
+    // 光标在 `()` 中间再输入 `)`：跳过已有闭合符，不重复插入。
+    type_text(&block, ")", cx);
+    block.read_with(cx, |block, _cx| {
+        assert_eq!(block.record.title.serialize_markdown(), "()");
+        assert_eq!(block.selected_range, 2..2);
+    });
+
+    // 有选区时用一对符号包住选中文本，并保持内部选区。
+    type_text(&block, "abc", cx);
+    block.update(cx, |block, cx| {
+        block.selected_range = 2..5;
+        cx.notify();
+    });
+    type_text(&block, "[", cx);
+    block.read_with(cx, |block, _cx| {
+        assert_eq!(block.record.title.serialize_markdown(), "()[abc]");
+        assert_eq!(block.selected_range, 3..6);
+    });
+}
+
 #[test]
 fn image_resize_zoom_scales_with_pointer_delta() {
     assert!((super::image_resize_zoom(200.0, 1.0, 100.0) - 1.5).abs() < 1e-4);

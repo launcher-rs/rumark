@@ -307,6 +307,8 @@ struct WebApp {
     print_page_snapshot: Option<PrintPageSettings>,
     /// 纸张视图：正文按纸张尺寸与页边距排成居中纸页。
     page_view: bool,
+    /// 自动补全内部插入期间抑制再次配对（execCommand 会再次触发 beforeinput）。
+    suppress_pairing: bool,
     context_menu: HtmlElement,
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
@@ -435,6 +437,7 @@ impl WebApp {
             print_page: PrintPageSettings::load(),
             print_page_snapshot: None,
             page_view: load_page_view(),
+            suppress_pairing: false,
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
@@ -819,6 +822,25 @@ impl WebApp {
             move |event: Event| {
                 if let Ok(key) = event.dyn_into::<KeyboardEvent>() {
                     app.borrow_mut().on_editor_keydown(&key);
+                }
+            }
+        });
+        // 成对符号自动补全：在浏览器插入字符前拦截，插入成对符号并调整光标。
+        let editor = self.editor.clone();
+        self.listen(&editor, "beforeinput", {
+            let app = app.clone();
+            move |event: Event| {
+                let Ok(input) = event.dyn_into::<web_sys::InputEvent>() else {
+                    return;
+                };
+                if input.is_composing() || input.input_type() != "insertText" {
+                    return;
+                }
+                let Some(data) = input.data() else {
+                    return;
+                };
+                if app.borrow_mut().apply_auto_pair(&data) {
+                    input.prevent_default();
                 }
             }
         });
@@ -3040,6 +3062,60 @@ impl WebApp {
         }
     }
 
+    /// 成对符号自动补全：返回 `true` 表示已处理（应阻止浏览器默认插入）。
+    fn apply_auto_pair(&mut self, typed: &str) -> bool {
+        use crate::auto_pair::PairAction;
+
+        if self.mode != ViewMode::Live || self.suppress_pairing {
+            return false;
+        }
+        let Some(range) = dom::selected_range(&document()) else {
+            return false;
+        };
+        let selected_text = if range.collapsed() {
+            None
+        } else {
+            range.to_string().as_string()
+        };
+        let Some(container) = range.start_container().ok() else {
+            return false;
+        };
+        let Some(block) = dom::closest_block(&container) else {
+            return false;
+        };
+        let text = Self::editable_text(&block);
+        let offset = dom::caret_offset(&block).unwrap_or(0);
+        let next = next_utf16_char(&text, offset);
+        let Some(action) = crate::auto_pair::decide(typed, selected_text.as_deref(), next) else {
+            return false;
+        };
+        match action {
+            PairAction::SkipOver => set_web_caret_relative(1, 1),
+            PairAction::InsertPair { close } => {
+                self.suppress_pairing = true;
+                exec_command(&document(), "insertText", &format!("{typed}{close}"));
+                self.suppress_pairing = false;
+                let back = close.len_utf16() as i64;
+                set_web_caret_relative(-back, -back);
+            }
+            PairAction::Wrap { close } => {
+                let selected = selected_text.unwrap_or_default();
+                let selected_len = selected.encode_utf16().count() as i64;
+                self.suppress_pairing = true;
+                exec_command(
+                    &document(),
+                    "insertText",
+                    &format!("{typed}{selected}{close}"),
+                );
+                self.suppress_pairing = false;
+                let back = close.len_utf16() as i64;
+                set_web_caret_relative(-(back + selected_len), -back);
+            }
+        }
+        self.sync_from_editor();
+        true
+    }
+
     fn format(&mut self, command: &str, value: &str) {
         if self.mode != ViewMode::Live {
             return;
@@ -4875,6 +4951,40 @@ fn is_html_file_name(name: &str) -> bool {
 /// 判断文件名是否为 Word 文档（`.docx`）。
 fn is_docx_file_name(name: &str) -> bool {
     name.to_lowercase().ends_with(".docx")
+}
+
+/// 取 UTF-16 偏移处之后的第一个字符（光标右侧字符）。
+fn next_utf16_char(text: &str, offset: usize) -> Option<char> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if offset >= units.len() {
+        return None;
+    }
+    String::from_utf16_lossy(&units[offset..]).chars().next()
+}
+
+/// 以当前光标为基准移动 / 扩展选区（UTF-16 偏移，负数向前）。
+fn set_web_caret_relative(anchor_delta: i64, head_delta: i64) {
+    let doc = document();
+    let Some(selection) = doc
+        .default_view()
+        .and_then(|view| view.get_selection().ok().flatten())
+    else {
+        return;
+    };
+    if selection.range_count() == 0 {
+        return;
+    }
+    let Ok(range) = selection.get_range_at(0) else {
+        return;
+    };
+    let (Ok(container), Ok(offset)) = (range.start_container(), range.start_offset()) else {
+        return;
+    };
+    let clamp = |delta: i64| (i64::from(offset) + delta).max(0) as u32;
+    let _ = range.set_start(&container, clamp(anchor_delta));
+    let _ = range.set_end(&container, clamp(head_delta));
+    let _ = selection.remove_all_ranges();
+    let _ = selection.add_range(&range);
 }
 
 /// 把 HTML / Word 文件名改成对应的 Markdown 文件名，避免 tab 上仍显示原扩展名。

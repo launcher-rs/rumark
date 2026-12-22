@@ -131,6 +131,15 @@ impl EntityInputHandler for Block {
             return;
         }
 
+        // 成对符号自动补全：只处理非 IME 的单字符输入。
+        if range_utf16.is_none()
+            && self.marked_range.is_none()
+            && let Some(action) = self.auto_pair_action(new_text)
+        {
+            self.apply_auto_pair(action, new_text, cx);
+            return;
+        }
+
         self.prepare_undo_capture(UndoKind::CoalescibleText, cx);
         let visible_range = range_utf16
             .as_ref()
@@ -274,5 +283,59 @@ impl EntityInputHandler for Block {
             range.start + utf8_offset_in_line.min(range.len()),
         );
         Some(Self::utf8_to_utf16_in(text, utf8_index))
+    }
+}
+
+impl Block {
+    /// 依据当前选区与右侧字符决定是否自动补全。
+    fn auto_pair_action(&self, typed: &str) -> Option<crate::auto_pair::PairAction> {
+        let selection = self.selected_range.clone();
+        let text = self.render_cache.plain_text();
+        let selected = if selection.is_empty() {
+            None
+        } else {
+            Some(text.get(selection.clone())?)
+        };
+        let next = text
+            .get(selection.end..)
+            .and_then(|rest| rest.chars().next());
+        crate::auto_pair::decide(typed, selected, next)
+    }
+
+    /// 执行自动补全：插入成对符号、包住选区或跳过已有闭合符号。
+    fn apply_auto_pair(
+        &mut self,
+        action: crate::auto_pair::PairAction,
+        typed: &str,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::auto_pair::PairAction;
+
+        let range = self.selected_range.clone();
+        match action {
+            PairAction::SkipOver => {
+                // 右侧已经是同一个闭合符号：光标越过它，不再插入。
+                self.move_to(range.end + typed.len(), cx);
+                cx.notify();
+            }
+            PairAction::InsertPair { close } => {
+                self.prepare_undo_capture(UndoKind::CoalescibleText, cx);
+                let caret = typed.len();
+                let text = format!("{typed}{close}");
+                self.replace_text_in_visible_range(range, &text, Some(caret..caret), false, cx);
+            }
+            PairAction::Wrap { close } => {
+                self.prepare_undo_capture(UndoKind::CoalescibleText, cx);
+                let selected = self
+                    .render_cache
+                    .plain_text()
+                    .get(range.clone())
+                    .unwrap_or("")
+                    .to_string();
+                let inner = typed.len()..typed.len() + selected.len();
+                let text = format!("{typed}{selected}{close}");
+                self.replace_text_in_visible_range(range, &text, Some(inner), false, cx);
+            }
+        }
     }
 }

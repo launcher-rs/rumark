@@ -29,7 +29,7 @@
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1202 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1206 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings
