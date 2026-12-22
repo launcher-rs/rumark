@@ -351,7 +351,7 @@ pub struct ThemeDimensions {
     pub menu_bar_gap: f32,
     /// 标题栏开头品牌文字大小（目标：比窗内菜单大一档、加粗突出）。
     pub titlebar_brand_text_size: f32,
-    /// 标题栏品牌图标边长（比文字大一档，视觉重量才与加粗文字相当）。
+    /// 标题栏品牌图标边长（收紧 viewBox 后字形已铺满，18px 与菜单文字视觉平衡）。
     pub titlebar_brand_icon_size: f32,
     /// 标题栏窗内菜单按钮文字大小（目标：比品牌小，比旧默认按钮小）。
     #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -449,7 +449,7 @@ impl ThemeDimensions {
         dialog_button_gap: 10.0,
         menu_bar_gap: 4.0,
         titlebar_brand_text_size: 14.0,
-        titlebar_brand_icon_size: 22.0,
+        titlebar_brand_icon_size: 18.0,
         titlebar_menu_text_size: 13.0,
         menu_item_radius: 5.0,
         table_insert_dialog_width: 380.0,
