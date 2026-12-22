@@ -13,8 +13,8 @@ use crate::components::{
     ImageResolvedSource, InlineTextTree, Newline, QuitApplication, Redo, SaveDocument,
     TableAlignColumnCenter, TableCellInlineImageSegment, TableColumnAlignment, TableDeleteColumn,
     TableDeleteRow, TableInsertColumnRight, TableInsertRowBelow, TableMoveColumnRight,
-    TableMoveRowDown, Undo, parse_table_cell_inline_images, superscript_ordinal,
-    update_entity_forgiving,
+    TableMoveRowDown, ToggleFocusMode, ToggleTypewriterMode, Undo, parse_table_cell_inline_images,
+    superscript_ordinal, update_entity_forgiving,
 };
 use crate::i18n::I18nManager;
 use crate::theme::ThemeDimensions;
@@ -729,6 +729,29 @@ async fn saving_existing_document_replaces_file_without_leaving_temp_file(cx: &m
             && entries.iter().any(|name| name == "doc.link.md"),
         "unexpected leftovers: {entries:?}"
     );
+}
+
+#[rgpui::test]
+async fn view_actions_toggle_focus_and_typewriter_modes(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "hello".to_string(), None));
+
+    cx.dispatch_action(ToggleFocusMode);
+    redraw(cx);
+    editor.read_with(cx, |editor, _| assert!(editor.focus_mode));
+
+    cx.dispatch_action(ToggleFocusMode);
+    redraw(cx);
+    editor.read_with(cx, |editor, _| assert!(!editor.focus_mode));
+
+    cx.dispatch_action(ToggleTypewriterMode);
+    redraw(cx);
+    editor.read_with(cx, |editor, _| assert!(editor.typewriter_mode));
+
+    cx.dispatch_action(ToggleTypewriterMode);
+    redraw(cx);
+    editor.read_with(cx, |editor, _| assert!(!editor.typewriter_mode));
 }
 
 #[rgpui::test]

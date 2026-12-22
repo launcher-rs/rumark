@@ -98,16 +98,37 @@ pub fn init(cx: &mut App, theme_id: &str) {
     set_theme_by_id(cx, theme_id);
 }
 
-/// 按标识切换主题：内置走明暗模式，自定义包走注册表按名称应用；未知标识返回 `false`。
+/// 按标识切换主题：内置走默认明暗主题，自定义包走注册表按名称应用；未知标识返回 `false`。
 pub fn set_theme_by_id(cx: &mut App, theme_id: &str) -> bool {
     if is_builtin_theme_id(theme_id) {
-        Theme::change(theme_mode_for_id(theme_id), None, cx);
+        apply_builtin_theme(cx, theme_mode_for_id(theme_id));
     } else if !Theme::apply_named(theme_id, None, cx) {
         return false;
     }
     // 同步滚动条外观，与组件初始化保持一致。
     Theme::sync_scrollbar_appearance(cx);
     true
+}
+
+/// 应用内置默认明/暗主题。
+///
+/// 不能直接用 `Theme::change`：`apply_named` 会把选中的主题写进
+/// `theme.light_theme` / `dark_theme`，之后再 `change(Light)` 只会重放
+/// 缓存里那张主题配置，导致从其它浅色主题切回 Rumark Light 不生效。
+fn apply_builtin_theme(cx: &mut App, mode: ThemeMode) {
+    if !cx.has_global::<Theme>() {
+        rgpui::theme::init(cx);
+    }
+    let config = {
+        let registry = ThemeRegistry::global(cx);
+        match mode {
+            ThemeMode::Dark => registry.default_dark_theme().clone(),
+            ThemeMode::Light => registry.default_light_theme().clone(),
+        }
+    };
+    let theme = Theme::global_mut(cx);
+    theme.mode = mode;
+    theme.apply_config(&config);
 }
 
 /// 从配置目录恢复已导入的主题包（坏包跳过，与语言包行为一致）。
@@ -614,6 +635,25 @@ mod tests {
             assert!(set_theme_by_id(cx, THEME_ID_DARK));
             assert_eq!(active_theme_id(cx), THEME_ID_DARK);
             assert!(!set_theme_by_id(cx, "unknown"));
+        });
+    }
+
+    /// 从其它浅色主题切回内置 Rumark Light 必须真正恢复默认配色，而不是重放缓存主题。
+    #[rgpui::test]
+    fn switching_back_to_builtin_restores_default_theme(cx: &mut rgpui::TestAppContext) {
+        cx.update(|cx| {
+            init(cx, THEME_ID_DARK);
+            assert!(set_theme_by_id(cx, "Catppuccin Latte"));
+            assert_eq!(active_theme_id(cx), "Catppuccin Latte");
+            assert!(set_theme_by_id(cx, THEME_ID_LIGHT));
+            assert_eq!(active_theme_id(cx), THEME_ID_LIGHT);
+            assert!(Theme::global(cx).light_theme.is_default);
+
+            // 再切回内置深色同样要恢复默认配置，而不是停留在上次的深色主题。
+            assert!(set_theme_by_id(cx, "Tokyo Night"));
+            assert!(set_theme_by_id(cx, THEME_ID_DARK));
+            assert_eq!(active_theme_id(cx), THEME_ID_DARK);
+            assert!(Theme::global(cx).dark_theme.is_default);
         });
     }
 

@@ -13,7 +13,8 @@ use crate::components::{
     CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
     ExportHtml, ExportPdf, ImportHtml, InstallCliTool, NewDocument, NewWindow, NoRecentFiles,
     OpenFile, OpenPreferences, OpenRecentFile, QuitApplication, SaveDocument, SaveDocumentAs,
-    SelectLanguage, SelectTheme, ShowAbout, ToggleWorkspace, UninstallCliTool,
+    SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode,
+    ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -1052,12 +1053,36 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.toggle_workspace_drawer(window, cx);
         });
+    } else if action.as_any().is::<ToggleViewMode>() {
+        with_active_editor(cx, |editor, window, cx| {
+            editor.on_toggle_view_mode_action(&ToggleViewMode, window, cx);
+        });
+    } else if action.as_any().is::<ToggleFocusMode>() {
+        with_active_editor(cx, |editor, window, cx| {
+            editor.on_toggle_focus_mode(&ToggleFocusMode, window, cx);
+        });
+    } else if action.as_any().is::<ToggleTypewriterMode>() {
+        with_active_editor(cx, |editor, window, cx| {
+            editor.on_toggle_typewriter_mode(&ToggleTypewriterMode, window, cx);
+        });
     } else if action.as_any().is::<QuitApplication>() {
         request_quit_application(cx);
     } else if action.as_any().is::<CloseWindow>() {
         request_close_current_editor_window(cx);
     }
 }
+
+/// 主题菜单一级菜单保留的常用主题（顺序即展示顺序）；其余主题收进「更多主题」子菜单。
+const COMMON_THEME_IDS: &[&str] = &[
+    crate::theme::THEME_ID_DARK,
+    crate::theme::THEME_ID_LIGHT,
+    "Catppuccin Latte",
+    "Catppuccin Mocha",
+    "Tokyo Night",
+    "Gruvbox Dark",
+    "Solarized Light",
+    "Solarized Dark",
+];
 
 /// 按主题、语言与最近文件构造全部菜单。
 fn build_menus(
@@ -1066,22 +1091,38 @@ fn build_menus(
     i18n_manager: &I18nManager,
     recent_files: &[PathBuf],
 ) -> Vec<Menu> {
-    let mut theme_items = theme_entries
+    let theme_action = |entry: &crate::theme::ThemeCatalogEntry| -> MenuItem {
+        let label = if entry.id.as_str() == active_theme_id {
+            format!("\u{2713} {}", entry.name)
+        } else {
+            entry.name.to_string()
+        };
+        MenuItem::action(
+            label,
+            SelectTheme {
+                theme_id: entry.id.to_string(),
+            },
+        )
+    };
+    // 常用主题放一级菜单，其余收进「更多主题」子菜单，避免主题菜单过长。
+    let mut theme_items = COMMON_THEME_IDS
         .iter()
-        .map(|entry| {
-            let label = if entry.id.as_str() == active_theme_id {
-                format!("\u{2713} {}", entry.name)
-            } else {
-                entry.name.to_string()
-            };
-            MenuItem::action(
-                label,
-                SelectTheme {
-                    theme_id: entry.id.to_string(),
-                },
-            )
-        })
+        .filter_map(|id| theme_entries.iter().find(|entry| entry.id == *id))
+        .map(&theme_action)
         .collect::<Vec<_>>();
+    let more_theme_items = theme_entries
+        .iter()
+        .filter(|entry| !COMMON_THEME_IDS.contains(&entry.id.as_str()))
+        .map(&theme_action)
+        .collect::<Vec<_>>();
+    if !more_theme_items.is_empty() {
+        theme_items.push(MenuItem::separator());
+        theme_items.push(MenuItem::submenu(Menu {
+            disabled: false,
+            name: i18n_manager.t("menu_theme_more", &[]).into(),
+            items: more_theme_items,
+        }));
+    }
     theme_items.push(MenuItem::separator());
     theme_items.push(MenuItem::action(
         i18n_manager.t("menu_theme_add_config", &[]),
@@ -1320,8 +1361,30 @@ fn build_menus(
         MenuItem::action(i18n_manager.t("menu_help_about", &[]), ShowAbout),
     ];
 
+    let view_items = vec![
+        MenuItem::action(i18n_manager.t("keys_toggle_view_mode", &[]), ToggleViewMode),
+        MenuItem::action(
+            i18n_manager.t("keys_toggle_workspace", &[]),
+            ToggleWorkspace,
+        ),
+        MenuItem::separator(),
+        MenuItem::action(
+            i18n_manager.t("keys_toggle_focus_mode", &[]),
+            ToggleFocusMode,
+        ),
+        MenuItem::action(
+            i18n_manager.t("keys_toggle_typewriter_mode", &[]),
+            ToggleTypewriterMode,
+        ),
+    ];
+
     let mut menus = initial_menus;
     menus.extend([
+        Menu {
+            disabled: false,
+            name: i18n_manager.t("menu_view", &[]).into(),
+            items: view_items,
+        },
         Menu {
             disabled: false,
             name: i18n_manager.t("menu_language", &[]).into(),
@@ -1697,6 +1760,15 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ToggleWorkspace, cx| {
         dispatch_menu_action(&ToggleWorkspace, cx);
     });
+    cx.on_action(|_: &ToggleViewMode, cx| {
+        dispatch_menu_action(&ToggleViewMode, cx);
+    });
+    cx.on_action(|_: &ToggleFocusMode, cx| {
+        dispatch_menu_action(&ToggleFocusMode, cx);
+    });
+    cx.on_action(|_: &ToggleTypewriterMode, cx| {
+        dispatch_menu_action(&ToggleTypewriterMode, cx);
+    });
     cx.on_action(|_: &QuitApplication, cx| {
         dispatch_menu_action(&QuitApplication, cx);
     });
@@ -1713,7 +1785,8 @@ mod tests {
     use super::{applescript_string_literal, build_menus, shorten_recent_menu_label};
     use crate::components::{
         AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, NoRecentFiles,
-        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout,
+        OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode,
+        ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace,
     };
     use crate::i18n::I18nManager;
     use crate::theme::{THEME_ID_DARK, THEME_ID_LIGHT};
@@ -1823,19 +1896,24 @@ mod tests {
     // 其他平台为：      [文件, 语言, 主题, 帮助]
 
     #[cfg(target_os = "macos")]
+    const VIEW_MENU_INDEX: usize = 2;
+    #[cfg(not(target_os = "macos"))]
+    const VIEW_MENU_INDEX: usize = 1;
+
+    #[cfg(target_os = "macos")]
+    const LANGUAGE_MENU_INDEX: usize = 3;
+    #[cfg(not(target_os = "macos"))]
     const LANGUAGE_MENU_INDEX: usize = 2;
-    #[cfg(not(target_os = "macos"))]
-    const LANGUAGE_MENU_INDEX: usize = 1;
 
     #[cfg(target_os = "macos")]
+    const THEME_MENU_INDEX: usize = 4;
+    #[cfg(not(target_os = "macos"))]
     const THEME_MENU_INDEX: usize = 3;
-    #[cfg(not(target_os = "macos"))]
-    const THEME_MENU_INDEX: usize = 2;
 
     #[cfg(target_os = "macos")]
-    const HELP_MENU_INDEX: usize = 4;
+    const HELP_MENU_INDEX: usize = 5;
     #[cfg(not(target_os = "macos"))]
-    const HELP_MENU_INDEX: usize = 3;
+    const HELP_MENU_INDEX: usize = 4;
 
     #[test]
     fn build_menus_uses_english_fallback_by_default() {
@@ -1855,10 +1933,13 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["Rumark", "File", "Language", "Theme", "Help"]
+            vec!["Rumark", "File", "View", "Language", "Theme", "Help"]
         );
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(menu_names, vec!["File", "Language", "Theme", "Help"]);
+        assert_eq!(
+            menu_names,
+            vec!["File", "View", "Language", "Theme", "Help"]
+        );
 
         // 新建文档居文件菜单首项，新建窗口紧随其后（macOS 归属文件操作）。
         #[cfg(target_os = "macos")]
@@ -1935,9 +2016,12 @@ mod tests {
             .collect::<Vec<_>>();
 
         #[cfg(target_os = "macos")]
-        assert_eq!(menu_names, vec!["Rumark", "文件", "语言", "主题", "帮助"]);
+        assert_eq!(
+            menu_names,
+            vec!["Rumark", "文件", "视图", "语言", "主题", "帮助"]
+        );
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(menu_names, vec!["文件", "语言", "主题", "帮助"]);
+        assert_eq!(menu_names, vec!["文件", "视图", "语言", "主题", "帮助"]);
 
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[1].items[0]), "新建 Markdown 文档");
@@ -2151,6 +2235,86 @@ mod tests {
             }
             _ => panic!("expected light theme action item"),
         }
+    }
+
+    #[test]
+    fn view_menu_exposes_focus_typewriter_and_view_actions() {
+        let i18n_manager = I18nManager::default();
+        let menus = build_menus(
+            THEME_ID_DARK,
+            &crate::theme::bundled_theme_catalog(),
+            &i18n_manager,
+            &[],
+        );
+        let view_items = &menus[VIEW_MENU_INDEX].items;
+        assert_eq!(view_items.len(), 5);
+        match &view_items[0] {
+            MenuItem::Action { action, .. } => {
+                assert!(action.as_any().is::<ToggleViewMode>());
+            }
+            _ => panic!("expected toggle view mode item"),
+        }
+        match &view_items[1] {
+            MenuItem::Action { action, .. } => {
+                assert!(action.as_any().is::<ToggleWorkspace>());
+            }
+            _ => panic!("expected toggle workspace item"),
+        }
+        assert!(matches!(view_items[2], MenuItem::Separator));
+        match &view_items[3] {
+            MenuItem::Action { action, .. } => {
+                assert!(action.as_any().is::<ToggleFocusMode>());
+            }
+            _ => panic!("expected toggle focus mode item"),
+        }
+        match &view_items[4] {
+            MenuItem::Action { action, .. } => {
+                assert!(action.as_any().is::<ToggleTypewriterMode>());
+            }
+            _ => panic!("expected toggle typewriter mode item"),
+        }
+    }
+
+    #[test]
+    fn theme_menu_groups_common_and_more_themes() {
+        let i18n_manager = I18nManager::default();
+        let entries = vec![
+            crate::theme::ThemeCatalogEntry {
+                id: THEME_ID_DARK.into(),
+                name: "Rumark".into(),
+            },
+            crate::theme::ThemeCatalogEntry {
+                id: THEME_ID_LIGHT.into(),
+                name: "Rumark Light".into(),
+            },
+            crate::theme::ThemeCatalogEntry {
+                id: "Catppuccin Latte".into(),
+                name: "Catppuccin Latte".into(),
+            },
+            crate::theme::ThemeCatalogEntry {
+                id: "Adventure".into(),
+                name: "Adventure".into(),
+            },
+            crate::theme::ThemeCatalogEntry {
+                id: "Ayu Dark".into(),
+                name: "Ayu Dark".into(),
+            },
+        ];
+        let menus = build_menus(THEME_ID_LIGHT, &entries, &i18n_manager, &[]);
+        let theme_items = &menus[THEME_MENU_INDEX].items;
+
+        // 常用主题：内置两套 + Catppuccin Latte；其余进「More Themes」子菜单。
+        assert_eq!(action_name(&theme_items[0]), "Rumark");
+        assert_eq!(action_name(&theme_items[1]), "\u{2713} Rumark Light");
+        assert_eq!(action_name(&theme_items[2]), "Catppuccin Latte");
+        assert!(matches!(theme_items[3], MenuItem::Separator));
+        let more = submenu(&theme_items[4]);
+        assert_eq!(more.name.to_string(), "More Themes");
+        assert_eq!(more.items.len(), 2);
+        assert_eq!(action_name(&more.items[0]), "Adventure");
+        assert_eq!(action_name(&more.items[1]), "Ayu Dark");
+        assert!(matches!(theme_items[5], MenuItem::Separator));
+        assert_eq!(action_name(&theme_items[6]), "Add Theme Config");
     }
 
     #[test]
