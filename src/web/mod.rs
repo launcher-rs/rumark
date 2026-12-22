@@ -172,6 +172,7 @@ struct WebApp {
     close_dialog: HtmlElement,
     table_dialog: HtmlElement,
     shortcut_dialog: HtmlElement,
+    about_dialog: HtmlElement,
     /// 快速打开面板：按文件名模糊筛选并切换 tab。
     quick_open: HtmlElement,
     quick_open_input: HtmlInputElement,
@@ -273,6 +274,7 @@ impl WebApp {
             close_dialog: query_el("#close-dialog-backdrop"),
             table_dialog: query_el("#table-dialog-backdrop"),
             shortcut_dialog: query_el("#shortcut-dialog-backdrop"),
+            about_dialog: query_el("#about-dialog-backdrop"),
             quick_open: query_el("#quick-open-backdrop"),
             quick_open_input: query_input("#quick-open-input"),
             quick_open_list: query_el("#quick-open-list"),
@@ -757,6 +759,22 @@ impl WebApp {
                         .is_some()
                 {
                     app.borrow_mut().hide_shortcut_help();
+                }
+            }
+        });
+
+        let about_dialog = self.about_dialog.clone();
+        self.listen(&about_dialog, "click", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(node) = event.target() else { return };
+                let Some(el) = event_element(&node) else {
+                    return;
+                };
+                if el.id() == "about-dialog-backdrop"
+                    || el.closest("[data-about-action]").ok().flatten().is_some()
+                {
+                    app.borrow_mut().hide_about_dialog();
                 }
             }
         });
@@ -1302,6 +1320,7 @@ impl WebApp {
             "drafts" => self.toggle_draft_panel(),
             "download" => self.download_file(),
             "shortcuts" => self.toggle_shortcut_help(),
+            "about" => self.toggle_about_dialog(),
             "focus" => self.toggle_focus_mode(),
             "typewriter" => self.toggle_typewriter_mode(),
             "quick-open" => self.open_quick_open(),
@@ -1369,6 +1388,24 @@ impl WebApp {
 
     fn hide_shortcut_help(&self) {
         self.shortcut_dialog.set_attribute("hidden", "").ok();
+    }
+
+    /// 开合「关于」弹窗：展示项目说明与 GitHub 仓库链接。
+    fn toggle_about_dialog(&mut self) {
+        self.hide_context_menu();
+        self.hide_draft_panel();
+        self.hide_theme_menu();
+        self.hide_layout_menu();
+        self.hide_copy_menu();
+        if self.about_dialog.has_attribute("hidden") {
+            self.about_dialog.remove_attribute("hidden").ok();
+        } else {
+            self.hide_about_dialog();
+        }
+    }
+
+    fn hide_about_dialog(&self) {
+        self.about_dialog.set_attribute("hidden", "").ok();
     }
 
     // ---------- 快速打开 ----------
@@ -3081,6 +3118,7 @@ impl WebApp {
         }
         self.hide_table_dialog();
         self.hide_shortcut_help();
+        self.hide_about_dialog();
         self.hide_find_bar();
     }
 
@@ -3282,6 +3320,7 @@ const SHELL: &str = r#"
       <button data-action="open" data-i18n="web_open" data-i18n-title="web_tip_open"></button>
       <button data-action="download" data-i18n="web_download" data-i18n-title="web_tip_download"></button>
       <button data-action="shortcuts" data-i18n-title="web_tip_shortcuts">?</button>
+      <button data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about">关于</button>
       <button id="copy-toggle" data-i18n="web_copy_rich" data-i18n-title="web_tip_copy_rich" aria-haspopup="true">复制</button>
       <button id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
       <button id="theme-toggle" data-i18n="web_theme_title" data-i18n-title="web_tip_theme" aria-haspopup="true">主题</button>
@@ -3448,6 +3487,20 @@ const SHELL: &str = r#"
       </div>
       <div class="dialog-actions">
         <button data-shortcut-action="close" data-i18n="web_cancel"></button>
+      </div>
+    </div>
+  </div>
+  <div class="dialog-backdrop" id="about-dialog-backdrop" hidden>
+    <div class="dialog about-dialog">
+      <div class="dialog-title" data-i18n="web_about_title"></div>
+      <div class="dialog-body">
+        <div data-i18n="web_about_desc"></div>
+        <div class="about-links">
+          <a class="about-link" href="https://github.com/launcher-rs/rumark" target="_blank" rel="noopener noreferrer" data-i18n="web_about_github"></a>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button data-about-action="close" data-i18n="web_cancel"></button>
       </div>
     </div>
   </div>
