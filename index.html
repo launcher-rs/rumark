@@ -1648,18 +1648,21 @@
           flex: none !important;
         }
 
-        /* 宽图表按版心等比缩放，避免右侧被裁掉。 */
+        /* 宽图表按版心等比缩放，避免右侧被裁掉；容器不再裁剪。 */
+        .md-mermaid-block,
         .md-mermaid-preview {
           overflow: visible !important;
           width: 100% !important;
         }
 
-        /* SVG 带 width 属性时 max-width 不足以收缩，直接强制 100% 由 viewBox 等比缩放。 */
+        /* SVG 带 width 属性时 max-width 不足以收缩，直接强制 100% 由 viewBox 等比缩放；
+           同时限制最大高度，超高的时序图也不会被分页截断。 */
         .md-mermaid-preview svg {
           display: block !important;
           width: 100% !important;
           max-width: 100% !important;
           height: auto !important;
+          max-height: 235mm !important;
         }
 
         .doc img {

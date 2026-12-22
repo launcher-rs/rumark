@@ -1411,6 +1411,19 @@ impl WebApp {
         self.hide_theme_menu();
         self.hide_layout_menu();
         if self.export_popup.has_attribute("hidden") {
+            // 菜单贴住「导出」按钮，而不是固定停在工具栏最右侧。
+            let rect = self.export_toggle.get_bounding_client_rect();
+            let viewport_width = web_sys::window()
+                .and_then(|window| window.inner_width().ok())
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| rect.right());
+            let style = self.export_popup.style();
+            let _ = style.set_property("top", &format!("{}px", rect.bottom() + 4.0));
+            let _ = style.set_property(
+                "right",
+                &format!("{}px", (viewport_width - rect.right()).max(8.0)),
+            );
+            let _ = style.set_property("left", "auto");
             self.export_popup.remove_attribute("hidden").ok();
         } else {
             self.export_popup.set_attribute("hidden", "").ok();
@@ -1452,6 +1465,7 @@ impl WebApp {
         let preview = self.preview.clone();
         let root = self.root.clone();
         spawn_after_mermaid_settles(root, 8000, move || {
+            normalize_preview_svgs(&preview);
             let html =
                 crate::export::standalone_html_document(&clean_preview_html(&preview), &title);
             web_download(&format!("{title}.html"), &html, "text/html;charset=utf-8");
@@ -1468,7 +1482,9 @@ impl WebApp {
         self.cancel_overlays();
         self.render_preview();
         let root = self.root.clone();
+        let preview = self.preview.clone();
         spawn_after_mermaid_settles(root.clone(), 8000, move || {
+            normalize_preview_svgs(&preview);
             root.set_attribute("data-print", "preview").ok();
             if let Some(window) = web_sys::window() {
                 let _ = window.print();
@@ -4666,6 +4682,30 @@ fn web_download(name: &str, text: &str, mime: &str) {
 
 #[cfg(not(target_family = "wasm"))]
 fn web_download(_name: &str, _text: &str, _mime: &str) {}
+
+/// 把预览里的 Mermaid SVG 规整为按容器宽度缩放（打印 / 导出前调用）。
+///
+/// Mermaid 输出常带固定 `width` 属性与内联样式，仅靠 CSS `max-width` 在打印时仍可能被裁切；
+/// 直接写死 `width:100%;height:auto` 由 viewBox 等比缩放最稳。
+fn normalize_preview_svgs(preview: &HtmlElement) {
+    let Ok(list) = preview.query_selector_all(".md-mermaid-preview svg") else {
+        return;
+    };
+    for index in 0..list.length() {
+        let Some(node) = list.get(index) else {
+            continue;
+        };
+        let Some(svg) = node.dyn_ref::<Element>() else {
+            continue;
+        };
+        let _ = svg.set_attribute("width", "100%");
+        let _ = svg.set_attribute("preserveAspectRatio", "xMidYMid meet");
+        let _ = svg.set_attribute(
+            "style",
+            "display:block;width:100%;height:auto;max-width:100%;",
+        );
+    }
+}
 
 /// 导出 HTML 前清理预览副本：去掉 Front Matter 与 Mermaid 源码折叠块，只留正文。
 fn clean_preview_html(preview: &HtmlElement) -> String {
