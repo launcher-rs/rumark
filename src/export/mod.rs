@@ -93,6 +93,8 @@ th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
 th { background: #f6f8fa; }
 hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.4em 0; }
 img { max-width: 100%; }
+svg { max-width: 100%; height: auto; }
+.md-mermaid-preview { overflow-x: auto; }
 .md-check { margin-right: 6px; }
 .md-toc { display: flex; flex-direction: column; gap: 2px; }
 .md-toc-entry { color: #0969da; }

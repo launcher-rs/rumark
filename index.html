@@ -1560,7 +1560,9 @@
       /* 打印 / 导出 PDF：只保留正文（预览面板），隐藏工具栏、标签、大纲与状态栏。 */
       @media print {
         @page {
-          margin: 18mm 16mm;
+          /* 边距必须为 0：Chrome 的页眉页脚（URL / 页码）画在页面边距里，
+             只要保留边距就会带上仓库地址。正文留白改由 .doc 的内边距承担。 */
+          margin: 0;
         }
 
         html,
@@ -1626,9 +1628,21 @@
           width: auto !important;
           height: auto !important;
           margin: 0 !important;
-          padding: 0 !important;
+          /* @page 边距为 0，正文留白放在这里，避免内容贴纸边。 */
+          padding: 16mm 14mm !important;
           overflow: visible !important;
           flex: none !important;
+        }
+
+        /* 宽图表按版心等比缩放，避免右侧被裁掉。 */
+        .md-mermaid-preview {
+          overflow: visible !important;
+        }
+
+        .md-mermaid-preview svg,
+        .doc img {
+          max-width: 100% !important;
+          height: auto !important;
         }
 
         .md-block {
