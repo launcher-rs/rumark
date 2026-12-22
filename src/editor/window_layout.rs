@@ -357,6 +357,8 @@ impl Editor {
         is_dirty: bool,
         i18n: &crate::i18n::I18nSnapshot,
     ) -> String {
+        // 品牌名随界面语言变化：中文界面显示「茹墨」，其余显示 Rumark。
+        let brand = i18n.t("win_app_name", &[]);
         let base_title = if let Some(path) = file_path {
             let file_name = path.file_name().map_or_else(
                 || path.to_string_lossy().to_string(),
@@ -364,12 +366,12 @@ impl Editor {
             );
             match path.parent().and_then(Path::file_name) {
                 Some(folder) if !folder.to_string_lossy().is_empty() => {
-                    format!("Rumark - {file_name} ({})", folder.to_string_lossy())
+                    format!("{brand} - {file_name} ({})", folder.to_string_lossy())
                 }
-                _ => format!("Rumark - {file_name}"),
+                _ => format!("{brand} - {file_name}"),
             }
         } else {
-            "Rumark".to_string()
+            brand
         };
 
         let dirty_marker = i18n.t("win_dirty_marker", &[]);
@@ -712,6 +714,14 @@ mod tests {
         let dirty = Editor::window_title(Some(std::path::Path::new("/tmp/notes.md")), true, &i18n);
         let marker = i18n.t("win_dirty_marker", &[]);
         assert_eq!(dirty, format!("{marker} Rumark - notes.md (tmp)"));
+
+        // 中文界面用中文品牌名。
+        let zh = crate::i18n::I18nManager::new_with_language_id("zh-CN").snapshot();
+        assert_eq!(Editor::window_title(None, false, &zh), "茹墨");
+        assert_eq!(
+            Editor::window_title(Some(std::path::Path::new("docs/notes.md")), false, &zh),
+            "茹墨 - notes.md (docs)"
+        );
     }
 
     #[test]

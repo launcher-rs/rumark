@@ -1271,7 +1271,7 @@ fn build_menus_with_view_state(
         vec![
             Menu {
                 disabled: false,
-                name: "Rumark".into(),
+                name: i18n_manager.t("win_app_name", &[]).into(),
                 items: vec![
                     MenuItem::action(
                         i18n_manager.t("menu_file_preferences", &[]),
@@ -2221,7 +2221,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["Rumark", "文件", "视图", "语言", "主题", "帮助"]
+            vec!["茹墨", "文件", "视图", "语言", "主题", "帮助"]
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(menu_names, vec!["文件", "视图", "语言", "主题", "帮助"]);

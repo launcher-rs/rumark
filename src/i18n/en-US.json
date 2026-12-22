@@ -21,6 +21,7 @@
   "dialog_discard_draft": "Discard Drafts",
   "message_recover_draft_title": "Recover Unsaved Drafts",
   "message_recover_draft_detail": "There are {count} unsaved draft(s) left from an unexpected exit. Please save again after recovery; choosing \"Discard Drafts\" permanently removes them.",
+  "win_app_name": "Rumark",
   "dialog_about_title": "About Rumark",
   "dialog_about_message": "Author: All project contributors",
   "dialog_about_github": "GitHub",

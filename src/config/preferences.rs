@@ -2964,7 +2964,11 @@ impl Render for PreferencesWindow {
         let i18n = cx.global::<I18nManager>().snapshot();
         let d = &ThemeDimensions::DEFAULT;
         let can_save = self.has_unsaved_changes();
-        let window_title = SharedString::from(format!("Rumark - {}", i18n.t("pref_title", &[])));
+        let window_title = SharedString::from(format!(
+            "{} - {}",
+            i18n.t("win_app_name", &[]),
+            i18n.t("pref_title", &[])
+        ));
         window.set_window_title(window_title.as_ref());
 
         let content = div()

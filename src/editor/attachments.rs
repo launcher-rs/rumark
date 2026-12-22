@@ -314,7 +314,11 @@ impl Render for AttachmentsWindow {
         let i18n = cx.global::<I18nManager>().snapshot();
         let t = &ThemeTypography::DEFAULT;
         let d = &ThemeDimensions::DEFAULT;
-        let window_title = format!("Rumark - {}", i18n.t("attachments_title", &[]));
+        let window_title = format!(
+            "{} - {}",
+            i18n.t("win_app_name", &[]),
+            i18n.t("attachments_title", &[])
+        );
         window.set_window_title(&window_title);
 
         let rows: Vec<AnyElement> = if self.entries.is_empty() {

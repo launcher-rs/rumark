@@ -323,7 +323,11 @@ impl Render for VersionHistoryWindow {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let window_title = format!("Rumark - {}", i18n.t("version_history_title", &[]));
+        let window_title = format!(
+            "{} - {}",
+            i18n.t("win_app_name", &[]),
+            i18n.t("version_history_title", &[])
+        );
         window.set_window_title(&window_title);
 
         let age_label = |millis: u64| -> String {

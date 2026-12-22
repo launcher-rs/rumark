@@ -1,4 +1,4 @@
-# TODO — Rumark 待办交接单
+# TODO — Rumark（茹墨）待办交接单
 
 > 用途：只记录**尚未完成**的事项与下一次可直接执行的任务；完成的内容写入 `CHANGELOG.md`，不在这里留档。
 > 中长期方向与优先级见 `docs/ROADMAP.md`；项目约定、构建命令与长期坑位见 `AGENTS.md`。

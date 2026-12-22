@@ -300,10 +300,6 @@ fn supports_in_window_menu() -> bool {
     supports_in_window_menu_for_target_os(std::env::consts::OS)
 }
 
-/// 标题栏开头品牌槽的展示文本（将来有图标时在此槽位拼接图标 + 名称）。
-#[cfg(not(target_os = "android"))]
-const TITLEBAR_BRAND_LABEL: &str = "Rumark";
-
 /// 把原生菜单项逐项装入框架弹出菜单（递归处理子菜单）。
 /// 点击后经窗口标准分发路由到已注册的动作处理。
 #[cfg(not(target_os = "android"))]
@@ -792,7 +788,11 @@ impl Editor {
         }
         let i18n = cx.global::<I18nManager>().snapshot();
         let title = i18n.t("dialog_about_title", &[]);
-        let version = format!("Rumark {}", env!("CARGO_PKG_VERSION"));
+        let version = format!(
+            "{} {}",
+            i18n.t("win_app_name", &[]),
+            env!("CARGO_PKG_VERSION")
+        );
         let message = i18n.t("dialog_about_message", &[]);
         let github_label = i18n.t("dialog_about_github", &[]);
         let star = i18n.t("dialog_about_star", &[]);
@@ -1907,7 +1907,7 @@ impl Render for Editor {
                         .font_weight(rgpui::FontWeight::SEMIBOLD)
                         .text_color(theme.button_secondary_foreground)
                         .pr(px(d.menu_bar_gap))
-                        .child(TITLEBAR_BRAND_LABEL),
+                        .child(i18n.t("win_app_name", &[])),
                 )
                 .children(menu_buttons);
             // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。

@@ -1,10 +1,12 @@
-# Rumark
+# Rumark（茹墨）
 
 [![CI](https://img.shields.io/github/actions/workflow/status/launcher-rs/rumark/ci.yml?branch=main&label=CI)](https://github.com/launcher-rs/rumark/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/launcher-rs/rumark?label=Release)](https://github.com/launcher-rs/rumark/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE-APACHE)
 
 基于 [`rgpui`](https://crates.io/crates/rgpui) 1.9.0 的块式 Markdown 编辑器：渲染态所见即所得编辑与 Markdown 源码编辑两种模式。同一套文档模型覆盖 Windows / Linux 桌面、Android、Web/WASM 与纯文本终端（TUI）。
+
+> 曾用中文名「拾墨」：该名称使用的人太多（已有其他项目与品牌在同名使用），为避免混淆，中文名改为「茹墨」，英文名保持 Rumark。
 
 > 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` / `clippy`、TUI 构建、Android 库检查和 Web 部署。
 
