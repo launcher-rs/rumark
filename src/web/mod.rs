@@ -16,6 +16,7 @@ use web_sys::{
     HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Range,
 };
 
+use crate::editor_layout::EditorLayoutPreferences;
 use crate::i18n::I18nManager;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,8 @@ const THEME_KEY: &str = "rumark-web-theme";
 const DRAFTS_KEY: &str = "rumark-web-drafts";
 const FOCUS_KEY: &str = "rumark-web-focus";
 const TYPEWRITER_KEY: &str = "rumark-web-typewriter";
+const CONTENT_WIDTH_SCALE_KEY: &str = "rumark-web-content-width-scale";
+const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
 
 const SAMPLE_MD: &str = r#"# 拾墨 Web
 
@@ -154,6 +157,15 @@ struct WebApp {
     file_name: HtmlElement,
     theme_toggle: HtmlElement,
     theme_popup: HtmlElement,
+    layout_toggle: HtmlElement,
+    layout_popup: HtmlElement,
+    layout_width: HtmlInputElement,
+    layout_line: HtmlInputElement,
+    layout_width_value: HtmlElement,
+    layout_line_value: HtmlElement,
+    layout_reset: HtmlElement,
+    /// 编辑区排版偏好（内容宽度比例与正文行距）。
+    layout: EditorLayoutPreferences,
     copy_toggle: HtmlElement,
     copy_popup: HtmlElement,
     context_menu: HtmlElement,
@@ -247,6 +259,14 @@ impl WebApp {
             file_name: query_el("#file-name"),
             theme_toggle: query_el("#theme-toggle"),
             theme_popup: query_el("#theme-popup"),
+            layout_toggle: query_el("#layout-toggle"),
+            layout_popup: query_el("#layout-popup"),
+            layout_width: query_input("#layout-width"),
+            layout_line: query_input("#layout-line"),
+            layout_width_value: query_el("#layout-width-value"),
+            layout_line_value: query_el("#layout-line-value"),
+            layout_reset: query_el("#layout-reset"),
+            layout: load_layout_preferences(),
             copy_toggle: query_el("#copy-toggle"),
             copy_popup: query_el("#copy-popup"),
             context_menu: query_el("#context-menu"),
@@ -285,6 +305,7 @@ impl WebApp {
 
         app.apply_i18n();
         app.restore_theme();
+        app.apply_layout();
         app.apply_focus_mode();
         app.apply_typewriter_mode();
 
@@ -373,6 +394,60 @@ impl WebApp {
                     app.set_theme(&theme);
                     app.hide_theme_menu();
                 }
+            }
+        });
+
+        // 外观面板：按钮开合，滑块拖动实时写入 CSS 变量并持久化到浏览器本地。
+        let layout_toggle = self.layout_toggle.clone();
+        self.listen(&layout_toggle, "click", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().toggle_layout_menu();
+            }
+        });
+        let layout_width = self.layout_width.clone();
+        self.listen(&layout_width, "input", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(input) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+                else {
+                    return;
+                };
+                let percent = input.value().parse::<f32>().unwrap_or(100.0);
+                let mut app = app.borrow_mut();
+                let line_height = app.layout.line_height;
+                app.set_layout(EditorLayoutPreferences {
+                    content_width_scale: percent / 100.0,
+                    line_height,
+                });
+            }
+        });
+        let layout_line = self.layout_line.clone();
+        self.listen(&layout_line, "input", {
+            let app = app.clone();
+            move |event: Event| {
+                let Some(input) = event
+                    .target()
+                    .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+                else {
+                    return;
+                };
+                let percent = input.value().parse::<f32>().unwrap_or(175.0);
+                let mut app = app.borrow_mut();
+                let content_width_scale = app.layout.content_width_scale;
+                app.set_layout(EditorLayoutPreferences {
+                    content_width_scale,
+                    line_height: percent / 100.0,
+                });
+            }
+        });
+        let layout_reset = self.layout_reset.clone();
+        self.listen(&layout_reset, "click", {
+            let app = app.clone();
+            move |_: Event| {
+                app.borrow_mut().set_layout(web_default_layout());
             }
         });
 
@@ -811,6 +886,8 @@ impl WebApp {
                                 || el.closest("#draft-panel").ok().flatten().is_some()
                                 || el.closest("#theme-toggle").ok().flatten().is_some()
                                 || el.closest("#theme-popup").ok().flatten().is_some()
+                                || el.closest("#layout-toggle").ok().flatten().is_some()
+                                || el.closest("#layout-popup").ok().flatten().is_some()
                                 || el.closest("#copy-toggle").ok().flatten().is_some()
                                 || el.closest("#copy-popup").ok().flatten().is_some()
                         })
@@ -820,6 +897,7 @@ impl WebApp {
                     if !inside {
                         app.hide_draft_panel();
                         app.hide_theme_menu();
+                        app.hide_layout_menu();
                         app.hide_copy_menu();
                     }
                 }
@@ -1133,8 +1211,51 @@ impl WebApp {
         save_theme(theme);
     }
 
+    /// 把当前排版偏好写入 CSS 变量并同步外观面板控件。
+    fn apply_layout(&mut self) {
+        let layout = self.layout.sanitized_or(web_default_layout());
+        self.layout = layout;
+        let style = self.root.style();
+        let _ = style.set_property(
+            "--content-width",
+            &format!("{:.0}px", 820.0 * layout.content_width_scale),
+        );
+        let _ = style.set_property("--line-height", &layout.line_height.to_string());
+        self.layout_width
+            .set_value(&format!("{:.0}", layout.content_width_scale * 100.0));
+        self.layout_line
+            .set_value(&format!("{:.0}", layout.line_height * 100.0));
+        self.layout_width_value
+            .set_text_content(Some(&format!("{:.0}%", layout.content_width_scale * 100.0)));
+        self.layout_line_value
+            .set_text_content(Some(&format!("{:.2}", layout.line_height)));
+    }
+
+    /// 更新排版偏好：实时应用并持久化到浏览器本地。
+    fn set_layout(&mut self, layout: EditorLayoutPreferences) {
+        self.layout = layout.sanitized_or(web_default_layout());
+        self.apply_layout();
+        save_layout_preferences(self.layout);
+    }
+
+    /// 开合外观面板，同时收起其他浮层。
+    fn toggle_layout_menu(&mut self) {
+        self.hide_theme_menu();
+        self.hide_copy_menu();
+        if self.layout_popup.has_attribute("hidden") {
+            self.layout_popup.remove_attribute("hidden").ok();
+        } else {
+            self.hide_layout_menu();
+        }
+    }
+
+    fn hide_layout_menu(&mut self) {
+        self.layout_popup.set_attribute("hidden", "").ok();
+    }
+
     /// 开合主题菜单。用 hidden 属性而非 CSS 类，避免与主题切换时的样式重算耦合。
     fn toggle_theme_menu(&mut self) {
+        self.hide_layout_menu();
         if self.theme_popup.has_attribute("hidden") {
             self.theme_popup.remove_attribute("hidden").ok();
         } else {
@@ -1147,8 +1268,9 @@ impl WebApp {
     }
 
     fn toggle_copy_menu(&mut self) {
-        // 打开复制菜单时先收起主题菜单，避免两个浮层叠在一起。
+        // 打开复制菜单时先收起其他菜单，避免多个浮层叠在一起。
         self.hide_theme_menu();
+        self.hide_layout_menu();
         if self.copy_popup.has_attribute("hidden") {
             self.copy_popup.remove_attribute("hidden").ok();
         } else {
@@ -2952,6 +3074,7 @@ impl WebApp {
     fn cancel_overlays(&mut self) {
         self.hide_context_menu();
         self.hide_draft_panel();
+        self.hide_layout_menu();
         if self.pending_close.take().is_some() {
             self.close_dialog.set_attribute("hidden", "").ok();
         }
@@ -3159,6 +3282,7 @@ const SHELL: &str = r#"
       <button data-action="download" data-i18n="web_download" data-i18n-title="web_tip_download"></button>
       <button data-action="shortcuts" data-i18n-title="web_tip_shortcuts">?</button>
       <button id="copy-toggle" data-i18n="web_copy_rich" data-i18n-title="web_tip_copy_rich" aria-haspopup="true">复制</button>
+      <button id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
       <button id="theme-toggle" data-i18n="web_theme_title" data-i18n-title="web_tip_theme" aria-haspopup="true">主题</button>
     </div>
   </header>
@@ -3173,6 +3297,23 @@ const SHELL: &str = r#"
     <button type="button" data-theme-value="dark" data-i18n="web_theme_dark">深色</button>
     <button type="button" data-theme-value="sepia" data-i18n="web_theme_sepia">米黄</button>
     <button type="button" data-theme-value="nord" data-i18n="web_theme_nord">午夜蓝</button>
+  </div>
+  <div id="layout-popup" class="theme-popup layout-popup" hidden>
+    <label class="layout-row">
+      <span class="layout-row-head">
+        <span data-i18n="web_layout_content_width"></span>
+        <span id="layout-width-value">100%</span>
+      </span>
+      <input id="layout-width" type="range" min="60" max="140" step="5" value="100" />
+    </label>
+    <label class="layout-row">
+      <span class="layout-row-head">
+        <span data-i18n="web_layout_line_height"></span>
+        <span id="layout-line-value">1.75</span>
+      </span>
+      <input id="layout-line" type="range" min="120" max="240" step="5" value="175" />
+    </label>
+    <button type="button" id="layout-reset" class="layout-reset" data-i18n="web_layout_reset"></button>
   </div>
   <div class="workspace">
     <aside class="outline-pane">
@@ -3740,6 +3881,46 @@ fn save_draft(name: &str, markdown: &str) {
         });
     }
     save_drafts(&drafts);
+}
+
+/// Web 端默认排版偏好：行距沿用原样式 1.75。
+fn web_default_layout() -> EditorLayoutPreferences {
+    EditorLayoutPreferences {
+        line_height: 1.75,
+        ..EditorLayoutPreferences::DEFAULT
+    }
+}
+
+/// 读取浏览器本地保存的排版偏好，非法值回退到 Web 默认值。
+fn load_layout_preferences() -> EditorLayoutPreferences {
+    let storage = web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten();
+    let read = |key: &str| -> Option<f32> {
+        storage
+            .as_ref()?
+            .get_item(key)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<f32>().ok())
+    };
+    let defaults = web_default_layout();
+    EditorLayoutPreferences {
+        content_width_scale: read(CONTENT_WIDTH_SCALE_KEY).unwrap_or(defaults.content_width_scale),
+        line_height: read(LINE_HEIGHT_KEY).unwrap_or(defaults.line_height),
+    }
+    .sanitized_or(defaults)
+}
+
+/// 保存排版偏好到浏览器本地。
+fn save_layout_preferences(layout: EditorLayoutPreferences) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok()) {
+        let _ = storage.set_item(
+            CONTENT_WIDTH_SCALE_KEY,
+            &layout.content_width_scale.to_string(),
+        );
+        let _ = storage.set_item(LINE_HEIGHT_KEY, &layout.line_height.to_string());
+    }
 }
 
 fn load_theme() -> Option<String> {

@@ -505,6 +505,20 @@ impl ThemeTypography {
     };
 }
 
+/// 当前生效的字排：默认字排叠加用户的行距偏好。
+///
+/// 渲染路径统一读取这里的行距，偏好窗口拖动滑块后实时生效。
+pub fn active_typography() -> ThemeTypography {
+    let mut typography = ThemeTypography::DEFAULT.clone();
+    typography.text_line_height = crate::editor_layout::line_height();
+    typography
+}
+
+/// 当前生效的正文行距倍数。
+pub fn text_line_height() -> f32 {
+    crate::editor_layout::line_height()
+}
+
 /// 代码字体：等宽主字体 + 其他等宽与中日韩回退。
 ///
 /// 编辑器整体沿用系统 UI 字体，只有代码块与行内代码切到等宽。

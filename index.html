@@ -342,6 +342,40 @@
         margin-left: 12px;
       }
 
+      /* 外观面板：内容宽度与正文行距滑块。 */
+      .layout-popup {
+        min-width: 232px;
+        gap: 10px;
+        padding: 12px;
+      }
+
+      .layout-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .layout-row-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .layout-row input[type="range"] {
+        width: 100%;
+        margin: 0;
+        accent-color: var(--accent);
+      }
+
+      .theme-popup .layout-reset {
+        justify-content: center;
+        min-height: 28px;
+        border: 1px solid var(--border);
+        font-size: 12px;
+      }
+
       .workspace {
         position: absolute;
         top: calc(var(--sat) + var(--toolbar-h));
@@ -591,13 +625,13 @@
       .doc {
         position: relative;
         width: 100%;
-        max-width: 820px;
+        max-width: var(--content-width, 820px);
         height: 100%;
         margin: 0 auto;
         padding: 56px 48px 160px;
         box-sizing: border-box;
         outline: none;
-        line-height: 1.75;
+        line-height: var(--line-height, 1.75);
         overflow-y: auto;
       }
 

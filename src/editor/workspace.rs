@@ -15,7 +15,7 @@ use rgpui::*;
 
 use super::{BlockKind, Editor, PendingReveal, SelectionUndoSnapshot};
 use crate::i18n::I18nSnapshot;
-use crate::theme::{ThemeDimensions, ThemeTypography};
+use crate::theme::ThemeDimensions;
 
 const WORKSPACE_TARGET_RATIO: f32 = 0.15;
 const WORKSPACE_MIN_WIDTH: f32 = 240.0;
@@ -1399,7 +1399,7 @@ impl Editor {
         } else {
             (title.to_string(), Some(message.to_string()))
         };
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         div()
             .w_full()
             .flex_1()
@@ -1465,7 +1465,7 @@ fn outline_tree_item(node: &WorkspaceTreeNode, expanded: &HashSet<String>) -> Tr
 /// 渲染框架大纲树的一行（箭头 + 标签；标题节点无图标，选中走框架 `list` 样式）。
 fn render_outline_tree_row(ix: usize, entry: &TreeEntry, selected: bool, cx: &mut App) -> ListItem {
     let theme = Theme::global(cx).clone();
-    let t = &ThemeTypography::DEFAULT;
+    let t = &crate::theme::active_typography();
     let arrow = if entry.is_folder() {
         if entry.is_expanded() { "v" } else { ">" }
     } else {
@@ -1548,7 +1548,7 @@ fn render_workspace_file_row(
     theme: &Theme,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
-    let t = &ThemeTypography::DEFAULT;
+    let t = &crate::theme::active_typography();
     let is_folder = matches!(row.node.kind, WorkspaceTreeKind::Directory(_));
     let arrow = if is_folder && row.expanded {
         "v"

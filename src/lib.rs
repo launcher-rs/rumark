@@ -18,6 +18,7 @@ mod atomic_file;
 mod components;
 mod config;
 mod editor;
+mod editor_layout;
 #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
 mod export;
 mod front_matter;

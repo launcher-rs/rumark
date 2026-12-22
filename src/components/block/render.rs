@@ -101,7 +101,7 @@ fn render_image_placeholder(
     label: SharedString,
 ) -> AnyElement {
     let d = &ThemeDimensions::DEFAULT;
-    let t = &ThemeTypography::DEFAULT;
+    let t = &crate::theme::active_typography();
     div()
         .w(width)
         .h(height)
@@ -151,7 +151,7 @@ fn render_loading_placeholder(
     label: SharedString,
 ) -> AnyElement {
     let d = &ThemeDimensions::DEFAULT;
-    let t = &ThemeTypography::DEFAULT;
+    let t = &crate::theme::active_typography();
     div()
         .w(width)
         .h(height)
@@ -411,7 +411,7 @@ fn html_css_color_to_hsla(color: HtmlCssColor, current_color: Hsla) -> Hsla {
 
 /// 计算 HTML 节点视觉样式。
 fn html_node_visual_style(node: &HtmlNode, parent: HtmlStyle, theme: &Theme) -> HtmlVisualStyle {
-    let t = &ThemeTypography::DEFAULT;
+    let t = &crate::theme::active_typography();
     let mut computed = parent;
     let mut background = None;
 
@@ -518,7 +518,7 @@ impl Block {
         i18n: &I18nSnapshot,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let source = runtime.resolved_source.clone();
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
@@ -617,7 +617,7 @@ impl Block {
     /// 完整 base64 串过长，聚焦后只在图片上方显示截断的开头，
     /// 用于确认当前选中的是哪张内嵌图片；完整源码走右键「编辑源码」。
     fn render_embedded_image_summary(&self, theme: &Theme) -> AnyElement {
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let Some(runtime) = self.image_runtime() else {
             return div().into_any_element();
         };
@@ -650,7 +650,7 @@ impl Block {
         cx: &mut Context<Self>,
     ) -> Div {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
         let max_width = px(effective_list_item_image_width(self, viewport_width, d));
         let Some(runtime) = self.image_runtime() else {
@@ -715,7 +715,7 @@ impl Block {
     /// 渲染数学公式内容。
     fn render_math_content(&self, theme: &Theme) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let raw = self
             .record
             .raw_fallback
@@ -890,7 +890,7 @@ impl Block {
         window: &Window,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
 
         let Some(source) = parse_mermaid_fence_source(raw) else {
             return div()
@@ -1035,7 +1035,7 @@ impl Block {
             .items_center()
             .gap(px(0.0))
             .text_size(px(font_size))
-            .line_height(rems(ThemeTypography::DEFAULT.text_line_height))
+            .line_height(rems(crate::theme::text_line_height()))
             .children(self.render_inline_tree_children(
                 tree,
                 theme,
@@ -1198,7 +1198,7 @@ impl Block {
         let mut element = div()
             .min_w(px(0.0))
             .text_size(px(display_font_size))
-            .line_height(rems(ThemeTypography::DEFAULT.text_line_height))
+            .line_height(rems(crate::theme::text_line_height()))
             .text_color(color)
             .font_weight(if span.style.bold {
                 FontWeight::BOLD
@@ -1351,7 +1351,7 @@ impl Block {
         i18n: &I18nSnapshot,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let max_height = px(d.badge_image_max_height);
         let placeholder_width = Length::Definite(px(d.badge_image_placeholder_width).into());
 
@@ -1473,7 +1473,7 @@ impl Block {
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(ThemeTypography::DEFAULT.text_size))
-                .line_height(rems(ThemeTypography::DEFAULT.text_line_height))
+                .line_height(rems(crate::theme::text_line_height()))
                 .children(children)
                 .into_any_element(),
         )
@@ -1487,7 +1487,7 @@ impl Block {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         if !document.is_semantic() {
             return div()
                 .w_full()
@@ -1659,7 +1659,7 @@ impl Block {
         // debug 下巨型 match 会把所有分支临时量摊进同一帧（曾测出单帧约 170KB），
         // 深 HTML 树逐层累积直接耗尽主线程栈；拆分后每层只剩分发帧。
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
 
         if node.kind == HtmlNodeKind::RawTextBlock {
             return div()
@@ -2307,7 +2307,7 @@ impl Render for Block {
         let theme = rgpui::Theme::global(cx).clone();
         let i18n = cx.global::<I18nManager>().snapshot();
         let d = &ThemeDimensions::DEFAULT;
-        let t = &ThemeTypography::DEFAULT;
+        let t = &crate::theme::active_typography();
         let depth_padding = d.block_padding_x + d.nested_block_indent * self.render_depth as f32;
 
         if self.is_table_cell() {

@@ -23,6 +23,11 @@ use crate::components::{
     normalize_shortcut_config, normalize_shortcut_keys, resolved_shortcut_keys,
     shortcut_conflict_for, shortcut_definitions,
 };
+use crate::editor_layout::{
+    CONTENT_WIDTH_SCALE_DEFAULT, CONTENT_WIDTH_SCALE_MAX, CONTENT_WIDTH_SCALE_MIN,
+    CONTENT_WIDTH_SCALE_STEP, EditorLayoutPreferences, LINE_HEIGHT_DEFAULT, LINE_HEIGHT_MAX,
+    LINE_HEIGHT_MIN, LINE_HEIGHT_STEP,
+};
 use crate::i18n::{I18nManager, language_id_from_preferences};
 use crate::theme::{ThemeCatalogEntry, ThemeDimensions, ThemeTypography};
 use crate::update as updater;
@@ -213,7 +218,7 @@ impl ExportThemeMode {
 }
 
 /// 保存在应用配置目录下的用户偏好。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppPreferences {
     pub(crate) startup_open: StartupOpenPreference,
     pub(crate) default_language_id: String,
@@ -228,6 +233,10 @@ pub(crate) struct AppPreferences {
     pub(crate) custom_mirrors: Vec<String>,
     /// 是否启用镜像回退；检查与下载始终先走官方直连。
     pub(crate) use_mirrors: bool,
+    /// 编辑区内容宽度比例（相对默认列宽，默认 1.0）。
+    pub(crate) content_width_scale: f32,
+    /// 正文行距倍数（默认 1.6）。
+    pub(crate) line_height: f32,
 }
 
 impl Default for AppPreferences {
@@ -246,6 +255,8 @@ impl Default for AppPreferences {
             custom_mirrors: updater::recommended_mirrors(),
             // 实测镜像作为直连失败后的回退；不信任第三方中转时可在偏好页关闭。
             use_mirrors: true,
+            content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
+            line_height: LINE_HEIGHT_DEFAULT,
         }
     }
 }
@@ -266,6 +277,7 @@ pub struct EditorSettings {
     status_bar_settings: StatusBarSettings,
     custom_mirrors: Vec<String>,
     use_mirrors: bool,
+    layout: EditorLayoutPreferences,
 }
 
 impl Global for EditorSettings {}
@@ -274,13 +286,27 @@ impl EditorSettings {
     /// 初始化全局编辑器设置。
     pub fn init(cx: &mut App, table_headers_visible: bool) {
         let fallback = AppPreferences::default();
-        let (status_bar, custom_mirrors, use_mirrors) = read_app_preferences()
-            .map(|p| (p.status_bar, p.custom_mirrors, p.use_mirrors))
+        let (status_bar, custom_mirrors, use_mirrors, layout) = read_app_preferences()
+            .map(|p| {
+                (
+                    p.status_bar,
+                    p.custom_mirrors,
+                    p.use_mirrors,
+                    EditorLayoutPreferences {
+                        content_width_scale: p.content_width_scale,
+                        line_height: p.line_height,
+                    }
+                    .sanitized(),
+                )
+            })
             .unwrap_or((
                 StatusBarPreferences::default(),
                 fallback.custom_mirrors,
                 fallback.use_mirrors,
+                EditorLayoutPreferences::DEFAULT,
             ));
+        // 先写入进程级排版偏好，渲染路径随后即可读到。
+        crate::editor_layout::set_current(layout);
         Self::set_global(
             cx,
             table_headers_visible,
@@ -310,6 +336,7 @@ impl EditorSettings {
             },
             custom_mirrors: custom_mirrors.to_vec(),
             use_mirrors,
+            layout: crate::editor_layout::current(),
         });
     }
 
@@ -431,6 +458,14 @@ struct StartupPreferencesFile {
 struct EditorPreferencesFile {
     table_headers_visible: bool,
     image_paste_behavior: String,
+    /// 排版浮点值按两位小数转 f64 写入，避免 f32→f64 的精度尾差让配置比较误判为已变更。
+    content_width_scale: f64,
+    line_height: f64,
+}
+
+/// 把排版偏好浮点值规范成两位小数（滑块步长 0.05，两位足够）。
+fn layout_toml_float(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
 }
 
 /// 多行文本框内容 → 去尾部斜杠、去空行与重复项的镜像前缀列表。
@@ -503,6 +538,8 @@ impl From<&AppPreferences> for PreferencesFile {
             editor: EditorPreferencesFile {
                 table_headers_visible: value.table_headers_visible,
                 image_paste_behavior: value.image_paste_behavior.as_str().into(),
+                content_width_scale: layout_toml_float(value.content_width_scale),
+                line_height: layout_toml_float(value.line_height),
             },
             export: ExportPreferencesFile {
                 include_toc: value.export_include_toc,
@@ -725,6 +762,24 @@ fn app_preferences_from_toml_value(
         .and_then(|value| value.as_str())
         .map(ImagePasteBehavior::from_str)
         .unwrap_or(ImagePasteBehavior::None);
+    // 排版偏好缺省时沿用默认版式；越界或非有限值统一收敛到合法范围。
+    let editor_table = value.get("editor");
+    let editor_float = |key: &str| -> Option<f32> {
+        editor_table
+            .and_then(|editor| editor.get(key))
+            .and_then(|value| {
+                value
+                    .as_float()
+                    .or_else(|| value.as_integer().map(|value| value as f64))
+                    .map(|value| value as f32)
+            })
+    };
+    let layout = EditorLayoutPreferences {
+        content_width_scale: editor_float("content_width_scale")
+            .unwrap_or(CONTENT_WIDTH_SCALE_DEFAULT),
+        line_height: editor_float("line_height").unwrap_or(LINE_HEIGHT_DEFAULT),
+    }
+    .sanitized();
     let mut export_include_toc = value
         .get("export")
         .and_then(|export| export.get("include_toc"))
@@ -827,6 +882,8 @@ fn app_preferences_from_toml_value(
         status_bar,
         custom_mirrors,
         use_mirrors,
+        content_width_scale: layout.content_width_scale,
+        line_height: layout.line_height,
     }
 }
 
@@ -1001,6 +1058,7 @@ pub(crate) fn save_preferences_from_window(
     status_bar: &StatusBarPreferences,
     custom_mirrors: &[String],
     use_mirrors: bool,
+    layout: EditorLayoutPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1013,6 +1071,7 @@ pub(crate) fn save_preferences_from_window(
         status_bar,
         custom_mirrors,
         use_mirrors,
+        layout,
         &dirs,
     )
 }
@@ -1029,6 +1088,7 @@ fn save_preferences_from_window_with_dirs(
     status_bar: &StatusBarPreferences,
     custom_mirrors: &[String],
     use_mirrors: bool,
+    layout: EditorLayoutPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1045,6 +1105,9 @@ fn save_preferences_from_window_with_dirs(
     preferences.status_bar = status_bar;
     preferences.custom_mirrors = custom_mirrors.to_vec();
     preferences.use_mirrors = use_mirrors;
+    let layout = layout.sanitized();
+    preferences.content_width_scale = layout.content_width_scale;
+    preferences.line_height = layout.line_height;
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1063,6 +1126,7 @@ fn update_app_preferences(
 enum PreferencesNav {
     File,
     Theme,
+    Layout,
     Image,
     Export,
     Shortcuts,
@@ -1090,6 +1154,13 @@ pub(crate) struct PreferencesWindow {
     /// 各命令的多值录制输入状态（框架 `HotkeyListInput` 的绑定实体，录制态由组件自持）。
     hotkey_inputs: BTreeMap<ShortcutCommand, Entity<HotkeyListInputState>>,
     shortcut_error: Option<String>,
+    content_width_scale: f32,
+    line_height: f32,
+    saved_content_width_scale: f32,
+    saved_line_height: f32,
+    /// 内容宽度与行距滑块（框架 `Slider` 的绑定实体）。
+    width_slider: Entity<SliderState>,
+    line_height_slider: Entity<SliderState>,
     status_bar_enabled: bool,
     status_bar_show_word_count: bool,
     status_bar_show_cursor_position: bool,
@@ -1178,6 +1249,41 @@ impl PreferencesWindow {
         });
         cx.subscribe(&mirrors_input, Self::on_mirrors_input_change)
             .detach();
+        let layout = EditorLayoutPreferences {
+            content_width_scale: preferences.content_width_scale,
+            line_height: preferences.line_height,
+        }
+        .sanitized();
+        let content_width_scale = layout.content_width_scale;
+        let line_height = layout.line_height;
+        let width_slider = cx.new(|_| {
+            SliderState::new()
+                .min(CONTENT_WIDTH_SCALE_MIN)
+                .max(CONTENT_WIDTH_SCALE_MAX)
+                .step(CONTENT_WIDTH_SCALE_STEP)
+                .default_value(content_width_scale)
+        });
+        let line_height_slider = cx.new(|_| {
+            SliderState::new()
+                .min(LINE_HEIGHT_MIN)
+                .max(LINE_HEIGHT_MAX)
+                .step(LINE_HEIGHT_STEP)
+                .default_value(line_height)
+        });
+        cx.subscribe(&width_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.content_width_scale = value.start();
+                this.preview_layout(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&line_height_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.line_height = value.start();
+                this.preview_layout(cx);
+            }
+        })
+        .detach();
         Self {
             nav: PreferencesNav::File,
             startup_open,
@@ -1196,6 +1302,12 @@ impl PreferencesWindow {
             focus_handle: cx.focus_handle(),
             hotkey_inputs,
             shortcut_error: None,
+            content_width_scale,
+            line_height,
+            saved_content_width_scale: content_width_scale,
+            saved_line_height: line_height,
+            width_slider,
+            line_height_slider,
             status_bar_enabled: preferences.status_bar.enabled,
             status_bar_show_word_count: preferences.status_bar.show_word_count,
             status_bar_show_cursor_position: preferences.status_bar.show_cursor_position,
@@ -1232,6 +1344,18 @@ impl PreferencesWindow {
             || self.status_bar_show_mode_switch != self.saved_status_bar_show_mode_switch
             || self.custom_mirrors_text != self.saved_custom_mirrors_text
             || self.use_mirrors != self.saved_use_mirrors
+            || (self.content_width_scale - self.saved_content_width_scale).abs() > 1e-4
+            || (self.line_height - self.saved_line_height).abs() > 1e-4
+    }
+
+    /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
+    fn preview_layout(&mut self, cx: &mut Context<Self>) {
+        crate::editor_layout::set_current(EditorLayoutPreferences {
+            content_width_scale: self.content_width_scale,
+            line_height: self.line_height,
+        });
+        cx.refresh_windows();
+        cx.notify();
     }
 
     /// 停止全部快捷键录制（切换偏好页时调用，避免后台残留录制态）。
@@ -1280,6 +1404,13 @@ impl PreferencesWindow {
         cx.notify();
     }
 
+    /// 切换到排版偏好页。
+    fn set_nav_layout(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.nav = PreferencesNav::Layout;
+        self.stop_all_hotkey_recordings(cx);
+        cx.notify();
+    }
+
     /// 切换到状态栏偏好页。
     fn set_nav_status_bar(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.nav = PreferencesNav::StatusBar;
@@ -1294,8 +1425,13 @@ impl PreferencesWindow {
         cx.notify();
     }
 
-    /// 取消修改并关闭偏好窗口。
-    fn cancel(&mut self, _: &ClickEvent, window: &mut Window, _: &mut Context<Self>) {
+    /// 取消修改并关闭偏好窗口；撤回尚未保存的实时排版预览。
+    fn cancel(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        crate::editor_layout::set_current(EditorLayoutPreferences {
+            content_width_scale: self.saved_content_width_scale,
+            line_height: self.saved_line_height,
+        });
+        cx.refresh_windows();
         window.remove_window();
     }
 
@@ -1396,6 +1532,10 @@ impl PreferencesWindow {
             },
             &mirrors_from_text(self.mirrors_input.read(cx).value().as_ref()),
             self.use_mirrors,
+            EditorLayoutPreferences {
+                content_width_scale: self.content_width_scale,
+                line_height: self.line_height,
+            },
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1441,7 +1581,14 @@ impl PreferencesWindow {
         rgpui::tree::init(cx);
         install_keybindings(cx, &preferences.keybindings);
         crate::app_menu::install_menus(cx);
+        let layout = EditorLayoutPreferences {
+            content_width_scale: preferences.content_width_scale,
+            line_height: preferences.line_height,
+        }
+        .sanitized();
+        crate::editor_layout::set_current(layout);
         cx.update_global::<EditorSettings, _>(|settings, _cx| {
+            settings.layout = layout;
             settings.status_bar_settings.status_bar_enabled = preferences.status_bar.enabled;
             settings.status_bar_settings.status_bar_show_word_count =
                 preferences.status_bar.show_word_count;
@@ -1470,6 +1617,10 @@ impl PreferencesWindow {
         self.saved_status_bar_show_mode_switch = self.status_bar_show_mode_switch;
         self.saved_custom_mirrors_text = self.custom_mirrors_text.clone();
         self.saved_use_mirrors = self.use_mirrors;
+        self.content_width_scale = layout.content_width_scale;
+        self.line_height = layout.line_height;
+        self.saved_content_width_scale = layout.content_width_scale;
+        self.saved_line_height = layout.line_height;
         cx.notify();
     }
 
@@ -1658,6 +1809,68 @@ impl PreferencesWindow {
             }
             ImagePasteBehavior::EmbedAsDataUri => i18n.t("pref_image_paste_embed_data_uri", &[]),
         }
+    }
+
+    /// 渲染排版偏好页（内容宽度比例 + 正文行距滑块，拖动即实时预览）。
+    fn render_layout_page(
+        &self,
+        theme: &Theme,
+        i18n: &crate::i18n::I18nSnapshot,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &ThemeTypography::DEFAULT;
+        let slider_row = |label: String, value: String, slider: &Entity<SliderState>| -> Div {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.foreground)
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(value)),
+                        ),
+                )
+                .child(Slider::new(slider).horizontal().w_full())
+        };
+        let width_value = format!("{:.0}%", self.content_width_scale * 100.0);
+        let line_height_value = format!("{:.2}", self.line_height);
+        let page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(slider_row(
+                i18n.t("pref_layout_content_width", &[]),
+                width_value,
+                &self.width_slider,
+            ))
+            .child(slider_row(
+                i18n.t("pref_layout_line_height", &[]),
+                line_height_value,
+                &self.line_height_slider,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(t.dialog_body_size))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("pref_layout_hint", &[])),
+            );
+        Self::settings_page("preferences-page-layout", page)
     }
 
     /// 渲染图片插入行为页（下拉框由框架 `Select` 组件承载）。
@@ -2496,6 +2709,14 @@ impl Render for PreferencesWindow {
                         cx,
                     ))
                     .child(self.nav_button(
+                        "preferences-nav-layout",
+                        i18n.t("pref_nav_layout", &[]),
+                        self.nav == PreferencesNav::Layout,
+                        &theme,
+                        Self::set_nav_layout,
+                        cx,
+                    ))
+                    .child(self.nav_button(
                         "preferences-nav-image",
                         i18n.t("pref_nav_image", &[]),
                         self.nav == PreferencesNav::Image,
@@ -2552,6 +2773,9 @@ impl Render for PreferencesWindow {
                         PreferencesNav::Theme => {
                             self.render_theme_page(&theme, &i18n, cx).into_any_element()
                         }
+                        PreferencesNav::Layout => self
+                            .render_layout_page(&theme, &i18n, cx)
+                            .into_any_element(),
                         PreferencesNav::Image => {
                             self.render_image_page(&theme, &i18n, cx).into_any_element()
                         }
@@ -2655,6 +2879,7 @@ mod tests {
     };
     use crate::components::ShortcutCommand;
     use crate::config::RumarkConfigDirs;
+    use crate::editor_layout::EditorLayoutPreferences;
 
     use crate::theme::ThemeCatalogEntry;
     use crate::update as updater;
@@ -2959,6 +3184,7 @@ mod tests {
             &StatusBarPreferences::default(),
             &[],
             true,
+            EditorLayoutPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3032,12 +3258,16 @@ mod tests {
             status_bar: StatusBarPreferences::default(),
             custom_mirrors: Vec::new(),
             use_mirrors: false,
+            content_width_scale: 1.2,
+            line_height: 1.9,
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
         let loaded = read_app_preferences_with_dirs(&dirs).expect("preferences should read back");
         assert_eq!(loaded, preferences);
+        assert_eq!(loaded.content_width_scale, 1.2);
+        assert_eq!(loaded.line_height, 1.9);
 
         let text =
             std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
@@ -3124,6 +3354,29 @@ mod tests {
     }
 
     #[test]
+    fn layout_preferences_clamp_out_of_range_values_on_read() {
+        let root = std::env::temp_dir().join(format!(
+            "rumark-preferences-layout-clamp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dirs = RumarkConfigDirs::from_root(&root);
+        let preferences = AppPreferences {
+            content_width_scale: 9.0,
+            line_height: 0.1,
+            ..AppPreferences::default()
+        };
+        save_app_preferences_with_dirs(&preferences, &dirs)
+            .expect("preferences should save to config.toml");
+        let loaded = read_app_preferences_with_dirs(&dirs).expect("preferences should read back");
+        assert_eq!(
+            loaded.content_width_scale,
+            crate::editor_layout::CONTENT_WIDTH_SCALE_MAX
+        );
+        assert_eq!(loaded.line_height, crate::editor_layout::LINE_HEIGHT_MIN);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn saving_preferences_window_preserves_language() {
         let root = std::env::temp_dir().join(format!(
             "rumark-preferences-window-{}",
@@ -3142,6 +3395,8 @@ mod tests {
             status_bar: StatusBarPreferences::default(),
             custom_mirrors: Vec::new(),
             use_mirrors: false,
+            content_width_scale: 1.0,
+            line_height: 1.6,
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -3156,10 +3411,16 @@ mod tests {
             &StatusBarPreferences::default(),
             &[],
             false,
+            EditorLayoutPreferences {
+                content_width_scale: 1.25,
+                line_height: 2.0,
+            },
             &dirs,
         )
         .expect("window preferences should save");
         assert_eq!(saved.default_language_id, "zh-CN");
+        assert_eq!(saved.content_width_scale, 1.25);
+        assert_eq!(saved.line_height, 2.0);
         assert_eq!(saved.startup_open, StartupOpenPreference::LastOpenedFile);
         assert_eq!(saved.default_theme_id, "rumark-light");
         assert_eq!(
@@ -3208,6 +3469,7 @@ mod tests {
             &StatusBarPreferences::default(),
             &[],
             false,
+            EditorLayoutPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");

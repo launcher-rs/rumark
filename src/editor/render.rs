@@ -12,7 +12,7 @@ use crate::components::CalloutVariant;
 use crate::components::NoRecentFiles;
 use crate::components::{Block, BlockKind, FloatingHtmlImage, HtmlImageAlign};
 use crate::i18n::{I18nManager, I18nSnapshot};
-use crate::theme::{ThemeDimensions, ThemeTypography};
+use crate::theme::ThemeDimensions;
 use rgpui::menu::ContextMenuExt;
 #[cfg(not(target_os = "android"))]
 use rgpui::menu::PopupMenu;
@@ -661,7 +661,7 @@ impl Editor {
                 .close_button(false)
                 .content(move |content, _, cx| {
                     let theme = cx.theme().clone();
-                    let t = &ThemeTypography::DEFAULT;
+                    let t = &crate::theme::active_typography();
                     content.child(
                         div()
                             .text_size(px(t.dialog_body_size))
@@ -733,7 +733,7 @@ impl Editor {
                 .close_button(false)
                 .content(move |content, _, cx| {
                     let theme = cx.theme().clone();
-                    let t = &ThemeTypography::DEFAULT;
+                    let t = &crate::theme::active_typography();
                     content.child(
                         div()
                             .text_size(px(t.dialog_body_size))
@@ -806,7 +806,7 @@ impl Editor {
                 .button_props(DialogButtonProps::default().ok_text(ok.clone()))
                 .content(move |content, _, cx| {
                     let theme = cx.theme().clone();
-                    let t = &ThemeTypography::DEFAULT;
+                    let t = &crate::theme::active_typography();
                     let d = &ThemeDimensions::DEFAULT;
                     let body_row = |text: String| {
                         div()

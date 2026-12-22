@@ -8,7 +8,7 @@ use rgpui::*;
 
 use super::Editor;
 use crate::i18n::I18nManager;
-use crate::theme::{ThemeDimensions, ThemeTypography};
+use crate::theme::ThemeDimensions;
 
 impl Editor {
     /// 请求新建空白 Markdown 文档（脏文档先弹确认框）。
@@ -151,7 +151,7 @@ impl Editor {
                 .close_button(false)
                 .content(move |content, _, cx| {
                     let theme = cx.theme().clone();
-                    let t = &ThemeTypography::DEFAULT;
+                    let t = &crate::theme::active_typography();
                     content.child(
                         div()
                             .text_size(px(t.dialog_body_size))

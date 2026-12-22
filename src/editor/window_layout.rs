@@ -333,15 +333,20 @@ impl Editor {
     }
 
     /// 按视口宽度计算居中内容列的实际像素宽。
+    ///
+    /// 在自适应列宽基础上叠加用户的内容宽度比例偏好，结果仍受可用宽度与最小列宽约束。
     pub(crate) fn centered_column_width(
         viewport_width: f32,
         dimensions: &crate::theme::ThemeDimensions,
     ) -> f32 {
         let available_content_width = (viewport_width - dimensions.editor_padding * 2.0).max(1.0);
         let centered_ratio = Self::centered_column_ratio(viewport_width, dimensions);
-        (available_content_width * centered_ratio)
+        let base_width = (available_content_width * centered_ratio)
             .max(320.0)
-            .min(available_content_width)
+            .min(available_content_width);
+        let scale = crate::editor_layout::content_width_scale();
+        let min_width = 320.0_f32.min(available_content_width);
+        (base_width * scale).clamp(min_width, available_content_width)
     }
 
     /// 构造系统窗口标题：文件名 + 所在文件夹名，有未保存修改时带上脏标记。
