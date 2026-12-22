@@ -22,6 +22,7 @@ mod editor;
 mod export;
 mod front_matter;
 mod i18n;
+mod import;
 mod net;
 mod text_offsets;
 mod text_stats;

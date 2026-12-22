@@ -34,6 +34,23 @@ impl Editor {
             .cloned()
     }
 
+    /// 判断路径是否为可导入的 HTML 文件（`html`/`htm` 后缀）。
+    pub(super) fn is_html_file_path(path: &Path) -> bool {
+        path.is_file()
+            && path.extension().is_some_and(|extension| {
+                let extension = extension.to_string_lossy();
+                extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+            })
+    }
+
+    /// 从拖放路径列表中取出第一个 HTML 文件路径。
+    fn first_dropped_html_path(paths: &[PathBuf]) -> Option<PathBuf> {
+        paths
+            .iter()
+            .find(|path| Self::is_html_file_path(path))
+            .cloned()
+    }
+
     /// 从拖放路径列表中筛出图片文件（保持拖入顺序）。
     pub(super) fn dropped_image_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         paths
@@ -52,6 +69,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(path) = Self::first_dropped_html_path(paths.paths()) {
+            self.open_dropped_html(path, window, cx);
+            return;
+        }
+
         if let Some(path) = Self::first_dropped_markdown_path(paths.paths()) {
             if self.is_blank_document(cx) {
                 self.request_dropped_markdown_replace(path, window, cx);
@@ -71,6 +93,39 @@ impl Editor {
             .global::<I18nManager>()
             .t("dialog_drop_replace_non_markdown", &[]);
         self.show_drop_open_failed_prompt(message, window, cx);
+    }
+
+    /// 把拖入的 HTML 文件转换为 Markdown：空窗口就地载入，否则另开窗口。
+    fn open_dropped_html(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let markdown = match super::read_markdown_file(&path)
+            .map(|html| crate::import::html_to_markdown(&html))
+        {
+            Ok(markdown) if !markdown.trim().is_empty() => markdown,
+            Ok(_) => {
+                let message = cx
+                    .global::<I18nManager>()
+                    .t("message_import_html_empty", &[]);
+                self.show_drop_open_failed_prompt(message, window, cx);
+                return;
+            }
+            Err(err) => {
+                let detail = Self::open_error_detail(&err, &path, cx);
+                self.show_drop_open_failed_prompt(detail, window, cx);
+                return;
+            }
+        };
+        if self.is_blank_document(cx) {
+            self.replace_document_from_markdown(markdown, None, cx);
+            self.mark_dirty(cx);
+            window.activate_window();
+            return;
+        }
+        cx.spawn(async move |_: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.update(|cx: &mut App| {
+                crate::app_menu::open_imported_markdown(cx, markdown);
+            });
+        })
+        .detach();
     }
 
     /// 当前窗口已有内容时，把拖入的 Markdown 放到新窗口打开。

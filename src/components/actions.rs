@@ -55,6 +55,7 @@ actions!(
         NewDocument,
         NewWindow,
         OpenFile,
+        ImportHtml,
         OpenPreferences,
         NoRecentFiles,
         ClearRecentFiles,

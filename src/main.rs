@@ -57,6 +57,8 @@ mod front_matter;
 /// Web 端只用取词条相关 API，桌面专属的导入/切换接口在 wasm 下放行死代码警告。
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod i18n;
+/// HTML 导入转 Markdown：桌面菜单、拖放与 Web 打开 / 拖入共用。
+mod import;
 #[cfg(not(target_family = "wasm"))]
 mod net;
 #[cfg(not(target_family = "wasm"))]

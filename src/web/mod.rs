@@ -896,9 +896,23 @@ impl WebApp {
                     let app = app.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         let mut loaded = 0;
+                        let mut imported_html = false;
                         for file in markdown_files {
                             if let Some(text) = read_file_text(&file).await {
-                                app.borrow_mut().load_document(&file.name(), &text);
+                                let raw_name = file.name();
+                                let html = is_html_file_name(&raw_name);
+                                let markdown = if html {
+                                    crate::import::html_to_markdown(&text)
+                                } else {
+                                    text
+                                };
+                                let name = if html {
+                                    html_document_name(&raw_name)
+                                } else {
+                                    raw_name
+                                };
+                                app.borrow_mut().load_document(&name, &markdown);
+                                imported_html |= html;
                                 loaded += 1;
                             }
                         }
@@ -913,7 +927,11 @@ impl WebApp {
                             }
                         }
                         if loaded > 0 {
-                            app.borrow_mut().set_status("web_status_files_loaded");
+                            if imported_html {
+                                app.borrow_mut().set_status("web_status_html_imported");
+                            } else {
+                                app.borrow_mut().set_status("web_status_files_loaded");
+                            }
                         } else if inserted > 0 {
                             app.borrow_mut().set_status("web_status_image_inserted");
                         }
@@ -2794,7 +2812,22 @@ impl WebApp {
                 APP.with(|cell| cell.borrow().as_ref().cloned().expect("应用实例应已初始化"));
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some((name, text)) = web_file_picker().await {
-                    app.borrow_mut().load_document(&name, &text);
+                    let html = is_html_file_name(&name);
+                    let markdown = if html {
+                        crate::import::html_to_markdown(&text)
+                    } else {
+                        text
+                    };
+                    let name = if html {
+                        html_document_name(&name)
+                    } else {
+                        name
+                    };
+                    let mut app = app.borrow_mut();
+                    app.load_document(&name, &markdown);
+                    if html {
+                        app.set_status("web_status_html_imported");
+                    }
                 }
             });
         }
@@ -3741,16 +3774,44 @@ fn save_typewriter_mode(enabled: bool) {
     }
 }
 
-/// 判断拖入的文件是否是可当作 Markdown 打开的文本文件。
+/// 判断拖入的文件是否是可当作 Markdown 打开的文件（含可导入转换的 HTML）。
 fn is_markdown_file(file: &web_sys::File) -> bool {
     let name = file.name().to_lowercase();
-    if [".md", ".markdown", ".mdown", ".mkd", ".txt"]
-        .iter()
-        .any(|extension| name.ends_with(extension))
+    if [
+        ".md",
+        ".markdown",
+        ".mdown",
+        ".mkd",
+        ".txt",
+        ".html",
+        ".htm",
+    ]
+    .iter()
+    .any(|extension| name.ends_with(extension))
     {
         return true;
     }
-    matches!(file.type_().as_str(), "text/markdown" | "text/plain")
+    matches!(
+        file.type_().as_str(),
+        "text/markdown" | "text/plain" | "text/html"
+    )
+}
+
+/// 判断文件名是否为 HTML（用于打开 / 拖入时自动转成 Markdown）。
+fn is_html_file_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+/// 把 HTML 文件名改成对应的 Markdown 文件名，避免 tab 上仍显示 `.html`。
+fn html_document_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    for suffix in [".html", ".htm"] {
+        if lower.ends_with(suffix) && name.len() >= suffix.len() {
+            return format!("{}.md", &name[..name.len() - suffix.len()]);
+        }
+    }
+    format!("{name}.md")
 }
 
 async fn read_file_text(file: &web_sys::File) -> Option<String> {
@@ -3874,7 +3935,7 @@ async fn web_file_picker() -> Option<(String, String)> {
     let document = document();
     let input: HtmlInputElement = document.create_element("input").ok()?.dyn_into().ok()?;
     input.set_type("file");
-    input.set_accept(".md,.markdown,.txt,text/markdown,text/plain");
+    input.set_accept(".md,.markdown,.txt,.html,.htm,text/markdown,text/plain,text/html");
     input.style().set_property("display", "none").ok()?;
     document.body()?.append_child(&input).ok()?;
 
