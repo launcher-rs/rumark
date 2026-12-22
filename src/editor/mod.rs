@@ -26,6 +26,7 @@ use crate::components::{
     FootnoteRegistry, FootnoteResolvedOccurrence, ImageReferenceDefinitions, InlineTextTree,
     LinkReferenceDefinitions,
 };
+mod attachments;
 mod autosave;
 #[cfg(feature = "gui")]
 pub(crate) use autosave::{begin_session, clear_drafts, end_session, read_drafts};
