@@ -639,7 +639,11 @@ impl Render for VersionHistoryWindow {
                 .and_then(|entry| read_snapshot(&entry.path))
                 .unwrap_or_default();
             let input = self.content_input.clone();
-            input.update(cx, |state, cx| state.set_value(&text, window, cx));
+            input.update(cx, |state, cx| {
+                state.set_value(&text, window, cx);
+                // 光标回到开头，否则只读框会滚动到文末、看起来只剩最后一行。
+                state.set_selected_range(0..0, cx);
+            });
             self.content_synced = self.selected;
         }
 
@@ -871,7 +875,14 @@ impl Render for VersionHistoryWindow {
                             .flex()
                             .flex_col()
                             .when(self.view_mode == HistoryViewMode::Content, |this| {
-                                this.child(Input::new(&self.content_input))
+                                // 只读内容框要占满可用高度，否则多行文本只显示一行。
+                                this.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .w_full()
+                                        .child(Input::new(&self.content_input).h_full()),
+                                )
                             })
                             .when(self.view_mode == HistoryViewMode::Diff, |this| {
                                 this.children(diff_rows)

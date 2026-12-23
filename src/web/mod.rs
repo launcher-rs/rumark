@@ -1309,11 +1309,13 @@ impl WebApp {
                                 || el.closest("#export-popup").ok().flatten().is_some()
                                 || el.closest("#more-toggle").ok().flatten().is_some()
                                 || el.closest("#more-popup").ok().flatten().is_some()
+                                // 右键菜单内部点击（如展开分组）不能把菜单关掉。
+                                || el.closest("#context-menu").ok().flatten().is_some()
                         })
                         .unwrap_or(false);
                     let mut app = app.borrow_mut();
-                    app.hide_context_menu();
                     if !inside {
+                        app.hide_context_menu();
                         app.hide_draft_panel();
                         app.hide_theme_menu();
                         app.hide_layout_menu();
