@@ -40,6 +40,9 @@ mod auto_pair;
 /// 外部自动化（控制通道 + 命令注册），仅 `automation` feature 启用时编译。
 #[cfg(all(not(target_family = "wasm"), feature = "automation"))]
 mod automation;
+/// 书籍导出：汇总 mdbook 风格目录下的章节。
+#[cfg(not(target_family = "wasm"))]
+mod book;
 #[cfg(not(target_family = "wasm"))]
 mod components;
 #[cfg(not(target_family = "wasm"))]
@@ -168,13 +171,15 @@ impl CliExportFormat {
     }
 }
 
-/// 无界面导出请求：`rumark --export <format> INPUT [-o OUTPUT]`。
+/// 无界面导出请求：`rumark --export <format> INPUT [-o OUTPUT] [--book]`。
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, PartialEq, Eq)]
 struct ExportRequest {
     format: CliExportFormat,
     input: PathBuf,
     output: Option<PathBuf>,
+    /// 把输入目录当作书籍（含 book.toml）汇总导出。
+    book: bool,
 }
 
 /// 命令行解析结果（仅桌面平台）。
@@ -202,6 +207,7 @@ enum CliInvocation {
 fn parse_cli_args(args: &[String]) -> CliInvocation {
     let mut detach = false;
     let mut control_channel = false;
+    let mut book = false;
     let mut input_paths = Vec::new();
     let mut export: Option<CliExportFormat> = None;
     let mut output: Option<PathBuf> = None;
@@ -219,7 +225,7 @@ rumark {version} - A block-based Markdown editor
 
 USAGE:
     rumark [OPTIONS] [FILES...]
-    rumark --export <pdf|docx|epub> INPUT [-o OUTPUT]
+    rumark --export <pdf|docx|epub> INPUT [-o OUTPUT] [--book]
 
 OPTIONS:
     -v, --version        Print version information
@@ -228,6 +234,7 @@ OPTIONS:
         --control-channel    Expose a local control channel (needs automation feature)
     -e, --export FORMAT  Render INPUT to FORMAT and exit (no window)
     -o, --output PATH    Output path for --export (default: INPUT with new extension)
+        --book           Treat INPUT as a book directory (contains book.toml)
 
 FILES:
     One or more markdown files to open. If no files are specified,
@@ -241,6 +248,9 @@ FILES:
             }
             "--control-channel" => {
                 control_channel = true;
+            }
+            "--book" => {
+                book = true;
             }
             "--export" | "-e" => {
                 let Some(value) = iter.next() else {
@@ -278,10 +288,14 @@ FILES:
             format,
             input: input_paths.remove(0),
             output,
+            book,
         });
     }
     if output.is_some() {
         return CliInvocation::Error("--output is only valid together with --export".to_string());
+    }
+    if book {
+        return CliInvocation::Error("--book is only valid together with --export".to_string());
     }
 
     CliInvocation::Launch {
@@ -296,24 +310,45 @@ FILES:
 fn run_cli_export(request: &ExportRequest) -> i32 {
     use crate::export::ExportOptions;
 
-    let markdown = match crate::editor::read_markdown_file(&request.input) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("failed to read '{}': {err:#}", request.input.display());
-            return 1;
-        }
+    // 书籍模式：输入是含 book.toml 的目录，先汇总章节再走同一导出管线。
+    let (markdown, title, base_dir) = if request.book {
+        let manifest = match crate::book::load_book(&request.input) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("failed to load book '{}': {err:#}", request.input.display());
+                return 1;
+            }
+        };
+        let markdown = match crate::book::book_markdown(&manifest) {
+            Ok(markdown) => markdown,
+            Err(err) => {
+                eprintln!("failed to read book chapters: {err:#}");
+                return 1;
+            }
+        };
+        (markdown, manifest.title, Some(request.input.join("src")))
+    } else {
+        let markdown = match crate::editor::read_markdown_file(&request.input) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("failed to read '{}': {err:#}", request.input.display());
+                return 1;
+            }
+        };
+        let title = request
+            .input
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.trim().is_empty())
+            .unwrap_or("untitled")
+            .to_string();
+        let base_dir = request.input.parent().map(std::path::Path::to_path_buf);
+        (markdown, title, base_dir)
     };
-    let title = request
-        .input
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.trim().is_empty())
-        .unwrap_or("untitled")
-        .to_string();
     let options = ExportOptions {
         title,
         include_toc: false,
-        base_dir: request.input.parent().map(std::path::Path::to_path_buf),
+        base_dir,
     };
     let format = request.format;
     let rendered: anyhow::Result<Vec<u8>> = match format {
@@ -642,6 +677,56 @@ mod tests {
     }
 
     #[test]
+    fn book_flag_parses_with_export() {
+        match parse_cli_args(&args(&["rumark", "--export", "epub", "book-dir", "--book"])) {
+            CliInvocation::Export(request) => {
+                assert!(request.book);
+                assert_eq!(request.input, PathBuf::from("book-dir"));
+            }
+            other => panic!("expected an export invocation, got {other:?}"),
+        }
+        // --book 必须与 --export 一起用。
+        assert!(matches!(
+            parse_cli_args(&args(&["rumark", "--book", "a.md"])),
+            CliInvocation::Error(_)
+        ));
+    }
+
+    #[cfg(feature = "export-epub")]
+    #[test]
+    fn export_cli_renders_book_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "rumark-cli-book-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("src")).expect("temp dir");
+        std::fs::write(root.join("book.toml"), "[book]\ntitle = \"测试书\"\n")
+            .expect("write config");
+        std::fs::write(
+            root.join("src/SUMMARY.md"),
+            "- [一](one.md)\n- [二](two.md)\n",
+        )
+        .expect("write summary");
+        std::fs::write(root.join("src/one.md"), "# 第一章\n\n内容一\n").expect("write one");
+        std::fs::write(root.join("src/two.md"), "# 第二章\n\n内容二\n").expect("write two");
+        let output = root.join("book.epub");
+        let code = run_cli_export(&ExportRequest {
+            format: CliExportFormat::Epub,
+            input: root.clone(),
+            output: Some(output.clone()),
+            book: true,
+        });
+        assert_eq!(code, 0);
+        let bytes = std::fs::read(&output).expect("read output");
+        assert!(bytes.starts_with(b"PK"), "EPUB 应为 ZIP 容器");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn export_argument_errors_are_reported() {
         for items in [
             vec!["rumark", "--export"],
@@ -676,6 +761,7 @@ mod tests {
             format: CliExportFormat::Epub,
             input,
             output: Some(output.clone()),
+            book: false,
         });
         assert_eq!(code, 0);
         let bytes = std::fs::read(&output).expect("read output");

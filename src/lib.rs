@@ -16,6 +16,7 @@ mod app_identity;
 mod app_menu;
 mod atomic_file;
 mod auto_pair;
+mod book;
 mod components;
 mod config;
 mod date_time;

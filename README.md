@@ -141,7 +141,12 @@ Web 端工具栏的「复制」按钮提供同样的四个平台选项。核心�
 ```sh
 rumark --export pdf notes.md            # 生成 notes.pdf
 rumark -e docx notes.md -o out.docx     # 指定输出路径
+
+# 书籍导出：目录下有 book.toml（mdbook 风格）时整本导出
+rumark --export epub my-book --book -o my-book.epub
 ```
+
+书籍模式读取 `book.toml` 的 `[book] title` 与 `src/SUMMARY.md` 的章节顺序；没有 SUMMARY 时按文件名收集 `src` 下全部 Markdown。
 
 ## 外部控制（可选）
 
