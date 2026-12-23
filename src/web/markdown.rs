@@ -603,7 +603,10 @@ impl BlockBuilder {
         }
         if matches!(kind, "paragraph" | "heading" | "list") || (kind == "code" && self.editable) {
             block.set_content_editable(if self.editable { "true" } else { "false" });
-            block.set_spellcheck(false);
+            // 代码块永远关闭拼写检查；其余可编辑块继承 #editor 根上的开关。
+            if kind == "code" {
+                block.set_spellcheck(false);
+            }
         }
         block
     }

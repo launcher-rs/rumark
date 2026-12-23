@@ -41,6 +41,7 @@ const LINE_HEIGHT_KEY: &str = "rumark-web-line-height";
 const FONT_SIZE_KEY: &str = "rumark-web-font-size";
 const PRINT_PAGE_KEY: &str = "rumark-web-print-page";
 const PAGE_VIEW_KEY: &str = "rumark-web-page-view";
+const SPELLCHECK_KEY: &str = "rumark-web-spellcheck";
 /// CSS 像素与毫米换算（96dpi）。
 const PX_PER_MM: f32 = 96.0 / 25.4;
 
@@ -307,6 +308,8 @@ struct WebApp {
     print_page_snapshot: Option<PrintPageSettings>,
     /// 纸张视图：正文按纸张尺寸与页边距排成居中纸页。
     page_view: bool,
+    /// 拼写检查：使用浏览器原生拼写检查（默认关闭）。
+    spellcheck: bool,
     /// 自动补全内部插入期间抑制再次配对（execCommand 会再次触发 beforeinput）。
     suppress_pairing: bool,
     context_menu: HtmlElement,
@@ -437,6 +440,7 @@ impl WebApp {
             print_page: PrintPageSettings::load(),
             print_page_snapshot: None,
             page_view: load_page_view(),
+            spellcheck: load_spellcheck(),
             suppress_pairing: false,
             context_menu: query_el("#context-menu"),
             close_dialog: query_el("#close-dialog-backdrop"),
@@ -478,6 +482,7 @@ impl WebApp {
         app.apply_layout();
         app.apply_print_page_settings();
         app.apply_page_view();
+        app.apply_spellcheck();
         app.apply_focus_mode();
         app.apply_typewriter_mode();
 
@@ -1774,6 +1779,21 @@ impl WebApp {
         save_page_view(self.page_view);
     }
 
+    /// 切换拼写检查（浏览器原生检查：系统词典 + 右键建议）。
+    fn toggle_spellcheck(&mut self) {
+        self.spellcheck = !self.spellcheck;
+        self.apply_spellcheck();
+        save_spellcheck(self.spellcheck);
+    }
+
+    /// 同步拼写检查开关：编辑区与源码框由浏览器原生检查，代码块自身保持关闭。
+    fn apply_spellcheck(&self) {
+        let value = if self.spellcheck { "true" } else { "false" };
+        self.editor.set_attribute("spellcheck", value).ok();
+        self.source.set_attribute("spellcheck", value).ok();
+        self.set_toolbar_active("spellcheck", self.spellcheck);
+    }
+
     /// 同步纸张视图标记与按钮高亮。
     fn apply_page_view(&self) {
         if self.page_view {
@@ -1810,6 +1830,7 @@ impl WebApp {
             "pdf" => self.print_to_pdf(),
             "page-setup" => self.open_print_dialog(),
             "page-view" => self.toggle_page_view(),
+            "spellcheck" => self.toggle_spellcheck(),
             _ => {}
         }
     }
@@ -4154,6 +4175,7 @@ const SHELL: &str = r#"
     <button type="button" data-action="quick-open" data-i18n="web_quick_open" data-i18n-title="web_tip_quick_open"></button>
     <button type="button" data-action="drafts" data-i18n="web_drafts" data-i18n-title="web_tip_drafts"></button>
     <button type="button" data-action="page-view" data-i18n="web_page_view" data-i18n-title="web_tip_page_view"></button>
+    <button type="button" data-action="spellcheck" data-i18n="web_spellcheck" data-i18n-title="web_tip_spellcheck"></button>
     <button type="button" id="layout-toggle" data-i18n="web_layout_title" data-i18n-title="web_tip_layout" aria-haspopup="true">外观</button>
     <button type="button" data-action="shortcuts" data-i18n="web_shortcut_title" data-i18n-title="web_tip_shortcuts"></button>
     <button type="button" data-action="about" data-i18n="web_about" data-i18n-title="web_tip_about"></button>
@@ -4400,7 +4422,6 @@ fn new_block(doc: &Document, tag: &str, kind: &str) -> HtmlElement {
     let block = element(doc, tag, "md-block");
     set_attr(&block, "data-block", kind);
     block.set_content_editable("true");
-    block.set_spellcheck(false);
     block
 }
 
@@ -4421,7 +4442,6 @@ fn convert_tag(block: &HtmlElement, tag: &str, kind: &str) -> HtmlElement {
     }
     set_attr(&next, "data-block", kind);
     next.set_content_editable("true");
-    next.set_spellcheck(false);
     while let Some(child) = block.first_child() {
         let _ = block.remove_child(&child);
         append(&next, &child);
@@ -4849,6 +4869,22 @@ fn save_layout_preferences(layout: EditorLayoutPreferences) {
         );
         let _ = storage.set_item(LINE_HEIGHT_KEY, &layout.line_height.to_string());
         let _ = storage.set_item(FONT_SIZE_KEY, &layout.font_size.to_string());
+    }
+}
+
+/// 读取拼写检查开关（默认关闭）。
+fn load_spellcheck() -> bool {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok())
+        .flatten()
+        .and_then(|storage| storage.get_item(SPELLCHECK_KEY).ok().flatten())
+        .as_deref()
+        == Some("1")
+}
+
+fn save_spellcheck(enabled: bool) {
+    if let Some(Some(storage)) = web_sys::window().and_then(|window| window.local_storage().ok()) {
+        let _ = storage.set_item(SPELLCHECK_KEY, if enabled { "1" } else { "0" });
     }
 }
 

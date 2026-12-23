@@ -436,6 +436,8 @@
   "web_tip_export": "导出（Markdown / HTML / PDF）",
   "web_tip_more": "更多：专注、打字机、快速打开、草稿、外观、帮助",
   "web_page_view": "纸张视图",
+  "web_spellcheck": "拼写检查",
+  "web_tip_spellcheck": "使用浏览器原生拼写检查（系统词典，右键查看建议）",
   "web_tip_page_view": "按页面设置中的纸张尺寸与页边距排版，写作时即可看到最终版式",
   "web_export_page_setup": "页面设置…",
   "web_print_setup_title": "打印页面设置",
