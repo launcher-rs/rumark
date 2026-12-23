@@ -20,6 +20,8 @@ use crate::theme::{ThemeDimensions, ThemeTypography};
 
 /// 每个文档保留的快照数。
 const MAX_SNAPSHOTS: usize = 20;
+/// 快照的最长保留时间（天）：过期快照在下次保存时清理。
+const MAX_SNAPSHOT_AGE_DAYS: u64 = 30;
 /// 差异计算的行数上限：超过时退化为整段替换，避免 O(n·m) 表撑爆内存。
 const MAX_DIFF_LINES: usize = 1200;
 
@@ -190,7 +192,8 @@ pub(crate) fn delete_all_snapshots(dirs: &RumarkConfigDirs) -> std::io::Result<(
     }
 }
 
-/// 为文档记录一份保存点快照：内容与最新快照相同则不重复记录，超出上限的旧快照会被清理。
+/// 为文档记录一份保存点快照：内容与最新快照相同则不重复记录；
+/// 超出数量上限或保留期的旧快照会被清理。
 pub(crate) fn save_snapshot(
     dirs: &RumarkConfigDirs,
     document: &Path,
@@ -215,8 +218,12 @@ pub(crate) fn save_snapshot(
     );
     let path = dir.join(format!("{millis}.md"));
     write_text(&path, content).ok()?;
-    for stale in existing.iter().skip(MAX_SNAPSHOTS - 1) {
-        let _ = std::fs::remove_file(&stale.path);
+    // 保留策略：最多 MAX_SNAPSHOTS 份，且不超过 MAX_SNAPSHOT_AGE_DAYS 天。
+    let cutoff = millis.saturating_sub(MAX_SNAPSHOT_AGE_DAYS * 86_400_000);
+    for (index, stale) in existing.iter().enumerate() {
+        if index >= MAX_SNAPSHOTS - 1 || stale.millis < cutoff {
+            let _ = std::fs::remove_file(&stale.path);
+        }
     }
     Some(path)
 }
@@ -315,6 +322,8 @@ pub(crate) struct VersionHistoryWindow {
     editor_document: Option<PathBuf>,
     /// 等待二次确认的删除操作。
     confirm_delete: Option<ConfirmDelete>,
+    /// 差异视图中被勾选的行（可单独复制，不必恢复整个快照）。
+    selected_lines: std::collections::BTreeSet<usize>,
 }
 
 /// 需要二次确认的删除范围。
@@ -373,6 +382,7 @@ impl VersionHistoryWindow {
             documents,
             editor_document: Some(document_path),
             confirm_delete: None,
+            selected_lines: std::collections::BTreeSet::new(),
         };
         window.refresh_diff();
         window
@@ -468,8 +478,9 @@ impl VersionHistoryWindow {
         cx.notify();
     }
 
-    /// 按选中项重算与当前正文的差异。
+    /// 按选中项重算与当前正文的差异（行选择随之清空）。
     fn refresh_diff(&mut self) {
+        self.selected_lines.clear();
         self.diff = match self.selected.and_then(|index| self.snapshots.get(index)) {
             Some(entry) => read_snapshot(&entry.path)
                 .map(|text| line_diff(&text, &self.current_text))
@@ -483,6 +494,28 @@ impl VersionHistoryWindow {
             self.selected = Some(index);
             self.refresh_diff();
             cx.notify();
+        }
+    }
+
+    /// 切换差异行选中状态。
+    fn toggle_line(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.selected_lines.remove(&index) {
+            self.selected_lines.insert(index);
+        }
+        cx.notify();
+    }
+
+    /// 复制勾选的差异行（纯文本，不带 +/- 前缀）。
+    fn copy_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .selected_lines
+            .iter()
+            .filter_map(|index| self.diff.get(*index))
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -624,20 +657,29 @@ impl Render for VersionHistoryWindow {
         let diff_rows: Vec<AnyElement> = self
             .diff
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(index, line)| {
                 let (prefix, color, background) = match line.kind {
                     DiffLineKind::Same => (" ", theme.foreground, None),
                     DiffLineKind::Added => ("+", theme.success, Some(theme.success.opacity(0.12))),
                     DiffLineKind::Removed => ("-", theme.danger, Some(theme.danger.opacity(0.12))),
                 };
+                let selected = self.selected_lines.contains(&index);
                 let mut row = div()
+                    .id(("version-diff", index))
                     .w_full()
                     .px(px(6.0))
                     .text_size(px(12.0))
                     .font_family("Consolas")
                     .text_color(color)
-                    .child(SharedString::from(format!("{prefix}{}", line.text)));
-                if let Some(background) = background {
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme.muted))
+                    .child(SharedString::from(format!("{prefix}{}", line.text)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_line(index, cx)));
+                if selected {
+                    // 勾选行用选区色覆盖，便于挑出要复制的片段。
+                    row = row.bg(theme.selection);
+                } else if let Some(background) = background {
                     row = row.bg(background);
                 }
                 row.into_any_element()
@@ -794,6 +836,15 @@ impl Render for VersionHistoryWindow {
                                     .secondary()
                                     .on_click(
                                         cx.listener(|_, _, window, _| window.remove_window()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("version-history-copy-lines")
+                                    .label(i18n.t("version_history_copy_lines", &[]))
+                                    .secondary()
+                                    .disabled(self.selected_lines.is_empty())
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.copy_selected_lines(cx)),
                                     ),
                             )
                             .child(
@@ -1017,6 +1068,27 @@ mod tests {
         assert_eq!(diff[1].text, "b");
         assert_eq!(diff[2].text, "x");
         assert_eq!(line_diff("", "a\n").len(), 1);
+    }
+
+    #[test]
+    fn expired_snapshots_are_pruned_on_save() {
+        let root =
+            std::env::temp_dir().join(format!("rumark-snap-expiry-{}", uuid::Uuid::new_v4()));
+        let dirs = RumarkConfigDirs::from_root(root.join("config"));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let document = root.join("note.md");
+        std::fs::write(&document, "x").expect("write doc");
+        // 造一个 31 天前的快照：超过 30 天保留期。
+        let dir = super::document_dir(&dirs, &document);
+        std::fs::create_dir_all(&dir).expect("snapshot dir");
+        let old = super::now_millis().saturating_sub(31 * 86_400_000);
+        std::fs::write(dir.join(format!("{old}.md")), "旧版本").expect("write old snapshot");
+
+        save_snapshot(&dirs, &document, "新版本").expect("save snapshot");
+        let remaining = list_snapshots(&dirs, &document);
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert!(remaining[0].millis > old);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

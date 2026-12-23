@@ -86,6 +86,7 @@
   "version_history_diff_hint": "Pick a save point on the left to see its diff against the current text (+ added, - removed).",
   "version_history_restore": "Restore This Version",
   "version_history_copy": "Copy Content",
+  "version_history_copy_lines": "Copy Selected Lines",
   "version_history_delete": "Delete Snapshot",
   "version_history_delete_document": "Delete All Snapshots for This File",
   "version_history_delete_all": "Clear All Snapshots",

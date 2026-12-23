@@ -86,6 +86,7 @@
   "version_history_diff_hint": "左侧选择保存点，右侧是与当前正文的差异（+ 新增，- 删除）。",
   "version_history_restore": "恢复此版本",
   "version_history_copy": "复制内容",
+  "version_history_copy_lines": "复制选中行",
   "version_history_delete": "删除快照",
   "version_history_delete_document": "删除此文件全部快照",
   "version_history_delete_all": "清空全部快照",
