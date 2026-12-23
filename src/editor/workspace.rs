@@ -267,8 +267,7 @@ pub(super) struct WorkspaceState {
     pub(super) git_busy: bool,
     /// 最近一次 Git 操作结果：(是否成功, 文案)。
     pub(super) git_message: Option<(bool, String)>,
-    /// 是否配置了 WebDAV 同步（决定侧栏是否显示同步入口）。
-    pub(super) webdav_configured: bool,
+
     /// Git 与 WebDAV 同时可用时，侧栏同步区当前选中的页签。
     pub(super) sync_tab: SyncTab,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
@@ -752,8 +751,6 @@ impl Editor {
             .file_path
             .as_deref()
             .and_then(super::git_panel::load_repo_status);
-        self.workspace.webdav_configured =
-            crate::webdav::WebDavConfig::from_preferences().is_configured();
     }
 
     /// 在工作区执行 Git 操作（拉取 / 推送 / 同步），完成后刷新概览并给出结果。
@@ -1680,8 +1677,15 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
-        let has_git = self.workspace.git.is_some();
-        let has_webdav = self.workspace.webdav_configured;
+        // 是否显示 Git / WebDAV 由偏好决定：Git 需在仓库内且未被关闭，WebDAV 需已配置地址。
+        let settings = cx.try_global::<crate::config::EditorSettings>();
+        let has_git = self.workspace.git.is_some()
+            && settings
+                .map(|settings| settings.git_enabled())
+                .unwrap_or(true);
+        let has_webdav = settings
+            .map(|settings| settings.webdav_configured())
+            .unwrap_or(false);
         if has_git || has_webdav {
             // 两种同步方式都可用时给出页签切换；只有一种就直接显示。
             let active = if has_git && has_webdav {

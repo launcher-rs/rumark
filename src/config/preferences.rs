@@ -248,6 +248,26 @@ impl Default for PdfPreferences {
     }
 }
 
+/// WebDAV 同步配置草稿：偏好窗口暂存与保存共用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncPreferences {
+    pub(crate) git_enabled: bool,
+    pub(crate) url: String,
+    pub(crate) username: String,
+    pub(crate) password: String,
+}
+
+impl Default for SyncPreferences {
+    fn default() -> Self {
+        Self {
+            git_enabled: true,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
 /// 图床上传配置草稿：偏好窗口暂存、保存与上传读取共用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageUploadPreferences {
@@ -304,6 +324,8 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_field: String,
     /// 图床 `Authorization` 头原文（可空）。
     pub(crate) image_upload_token: String,
+    /// 是否启用工作区 Git 集成（默认开启，关闭后不显示 Git 行）。
+    pub(crate) git_enabled: bool,
     /// WebDAV 同步目录地址（空串表示未配置）。
     pub(crate) sync_url: String,
     /// WebDAV 用户名。
@@ -339,6 +361,7 @@ impl Default for AppPreferences {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            git_enabled: true,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),
@@ -363,6 +386,10 @@ pub struct EditorSettings {
     custom_mirrors: Vec<String>,
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
+    /// 工作区 Git 集成是否启用。
+    git_enabled: bool,
+    /// WebDAV 是否已配置（决定侧栏同步页签）。
+    webdav_configured: bool,
 }
 
 impl Global for EditorSettings {}
@@ -371,26 +398,31 @@ impl EditorSettings {
     /// 初始化全局编辑器设置。
     pub fn init(cx: &mut App, table_headers_visible: bool) {
         let fallback = AppPreferences::default();
-        let (status_bar, custom_mirrors, use_mirrors, layout) = read_app_preferences()
-            .map(|p| {
-                (
-                    p.status_bar,
-                    p.custom_mirrors,
-                    p.use_mirrors,
-                    EditorLayoutPreferences {
-                        content_width_scale: p.content_width_scale,
-                        line_height: p.line_height,
-                        font_size: p.font_size,
-                    }
-                    .sanitized(),
-                )
-            })
-            .unwrap_or((
-                StatusBarPreferences::default(),
-                fallback.custom_mirrors,
-                fallback.use_mirrors,
-                EditorLayoutPreferences::DEFAULT,
-            ));
+        let (status_bar, custom_mirrors, use_mirrors, layout, git_enabled, webdav_configured) =
+            read_app_preferences()
+                .map(|p| {
+                    (
+                        p.status_bar,
+                        p.custom_mirrors,
+                        p.use_mirrors,
+                        EditorLayoutPreferences {
+                            content_width_scale: p.content_width_scale,
+                            line_height: p.line_height,
+                            font_size: p.font_size,
+                        }
+                        .sanitized(),
+                        p.git_enabled,
+                        !p.sync_url.trim().is_empty(),
+                    )
+                })
+                .unwrap_or((
+                    StatusBarPreferences::default(),
+                    fallback.custom_mirrors,
+                    fallback.use_mirrors,
+                    EditorLayoutPreferences::DEFAULT,
+                    fallback.git_enabled,
+                    false,
+                ));
         // 先写入进程级排版偏好，渲染路径随后即可读到。
         crate::editor_layout::set_current(layout);
         Self::set_global(
@@ -399,16 +431,21 @@ impl EditorSettings {
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            git_enabled,
+            webdav_configured,
         );
     }
 
     /// 写入全局编辑器设置。
+    #[allow(clippy::too_many_arguments)]
     fn set_global(
         cx: &mut App,
         table_headers_visible: bool,
         status_bar: &StatusBarPreferences,
         custom_mirrors: &[String],
         use_mirrors: bool,
+        git_enabled: bool,
+        webdav_configured: bool,
     ) {
         cx.set_global(Self {
             table_headers_visible,
@@ -423,7 +460,19 @@ impl EditorSettings {
             custom_mirrors: custom_mirrors.to_vec(),
             use_mirrors,
             layout: crate::editor_layout::current(),
+            git_enabled,
+            webdav_configured,
         });
+    }
+
+    /// 工作区 Git 集成是否启用。
+    pub(crate) fn git_enabled(&self) -> bool {
+        self.git_enabled
+    }
+
+    /// WebDAV 是否已配置。
+    pub(crate) fn webdav_configured(&self) -> bool {
+        self.webdav_configured
     }
 
     /// 表格首行是否按表头样式渲染，未安装全局时默认开启。
@@ -448,12 +497,18 @@ impl EditorSettings {
             .unwrap_or_default();
         let custom_mirrors = Self::custom_mirrors(cx);
         let use_mirrors = Self::use_mirrors(cx);
+        let (git_enabled, webdav_configured) = cx
+            .try_global::<Self>()
+            .map(|settings| (settings.git_enabled, settings.webdav_configured))
+            .unwrap_or((true, false));
         Self::set_global(
             cx,
             table_headers_visible,
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            git_enabled,
+            webdav_configured,
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.table_headers_visible = table_headers_visible;
@@ -486,12 +541,18 @@ impl EditorSettings {
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
             .collect::<Vec<_>>();
+        let (git_enabled, webdav_configured) = cx
+            .try_global::<Self>()
+            .map(|settings| (settings.git_enabled, settings.webdav_configured))
+            .unwrap_or((true, false));
         Self::set_global(
             cx,
             table_headers_visible,
             &status_bar,
             &mirrors,
             Self::use_mirrors(cx),
+            git_enabled,
+            webdav_configured,
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.custom_mirrors = mirrors;
@@ -531,6 +592,7 @@ struct PreferencesFile {
 
 #[derive(Serialize)]
 struct SyncPreferencesFile {
+    git_enabled: bool,
     url: String,
     username: String,
     password: String,
@@ -685,6 +747,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 token: value.image_upload_token.clone(),
             },
             sync: SyncPreferencesFile {
+                git_enabled: value.git_enabled,
                 url: value.sync_url.clone(),
                 username: value.sync_username.clone(),
                 password: value.sync_password.clone(),
@@ -1054,6 +1117,11 @@ fn app_preferences_from_toml_value(
             .unwrap_or("")
             .to_string()
     };
+    let git_enabled = value
+        .get("sync")
+        .and_then(|sync| sync.get("git_enabled"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
     let sync_url = sync_text("url");
     let sync_username = sync_text("username");
     let sync_password = sync_text("password");
@@ -1081,6 +1149,7 @@ fn app_preferences_from_toml_value(
         image_upload_endpoint,
         image_upload_field,
         image_upload_token,
+        git_enabled,
         sync_url,
         sync_username,
         sync_password,
@@ -1262,6 +1331,7 @@ pub(crate) fn save_preferences_from_window(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
+    sync: &SyncPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1278,6 +1348,7 @@ pub(crate) fn save_preferences_from_window(
         pdf,
         publish_dir,
         image_upload,
+        sync,
         &dirs,
     )
 }
@@ -1298,6 +1369,7 @@ fn save_preferences_from_window_with_dirs(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
+    sync: &SyncPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1333,6 +1405,11 @@ fn save_preferences_from_window_with_dirs(
         }
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
+    preferences.git_enabled = sync.git_enabled;
+    preferences.sync_url = sync.url.trim().to_string();
+    preferences.sync_username = sync.username.trim().to_string();
+    // 密码不做 trim：首尾字符也可能是密码的一部分。
+    preferences.sync_password = sync.password.clone();
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1361,6 +1438,7 @@ enum PreferencesNav {
     Layout,
     Image,
     Export,
+    Sync,
     Shortcuts,
     StatusBar,
     Update,
@@ -1434,6 +1512,12 @@ pub(crate) struct PreferencesWindow {
     publish_dir: String,
     saved_publish_dir: String,
     publish_dir_input: Entity<InputState>,
+    /// WebDAV 同步配置草稿与保存基线。
+    sync: SyncPreferences,
+    saved_sync: SyncPreferences,
+    sync_url_input: Entity<InputState>,
+    sync_username_input: Entity<InputState>,
+    sync_password_input: Entity<InputState>,
 }
 
 /// 快捷键字符串转框架值（解析失败的条目丢弃，与旧规范化语义一致）。
@@ -1556,6 +1640,39 @@ impl PreferencesWindow {
             &publish_dir_input,
             |this, input, _event: &InputEvent, cx| {
                 this.publish_dir = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
+        let sync = SyncPreferences {
+            git_enabled: preferences.git_enabled,
+            url: preferences.sync_url.clone(),
+            username: preferences.sync_username.clone(),
+            password: preferences.sync_password.clone(),
+        };
+        let sync_url_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(sync.url.as_str()));
+        let sync_username_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(sync.username.as_str()));
+        let sync_password_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(sync.password.as_str()));
+        cx.subscribe(&sync_url_input, |this, input, _event: &InputEvent, cx| {
+            this.sync.url = input.read(cx).value().to_string();
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(
+            &sync_username_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.sync.username = input.read(cx).value().to_string();
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &sync_password_input,
+            |this, input, _event: &InputEvent, cx| {
+                this.sync.password = input.read(cx).value().to_string();
                 cx.notify();
             },
         )
@@ -1704,6 +1821,11 @@ impl PreferencesWindow {
             upload_endpoint_input,
             upload_field_input,
             upload_token_input,
+            saved_sync: sync.clone(),
+            sync,
+            sync_url_input,
+            sync_username_input,
+            sync_password_input,
         }
     }
 
@@ -1729,6 +1851,7 @@ impl PreferencesWindow {
             || self.pdf != self.saved_pdf
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
             || self.image_upload != self.saved_image_upload
+            || self.sync != self.saved_sync
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1779,6 +1902,67 @@ impl PreferencesWindow {
         self.nav = PreferencesNav::Export;
         self.stop_all_hotkey_recordings(cx);
         cx.notify();
+    }
+
+    /// 切换到同步偏好页。
+    fn set_nav_sync(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.nav = PreferencesNav::Sync;
+        self.stop_all_hotkey_recordings(cx);
+        cx.notify();
+    }
+
+    /// 渲染同步配置页：Git 开关 + WebDAV 连接信息。
+    fn render_sync_page(
+        &self,
+        theme: &Theme,
+        i18n: &crate::i18n::I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let git_enabled = self.sync.git_enabled;
+        let toggle = Switch::new(ElementId::Name("preferences-toggle-git".into()))
+            .checked(git_enabled)
+            .color(theme.button_primary)
+            .on_change(move |value: bool, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.sync.git_enabled = value;
+                    cx.notify();
+                });
+            });
+        Self::settings_page(
+            "preferences-page-sync",
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(Self::setting_row(
+                    &i18n.t("pref_sync_git_enabled", &[]),
+                    toggle,
+                    theme,
+                ))
+                .child(Self::setting_row(
+                    &i18n.t("pref_sync_url", &[]),
+                    Input::new(&self.sync_url_input),
+                    theme,
+                ))
+                .child(Self::setting_row(
+                    &i18n.t("pref_sync_username", &[]),
+                    Input::new(&self.sync_username_input),
+                    theme,
+                ))
+                .child(Self::setting_row(
+                    &i18n.t("pref_sync_password", &[]),
+                    Input::new(&self.sync_password_input),
+                    theme,
+                ))
+                .child(
+                    div()
+                        .text_size(px(ThemeTypography::DEFAULT.dialog_body_size))
+                        .text_color(theme.muted_foreground)
+                        .child(i18n.t("pref_sync_hint", &[])),
+                ),
+        )
     }
 
     /// 切换到快捷键偏好页。
@@ -1925,6 +2109,7 @@ impl PreferencesWindow {
             &self.pdf,
             &self.publish_dir,
             &self.image_upload,
+            &self.sync,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1990,6 +2175,8 @@ impl PreferencesWindow {
                 preferences.status_bar.show_mode_switch;
             settings.custom_mirrors = preferences.custom_mirrors.clone();
             settings.use_mirrors = preferences.use_mirrors;
+            settings.git_enabled = preferences.git_enabled;
+            settings.webdav_configured = !preferences.sync_url.trim().is_empty();
         });
         cx.refresh_windows();
         window.activate_window();
@@ -2016,6 +2203,7 @@ impl PreferencesWindow {
         self.saved_pdf = self.pdf.clone();
         self.saved_publish_dir = self.publish_dir.clone();
         self.saved_image_upload = self.image_upload.clone();
+        self.saved_sync = self.sync.clone();
         cx.notify();
     }
 
@@ -3213,6 +3401,14 @@ impl Render for PreferencesWindow {
                         cx,
                     ))
                     .child(self.nav_button(
+                        "preferences-nav-sync",
+                        i18n.t("pref_nav_sync", &[]),
+                        self.nav == PreferencesNav::Sync,
+                        &theme,
+                        Self::set_nav_sync,
+                        cx,
+                    ))
+                    .child(self.nav_button(
                         "preferences-nav-shortcuts",
                         i18n.t("pref_nav_shortcuts", &[]),
                         self.nav == PreferencesNav::Shortcuts,
@@ -3262,6 +3458,9 @@ impl Render for PreferencesWindow {
                         PreferencesNav::Export => self
                             .render_export_page(&theme, &i18n, cx)
                             .into_any_element(),
+                        PreferencesNav::Sync => {
+                            self.render_sync_page(&theme, &i18n, cx).into_any_element()
+                        }
                         PreferencesNav::Shortcuts => self
                             .render_shortcuts_page(&theme, &i18n, cx)
                             .into_any_element(),
@@ -3353,7 +3552,7 @@ mod tests {
         AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
         ImageUploadPreferences, PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery,
         PreferencesRecovery, StartupOpenPreference, StatusBarButton, StatusBarPreferences,
-        content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
+        SyncPreferences, content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
@@ -3669,6 +3868,7 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
+            &SyncPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3753,6 +3953,7 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            git_enabled: true,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),
@@ -3905,6 +4106,7 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            git_enabled: true,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),
@@ -3935,6 +4137,7 @@ mod tests {
             },
             "",
             &ImageUploadPreferences::default(),
+            &SyncPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");
@@ -4004,6 +4207,7 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
+            &SyncPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");
@@ -4027,7 +4231,7 @@ mod tests {
         };
         cx.update(|cx| {
             // 运行时全局快照必须携带自定义按钮，否则状态栏永远拿不到它们。
-            EditorSettings::set_global(cx, true, &status_bar, &[], false);
+            EditorSettings::set_global(cx, true, &status_bar, &[], false, true, false);
             let snapshot = EditorSettings::status_bar_preferences(cx);
             assert_eq!(snapshot.custom_buttons, custom);
         });
