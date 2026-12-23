@@ -99,6 +99,8 @@ actions!(
         ExportEpub,
         ExportDocx,
         PublishToBlog,
+        SyncUpload,
+        SyncDownload,
         ShowAttachments,
         ShowGitPanel,
         ShowVersionHistory,

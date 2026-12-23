@@ -260,6 +260,12 @@ pub(super) struct WorkspaceState {
     selected: Option<WorkspaceSelection>,
     /// 工作区内各文档 Front Matter 的标签及出现次数（随文件树扫描刷新）。
     tags: Vec<(String, usize)>,
+    /// 当前文档的仓库概览（分支 / 状态）；不在 Git 仓库内为 `None`。
+    pub(super) git: Option<super::git_panel::GitRepoStatus>,
+    /// Git 操作进行中（按钮禁用）。
+    pub(super) git_busy: bool,
+    /// 最近一次 Git 操作结果：(是否成功, 文案)。
+    pub(super) git_message: Option<(bool, String)>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
@@ -286,6 +292,17 @@ impl WorkspaceState {
 pub(super) struct WorkspacePanelResizeDrag {
     start_x: f32,
     start_width: f32,
+}
+
+/// 工作区侧栏的 Git 快捷操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceGitOp {
+    /// 拉取远端更新（`git pull --no-edit`）。
+    Pull,
+    /// 推送当前分支（无上游时自动建立）。
+    Push,
+    /// 先拉取再推送。
+    Sync,
 }
 
 impl Editor {
@@ -703,6 +720,61 @@ impl Editor {
     fn sync_workspace_models(&mut self, cx: &mut Context<Self>) {
         self.sync_workspace_file_tree(cx);
         self.sync_workspace_outline(cx);
+        self.refresh_workspace_git_status();
+    }
+
+    /// 刷新工作区 Git 概览（分支 / 当前文件状态）。
+    pub(super) fn refresh_workspace_git_status(&mut self) {
+        self.workspace.git = self
+            .file_path
+            .as_deref()
+            .and_then(super::git_panel::load_repo_status);
+    }
+
+    /// 在工作区执行 Git 操作（拉取 / 推送 / 同步），完成后刷新概览并给出结果。
+    fn run_workspace_git(&mut self, op: WorkspaceGitOp, cx: &mut Context<Self>) {
+        let Some(git) = self.workspace.git.clone() else {
+            return;
+        };
+        if self.workspace.git_busy {
+            return;
+        }
+        self.workspace.git_busy = true;
+        self.workspace.git_message = None;
+        cx.notify();
+        let repo_root = git.repo_root;
+        let branch = git.branch;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match op {
+                        WorkspaceGitOp::Pull => {
+                            super::git_panel::git(&repo_root, &["pull", "--no-edit"]).map(|_| ())
+                        }
+                        WorkspaceGitOp::Push => super::git_panel::push_branch(&repo_root, &branch),
+                        WorkspaceGitOp::Sync => {
+                            super::git_panel::git(&repo_root, &["pull", "--no-edit"])?;
+                            super::git_panel::push_branch(&repo_root, &branch)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.workspace.git_busy = false;
+                editor.workspace.git_message = Some(match result {
+                    Ok(()) => (
+                        true,
+                        cx.global::<crate::i18n::I18nManager>()
+                            .t("workspace_git_done", &[]),
+                    ),
+                    Err(err) => (false, err.to_string()),
+                });
+                editor.refresh_workspace_git_status();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 获取当前文件所在目录作为工作区根目录。
@@ -1458,6 +1530,98 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
+        if let Some(git) = self.workspace.git.clone() {
+            // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
+            let status_label = match super::git_panel::status_kind(&git.status) {
+                "clean" => i18n.t("git_status_clean", &[]),
+                "untracked" => i18n.t("git_status_untracked", &[]),
+                _ => i18n.t("git_status_modified", &[]),
+            };
+            let busy = self.workspace.git_busy;
+            let op_button = |id: &'static str, label: String, op: WorkspaceGitOp| -> AnyElement {
+                div()
+                    .id(id)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .when(busy, |this| {
+                        this.text_color(theme.muted_foreground).bg(theme.muted)
+                    })
+                    .when(!busy, |this| {
+                        this.text_color(theme.foreground)
+                            .bg(theme.muted)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(theme.border))
+                    })
+                    .child(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_workspace_git(op, cx)))
+                    .into_any_element()
+            };
+            let buttons = vec![
+                op_button(
+                    "workspace-git-pull",
+                    i18n.t("workspace_git_pull", &[]),
+                    WorkspaceGitOp::Pull,
+                ),
+                op_button(
+                    "workspace-git-push",
+                    i18n.t("workspace_git_push", &[]),
+                    WorkspaceGitOp::Push,
+                ),
+                op_button(
+                    "workspace-git-sync",
+                    i18n.t("workspace_git_sync", &[]),
+                    WorkspaceGitOp::Sync,
+                ),
+            ];
+            let mut git_row = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .pb(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(format!(
+                                    "⎇ {} · {status_label}",
+                                    git.branch
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .id("workspace-git-open")
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(theme.link)
+                                .cursor_pointer()
+                                .child(i18n.t("workspace_git_panel", &[]))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_git_panel(cx))),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
+            if let Some((ok, message)) = self.workspace.git_message.clone() {
+                git_row = git_row.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if ok { theme.success } else { theme.danger })
+                        .truncate()
+                        .child(SharedString::from(message)),
+                );
+            }
+            panel = panel.child(git_row);
+        }
         if !self.workspace.tags.is_empty() {
             // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
             let chips = self

@@ -304,6 +304,12 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_field: String,
     /// 图床 `Authorization` 头原文（可空）。
     pub(crate) image_upload_token: String,
+    /// WebDAV 同步目录地址（空串表示未配置）。
+    pub(crate) sync_url: String,
+    /// WebDAV 用户名。
+    pub(crate) sync_username: String,
+    /// WebDAV 密码（明文保存在配置文件中）。
+    pub(crate) sync_password: String,
 }
 
 impl Default for AppPreferences {
@@ -333,6 +339,9 @@ impl Default for AppPreferences {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            sync_url: String::new(),
+            sync_username: String::new(),
+            sync_password: String::new(),
         }
     }
 }
@@ -517,6 +526,14 @@ struct PreferencesFile {
     keybindings: BTreeMap<String, Vec<String>>,
     update: UpdatePreferencesFile,
     image_upload: ImageUploadPreferencesFile,
+    sync: SyncPreferencesFile,
+}
+
+#[derive(Serialize)]
+struct SyncPreferencesFile {
+    url: String,
+    username: String,
+    password: String,
 }
 
 #[derive(Serialize)]
@@ -666,6 +683,11 @@ impl From<&AppPreferences> for PreferencesFile {
                 endpoint: value.image_upload_endpoint.clone(),
                 field: value.image_upload_field.clone(),
                 token: value.image_upload_token.clone(),
+            },
+            sync: SyncPreferencesFile {
+                url: value.sync_url.clone(),
+                username: value.sync_username.clone(),
+                password: value.sync_password.clone(),
             },
         }
     }
@@ -1024,6 +1046,17 @@ fn app_preferences_from_toml_value(
         }
     };
     let image_upload_token = image_upload_text("token");
+    let sync_text = |key: &str| {
+        value
+            .get("sync")
+            .and_then(|sync| sync.get(key))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let sync_url = sync_text("url");
+    let sync_username = sync_text("username");
+    let sync_password = sync_text("password");
 
     AppPreferences {
         startup_open,
@@ -1048,6 +1081,9 @@ fn app_preferences_from_toml_value(
         image_upload_endpoint,
         image_upload_field,
         image_upload_token,
+        sync_url,
+        sync_username,
+        sync_password,
     }
 }
 
@@ -3717,6 +3753,9 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            sync_url: String::new(),
+            sync_username: String::new(),
+            sync_password: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3866,6 +3905,9 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            sync_url: String::new(),
+            sync_username: String::new(),
+            sync_password: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");

@@ -57,6 +57,7 @@ mod render;
 mod selection;
 mod source_map;
 mod status_bar;
+mod sync;
 mod table_edit;
 #[cfg(not(target_os = "android"))]
 mod titlebar_menu;

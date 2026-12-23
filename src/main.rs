@@ -98,6 +98,9 @@ mod theme;
 mod toc;
 #[cfg(not(target_family = "wasm"))]
 mod update;
+/// WebDAV 同步：上传 / 下载当前文档。
+#[cfg(not(target_family = "wasm"))]
+mod webdav;
 /// 双向链接 `[[页面名]]` 的共享规范化、匹配与 Web 改写（桌面与 Web 共用）。
 mod wiki_link;
 #[cfg(not(target_family = "wasm"))]

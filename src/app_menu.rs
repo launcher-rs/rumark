@@ -14,8 +14,8 @@ use crate::components::{
     ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
     NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, PublishToBlog,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout,
-    ShowAttachments, ShowGitPanel, ShowVersionHistory, ToggleFocusMode, ToggleTypewriterMode,
-    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
+    ShowAttachments, ShowGitPanel, ShowVersionHistory, SyncDownload, SyncUpload, ToggleFocusMode,
+    ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -1053,6 +1053,10 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| editor.open_attachments(window, cx));
     } else if action.as_any().is::<ShowGitPanel>() {
         with_active_editor(cx, |editor, _window, cx| editor.open_git_panel(cx));
+    } else if action.as_any().is::<SyncUpload>() {
+        with_active_editor(cx, |editor, window, cx| editor.sync_upload(window, cx));
+    } else if action.as_any().is::<SyncDownload>() {
+        with_active_editor(cx, |editor, window, cx| editor.sync_download(window, cx));
     } else if let Some(action) = action.as_any().downcast_ref::<SelectTheme>() {
         match apply_configured_theme(cx, &action.theme_id) {
             Ok(changed) => {
@@ -1313,6 +1317,18 @@ fn build_menus_with_view_state(
                     ),
                     #[cfg(not(target_os = "android"))]
                     MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
+                    #[cfg(not(target_os = "android"))]
+                    MenuItem::submenu(Menu {
+                        disabled: false,
+                        name: i18n_manager.t("menu_sync", &[]).into(),
+                        items: vec![
+                            MenuItem::action(i18n_manager.t("menu_sync_upload", &[]), SyncUpload),
+                            MenuItem::action(
+                                i18n_manager.t("menu_sync_download", &[]),
+                                SyncDownload,
+                            ),
+                        ],
+                    }),
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_export", &[]).into(),
@@ -1401,6 +1417,15 @@ fn build_menus_with_view_state(
                 ),
                 #[cfg(not(target_os = "android"))]
                 MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
+                #[cfg(not(target_os = "android"))]
+                MenuItem::submenu(Menu {
+                    disabled: false,
+                    name: i18n_manager.t("menu_sync", &[]).into(),
+                    items: vec![
+                        MenuItem::action(i18n_manager.t("menu_sync_upload", &[]), SyncUpload),
+                        MenuItem::action(i18n_manager.t("menu_sync_download", &[]), SyncDownload),
+                    ],
+                }),
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_export", &[]).into(),
@@ -1934,6 +1959,12 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ShowGitPanel, cx| {
         dispatch_menu_action(&ShowGitPanel, cx);
+    });
+    cx.on_action(|_: &SyncUpload, cx| {
+        dispatch_menu_action(&SyncUpload, cx);
+    });
+    cx.on_action(|_: &SyncDownload, cx| {
+        dispatch_menu_action(&SyncDownload, cx);
     });
     cx.on_action(|_: &CopyHtml, cx| {
         dispatch_menu_action(&CopyHtml, cx);

@@ -28,8 +28,49 @@ struct GitSnapshot {
     error: Option<String>,
 }
 
+/// 仓库概览（工作区侧栏用）：根目录、分支与当前文件状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitRepoStatus {
+    pub(crate) repo_root: PathBuf,
+    pub(crate) branch: String,
+    pub(crate) status: String,
+}
+
+/// 读取当前文档的仓库概览；不在仓库内返回 `None`。
+pub(crate) fn load_repo_status(file_path: &Path) -> Option<GitRepoStatus> {
+    let dir = file_path.parent()?;
+    let repo_root = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).ok()?.trim());
+    let branch = git(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|branch| branch.trim().to_string())
+        .unwrap_or_default();
+    let relative = file_path
+        .strip_prefix(&repo_root)
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| file_path.to_string_lossy().replace('\\', "/"));
+    let status = git(
+        &repo_root,
+        &["status", "--porcelain", "--", relative.as_str()],
+    )
+    .unwrap_or_default();
+    Some(GitRepoStatus {
+        repo_root,
+        branch,
+        status,
+    })
+}
+
+/// 推送当前分支：没有上游时自动 `push -u origin <branch>`。
+pub(crate) fn push_branch(repo_root: &Path, branch: &str) -> Result<()> {
+    let has_upstream = git(repo_root, &["rev-parse", "--abbrev-ref", "@{u}"]).is_ok();
+    if has_upstream || branch.is_empty() {
+        git(repo_root, &["push"]).map(|_| ())
+    } else {
+        git(repo_root, &["push", "-u", "origin", branch]).map(|_| ())
+    }
+}
+
 /// 运行 git 命令并返回标准输出；失败时带上 stderr。
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -213,15 +254,7 @@ impl GitPanelWindow {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let has_upstream =
-                        git(&repo_root, &["rev-parse", "--abbrev-ref", "@{u}"]).is_ok();
-                    if has_upstream || branch.is_empty() {
-                        git(&repo_root, &["push"]).map(|_| ())
-                    } else {
-                        git(&repo_root, &["push", "-u", "origin", branch.as_str()]).map(|_| ())
-                    }
-                })
+                .spawn(async move { push_branch(&repo_root, &branch) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.busy = false;
