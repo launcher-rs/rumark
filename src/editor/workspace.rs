@@ -266,6 +266,10 @@ pub(super) struct WorkspaceState {
     pub(super) git_busy: bool,
     /// 最近一次 Git 操作结果：(是否成功, 文案)。
     pub(super) git_message: Option<(bool, String)>,
+    /// 是否配置了 WebDAV 同步（决定侧栏是否显示同步入口）。
+    pub(super) webdav_configured: bool,
+    /// Git 与 WebDAV 同时可用时，侧栏同步区当前选中的页签。
+    pub(super) sync_tab: SyncTab,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
@@ -292,6 +296,14 @@ impl WorkspaceState {
 pub(super) struct WorkspacePanelResizeDrag {
     start_x: f32,
     start_width: f32,
+}
+
+/// 侧栏同步区页签：两种同步方式都可用时切换显示。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SyncTab {
+    #[default]
+    Git,
+    WebDav,
 }
 
 /// 工作区侧栏的 Git 快捷操作。
@@ -723,12 +735,14 @@ impl Editor {
         self.refresh_workspace_git_status();
     }
 
-    /// 刷新工作区 Git 概览（分支 / 当前文件状态）。
+    /// 刷新工作区 Git 概览（分支 / 当前文件状态）与 WebDAV 可用性。
     pub(super) fn refresh_workspace_git_status(&mut self) {
         self.workspace.git = self
             .file_path
             .as_deref()
             .and_then(super::git_panel::load_repo_status);
+        self.workspace.webdav_configured =
+            crate::webdav::WebDavConfig::from_preferences().is_configured();
     }
 
     /// 在工作区执行 Git 操作（拉取 / 推送 / 同步），完成后刷新概览并给出结果。
@@ -1530,97 +1544,251 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
-        if let Some(git) = self.workspace.git.clone() {
-            // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
-            let status_label = match super::git_panel::status_kind(&git.status) {
-                "clean" => i18n.t("git_status_clean", &[]),
-                "untracked" => i18n.t("git_status_untracked", &[]),
-                _ => i18n.t("git_status_modified", &[]),
+        let has_git = self.workspace.git.is_some();
+        let has_webdav = self.workspace.webdav_configured;
+        if has_git || has_webdav {
+            // 两种同步方式都可用时给出页签切换；只有一种就直接显示。
+            let active = if has_git && has_webdav {
+                self.workspace.sync_tab
+            } else if has_git {
+                SyncTab::Git
+            } else {
+                SyncTab::WebDav
             };
-            let busy = self.workspace.git_busy;
-            let op_button = |id: &'static str, label: String, op: WorkspaceGitOp| -> AnyElement {
-                div()
-                    .id(id)
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .text_size(px(11.0))
-                    .when(busy, |this| {
-                        this.text_color(theme.muted_foreground).bg(theme.muted)
-                    })
-                    .when(!busy, |this| {
-                        this.text_color(theme.foreground)
-                            .bg(theme.muted)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(theme.border))
-                    })
-                    .child(SharedString::from(label))
-                    .on_click(cx.listener(move |this, _, _, cx| this.run_workspace_git(op, cx)))
-                    .into_any_element()
-            };
-            let buttons = vec![
-                op_button(
-                    "workspace-git-pull",
-                    i18n.t("workspace_git_pull", &[]),
-                    WorkspaceGitOp::Pull,
-                ),
-                op_button(
-                    "workspace-git-push",
-                    i18n.t("workspace_git_push", &[]),
-                    WorkspaceGitOp::Push,
-                ),
-                op_button(
-                    "workspace-git-sync",
-                    i18n.t("workspace_git_sync", &[]),
-                    WorkspaceGitOp::Sync,
-                ),
-            ];
-            let mut git_row = div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .pb(px(6.0))
-                .child(
+            if has_git && has_webdav {
+                let tab_chip = |id: &'static str,
+                                label: &'static str,
+                                selected: bool,
+                                target: SyncTab|
+                 -> AnyElement {
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(SharedString::from(format!(
-                                    "⎇ {} · {status_label}",
-                                    git.branch
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .id("workspace-git-open")
-                                .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(theme.link)
-                                .cursor_pointer()
-                                .child(i18n.t("workspace_git_panel", &[]))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_git_panel(cx))),
-                        ),
-                )
-                .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
-            if let Some((ok, message)) = self.workspace.git_message.clone() {
-                git_row = git_row.child(
-                    div()
+                        .id(id)
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
                         .text_size(px(11.0))
-                        .text_color(if ok { theme.success } else { theme.danger })
-                        .truncate()
-                        .child(SharedString::from(message)),
+                        .cursor_pointer()
+                        .when(selected, |this| {
+                            this.bg(theme.accent).text_color(theme.accent_foreground)
+                        })
+                        .when(!selected, |this| {
+                            this.bg(theme.muted).text_color(theme.foreground)
+                        })
+                        .child(SharedString::from(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.sync_tab = target;
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                };
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .gap(px(4.0))
+                        .pb(px(6.0))
+                        .child(tab_chip(
+                            "workspace-sync-tab-git",
+                            "Git",
+                            active == SyncTab::Git,
+                            SyncTab::Git,
+                        ))
+                        .child(tab_chip(
+                            "workspace-sync-tab-webdav",
+                            "WebDAV",
+                            active == SyncTab::WebDav,
+                            SyncTab::WebDav,
+                        )),
                 );
             }
-            panel = panel.child(git_row);
+            match active {
+                SyncTab::Git => {
+                    if let Some(git) = self.workspace.git.clone() {
+                        // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
+                        let status_label = match super::git_panel::status_kind(&git.status) {
+                            "clean" => i18n.t("git_status_clean", &[]),
+                            "untracked" => i18n.t("git_status_untracked", &[]),
+                            _ => i18n.t("git_status_modified", &[]),
+                        };
+                        let busy = self.workspace.git_busy;
+                        let op_button =
+                            |id: &'static str, label: String, op: WorkspaceGitOp| -> AnyElement {
+                                div()
+                                    .id(id)
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.0))
+                                    .when(busy, |this| {
+                                        this.text_color(theme.muted_foreground).bg(theme.muted)
+                                    })
+                                    .when(!busy, |this| {
+                                        this.text_color(theme.foreground)
+                                            .bg(theme.muted)
+                                            .cursor_pointer()
+                                            .hover(|this| this.bg(theme.border))
+                                    })
+                                    .child(SharedString::from(label))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_workspace_git(op, cx)
+                                    }))
+                                    .into_any_element()
+                            };
+                        let buttons = vec![
+                            op_button(
+                                "workspace-git-pull",
+                                i18n.t("workspace_git_pull", &[]),
+                                WorkspaceGitOp::Pull,
+                            ),
+                            op_button(
+                                "workspace-git-push",
+                                i18n.t("workspace_git_push", &[]),
+                                WorkspaceGitOp::Push,
+                            ),
+                            op_button(
+                                "workspace-git-sync",
+                                i18n.t("workspace_git_sync", &[]),
+                                WorkspaceGitOp::Sync,
+                            ),
+                        ];
+                        let mut git_row = div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .pb(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(SharedString::from(format!(
+                                                "⎇ {} · {status_label}",
+                                                git.branch
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("workspace-git-open")
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.link)
+                                            .cursor_pointer()
+                                            .child(i18n.t("workspace_git_panel", &[]))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_git_panel(cx)
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
+                        if let Some((ok, message)) = self.workspace.git_message.clone() {
+                            git_row = git_row.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if ok { theme.success } else { theme.danger })
+                                    .truncate()
+                                    .child(SharedString::from(message)),
+                            );
+                        }
+                        panel = panel.child(git_row);
+                    }
+                }
+                SyncTab::WebDav => {
+                    let sync_button =
+                        |id: &'static str, label: String, upload: bool| -> AnyElement {
+                            div()
+                                .id(id)
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .bg(theme.muted)
+                                .text_color(theme.foreground)
+                                .cursor_pointer()
+                                .hover(|this| this.bg(theme.border))
+                                .child(SharedString::from(label))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if upload {
+                                        this.sync_upload(window, cx);
+                                    } else {
+                                        this.sync_download(window, cx);
+                                    }
+                                }))
+                                .into_any_element()
+                        };
+                    panel = panel.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .pb(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(i18n.t("workspace_webdav", &[])),
+                            )
+                            .child(sync_button(
+                                "workspace-webdav-upload",
+                                i18n.t("workspace_sync_upload", &[]),
+                                true,
+                            ))
+                            .child(sync_button(
+                                "workspace-webdav-download",
+                                i18n.t("workspace_sync_download", &[]),
+                                false,
+                            )),
+                    );
+                }
+            }
+        }
+        // 工具入口：版本历史与附件管理（从文件菜单移入工作区）。
+        if self.file_path.is_some() {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .id("workspace-tool-history")
+                            .text_size(px(11.0))
+                            .text_color(theme.link)
+                            .cursor_pointer()
+                            .child(i18n.t("menu_file_version_history", &[]))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_version_history(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-tool-attachments")
+                            .text_size(px(11.0))
+                            .text_color(theme.link)
+                            .cursor_pointer()
+                            .child(i18n.t("menu_file_attachments", &[]))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_attachments(window, cx)
+                                }),
+                            ),
+                    ),
+            );
         }
         if !self.workspace.tags.is_empty() {
             // 标签行：点击即按标签内容搜索，与侧栏搜索联动。

@@ -1306,29 +1306,6 @@ fn build_menus_with_view_state(
                     MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                     MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
                     #[cfg(not(target_os = "android"))]
-                    MenuItem::action(
-                        i18n_manager.t("menu_file_version_history", &[]),
-                        ShowVersionHistory,
-                    ),
-                    #[cfg(not(target_os = "android"))]
-                    MenuItem::action(
-                        i18n_manager.t("menu_file_attachments", &[]),
-                        ShowAttachments,
-                    ),
-                    #[cfg(not(target_os = "android"))]
-                    MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
-                    #[cfg(not(target_os = "android"))]
-                    MenuItem::submenu(Menu {
-                        disabled: false,
-                        name: i18n_manager.t("menu_sync", &[]).into(),
-                        items: vec![
-                            MenuItem::action(i18n_manager.t("menu_sync_upload", &[]), SyncUpload),
-                            MenuItem::action(
-                                i18n_manager.t("menu_sync_download", &[]),
-                                SyncDownload,
-                            ),
-                        ],
-                    }),
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_export", &[]).into(),
@@ -1406,26 +1383,6 @@ fn build_menus_with_view_state(
                 MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                 MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
                 #[cfg(not(target_os = "android"))]
-                MenuItem::action(
-                    i18n_manager.t("menu_file_version_history", &[]),
-                    ShowVersionHistory,
-                ),
-                #[cfg(not(target_os = "android"))]
-                MenuItem::action(
-                    i18n_manager.t("menu_file_attachments", &[]),
-                    ShowAttachments,
-                ),
-                #[cfg(not(target_os = "android"))]
-                MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
-                #[cfg(not(target_os = "android"))]
-                MenuItem::submenu(Menu {
-                    disabled: false,
-                    name: i18n_manager.t("menu_sync", &[]).into(),
-                    items: vec![
-                        MenuItem::action(i18n_manager.t("menu_sync_upload", &[]), SyncUpload),
-                        MenuItem::action(i18n_manager.t("menu_sync_download", &[]), SyncDownload),
-                    ],
-                }),
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_export", &[]).into(),
