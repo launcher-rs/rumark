@@ -87,6 +87,8 @@
   "version_history_restore": "恢复此版本",
   "version_history_copy": "复制内容",
   "version_history_delete": "删除快照",
+  "version_history_delete_document": "删除此文件全部快照",
+  "version_history_delete_all": "清空全部快照",
   "version_history_close": "关闭",
   "version_age_just_now": "刚刚",
   "version_age_minutes": "{count} 分钟前",

@@ -87,6 +87,8 @@
   "version_history_restore": "Restore This Version",
   "version_history_copy": "Copy Content",
   "version_history_delete": "Delete Snapshot",
+  "version_history_delete_document": "Delete All Snapshots for This File",
+  "version_history_delete_all": "Clear All Snapshots",
   "version_history_close": "Close",
   "version_age_just_now": "Just now",
   "version_age_minutes": "{count} min ago",

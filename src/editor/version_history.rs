@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rgpui::components::Select;
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::title_bar::TitleBar;
 use rgpui::*;
@@ -122,6 +123,71 @@ pub(crate) fn list_snapshots(dirs: &RumarkConfigDirs, document: &Path) -> Vec<Sn
 /// 读取快照内容。
 pub(crate) fn read_snapshot(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// 工作区里留有快照的文档。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotDocument {
+    pub(crate) path: PathBuf,
+    pub(crate) count: usize,
+    /// 最新一份快照的时间（Unix 毫秒）。
+    pub(crate) latest_millis: u64,
+}
+
+/// 扫描工作区，列出所有留有快照的 Markdown 文档（按最新快照时间倒序）。
+///
+/// 快照目录以路径哈希命名，只能由现存文件反查；已删除文件的快照
+/// 不在列表里，需要「清空全部快照」清理。
+pub(crate) fn workspace_snapshot_documents(
+    dirs: &RumarkConfigDirs,
+    root: &Path,
+) -> Vec<SnapshotDocument> {
+    let mut documents: Vec<SnapshotDocument> = Vec::new();
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .build();
+    for entry in walker.flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let snapshots = list_snapshots(dirs, path);
+        if let Some(latest) = snapshots.first() {
+            documents.push(SnapshotDocument {
+                path: path.to_path_buf(),
+                count: snapshots.len(),
+                latest_millis: latest.millis,
+            });
+        }
+    }
+    documents.sort_by_key(|document| std::cmp::Reverse(document.latest_millis));
+    documents
+}
+
+/// 删除某个文档的全部快照（例如文件含有敏感内容）。
+pub(crate) fn delete_document_snapshots(
+    dirs: &RumarkConfigDirs,
+    document: &Path,
+) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(document_dir(dirs, document)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// 清空所有快照（包括已删除文件遗留的快照）。
+pub(crate) fn delete_all_snapshots(dirs: &RumarkConfigDirs) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dirs.snapshots_dir()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// 为文档记录一份保存点快照：内容与最新快照相同则不重复记录，超出上限的旧快照会被清理。
@@ -243,6 +309,10 @@ pub(crate) struct VersionHistoryWindow {
     now_millis: u64,
     focus_handle: FocusHandle,
     error: Option<String>,
+    /// 工作区内有快照的文档（切换查看用，含当前文档）。
+    documents: Vec<SnapshotDocument>,
+    /// 编辑器当前打开的文档：只有它允许「恢复此版本」。
+    editor_document: Option<PathBuf>,
 }
 
 impl VersionHistoryWindow {
@@ -250,15 +320,38 @@ impl VersionHistoryWindow {
         editor: WeakEntity<Editor>,
         document_path: PathBuf,
         current_text: String,
+        workspace_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshots = RumarkConfigDirs::from_system()
             .map(|dirs| list_snapshots(&dirs, &document_path))
             .unwrap_or_default();
         let selected = (!snapshots.is_empty()).then_some(0);
+        let mut documents = workspace_root
+            .as_deref()
+            .and_then(|root| {
+                RumarkConfigDirs::from_system()
+                    .ok()
+                    .map(|dirs| workspace_snapshot_documents(&dirs, root))
+            })
+            .unwrap_or_default();
+        // 当前文档始终在列表里（即使还没有快照）。
+        if !documents
+            .iter()
+            .any(|document| document.path == document_path)
+        {
+            documents.insert(
+                0,
+                SnapshotDocument {
+                    path: document_path.clone(),
+                    count: snapshots.len(),
+                    latest_millis: snapshots.first().map(|entry| entry.millis).unwrap_or(0),
+                },
+            );
+        }
         let mut window = Self {
             editor,
-            document_path,
+            document_path: document_path.clone(),
             current_text,
             snapshots,
             selected,
@@ -266,9 +359,68 @@ impl VersionHistoryWindow {
             now_millis: now_millis(),
             focus_handle: cx.focus_handle(),
             error: None,
+            documents,
+            editor_document: Some(document_path),
         };
         window.refresh_diff();
         window
+    }
+
+    /// 重新加载当前文档的快照并刷新差异。
+    fn reload_snapshots(&mut self) {
+        self.snapshots = RumarkConfigDirs::from_system()
+            .map(|dirs| list_snapshots(&dirs, &self.document_path))
+            .unwrap_or_default();
+        self.selected = (!self.snapshots.is_empty()).then_some(0);
+        self.refresh_diff();
+    }
+
+    /// 切换查看另一个文档的历史。
+    fn select_document(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(document) = self.documents.get(index) else {
+            return;
+        };
+        let path = document.path.clone();
+        self.document_path = path.clone();
+        self.current_text = if self.editor_document.as_deref() == Some(path.as_path()) {
+            self.editor
+                .read_with(cx, |editor, cx| editor.serialized_document_text(cx))
+                .unwrap_or_default()
+        } else {
+            std::fs::read_to_string(&path).unwrap_or_default()
+        };
+        self.reload_snapshots();
+        cx.notify();
+    }
+
+    /// 删除当前文档的全部快照。
+    fn delete_document_history(&mut self, cx: &mut Context<Self>) {
+        if let Ok(dirs) = RumarkConfigDirs::from_system() {
+            let _ = delete_document_snapshots(&dirs, &self.document_path);
+        }
+        if let Some(document) = self
+            .documents
+            .iter_mut()
+            .find(|document| document.path == self.document_path)
+        {
+            document.count = 0;
+            document.latest_millis = 0;
+        }
+        self.reload_snapshots();
+        cx.notify();
+    }
+
+    /// 清空所有快照（包括已删除文件遗留的备份）。
+    fn delete_all_history(&mut self, cx: &mut Context<Self>) {
+        if let Ok(dirs) = RumarkConfigDirs::from_system() {
+            let _ = delete_all_snapshots(&dirs);
+        }
+        for document in &mut self.documents {
+            document.count = 0;
+            document.latest_millis = 0;
+        }
+        self.reload_snapshots();
+        cx.notify();
     }
 
     /// 按选中项重算与当前正文的差异。
@@ -317,7 +469,12 @@ impl VersionHistoryWindow {
     }
 
     /// 把选中快照恢复进编辑器（标记为未保存，用户确认后自行保存）。
+    ///
+    /// 只有当前编辑器打开的文档允许恢复；浏览其他文档时按钮禁用。
     fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_document.as_deref() != Some(self.document_path.as_path()) {
+            return;
+        }
         let text = self
             .selected
             .and_then(|index| self.snapshots.get(index))
@@ -442,7 +599,35 @@ impl Render for VersionHistoryWindow {
             })
             .collect();
 
-        let can_restore = self.selected.is_some();
+        // 文档切换下拉：工作区内所有留有快照的文档（含当前文档）。
+        let document_labels: Vec<SharedString> = self
+            .documents
+            .iter()
+            .map(|document| {
+                let name = document
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| document.path.display().to_string());
+                SharedString::from(format!("{name} · {}", document.count))
+            })
+            .collect();
+        let selected_document = self
+            .documents
+            .iter()
+            .position(|document| document.path == self.document_path);
+        let entity = cx.entity();
+        let document_select = Select::new(document_labels)
+            .id("version-document-select")
+            .selected(selected_document)
+            .w_full()
+            .on_change(move |index, _, _, cx| {
+                entity.update(cx, |this, cx| this.select_document(index, cx));
+            });
+
+        // 只有当前编辑器打开的文档才能恢复到编辑器。
+        let can_restore = self.selected.is_some()
+            && self.editor_document.as_deref() == Some(self.document_path.as_path());
         let content = div()
             .w_full()
             .flex_1()
@@ -470,6 +655,7 @@ impl Render for VersionHistoryWindow {
                             .truncate()
                             .child(SharedString::from(file_name)),
                     )
+                    .child(document_select)
                     .child(
                         div()
                             .flex_1()
@@ -515,6 +701,32 @@ impl Render for VersionHistoryWindow {
                                 .child(SharedString::from(error)),
                         )
                     })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("version-history-delete-document")
+                                    .label(i18n.t("version_history_delete_document", &[]))
+                                    .secondary()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_document_history(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("version-history-delete-all")
+                                    .label(i18n.t("version_history_delete_all", &[]))
+                                    .secondary()
+                                    .compact()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.delete_all_history(cx)),
+                                    ),
+                            ),
+                    )
                     .child(
                         div()
                             .w_full()
@@ -587,11 +799,19 @@ impl Editor {
             return;
         };
         let current = self.serialized_document_text(cx);
+        // 工作区根（有则用）作为扫描范围，列出所有留有快照的文档。
+        let workspace_root = self
+            .wiki_link_roots()
+            .into_iter()
+            .next()
+            .or_else(|| path.parent().map(Path::to_path_buf));
         let editor = cx.entity().downgrade();
         let bounds = Bounds::centered(None, size(px(860.0), px(560.0)), cx);
         let handle = cx.open_window(
             crate::app_menu::rumark_window_options(bounds),
-            move |_, cx| cx.new(|cx| VersionHistoryWindow::new(editor, path, current, cx)),
+            move |_, cx| {
+                cx.new(|cx| VersionHistoryWindow::new(editor, path, current, workspace_root, cx))
+            },
         );
         if let Ok(handle) = handle {
             handle
@@ -604,8 +824,8 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffLineKind, SnapshotAge, document_key, line_diff, list_snapshots, save_snapshot,
-        snapshot_age,
+        DiffLineKind, SnapshotAge, delete_all_snapshots, delete_document_snapshots, document_key,
+        line_diff, list_snapshots, save_snapshot, snapshot_age, workspace_snapshot_documents,
     };
     use crate::config::RumarkConfigDirs;
     use std::path::Path;
@@ -650,6 +870,40 @@ mod tests {
         assert_eq!(diff[1].text, "b");
         assert_eq!(diff[2].text, "x");
         assert_eq!(line_diff("", "a\n").len(), 1);
+    }
+
+    #[test]
+    fn workspace_snapshot_listing_and_cleanup() {
+        let root = std::env::temp_dir().join(format!("rumark-snap-list-{}", uuid::Uuid::new_v4()));
+        let dirs = RumarkConfigDirs::from_root(root.join("config"));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let first = root.join("first.md");
+        let second = root.join("second.md");
+        std::fs::write(&first, "# 一\n").expect("write first");
+        std::fs::write(&second, "# 二\n").expect("write second");
+        std::fs::write(root.join("no-history.md"), "# 无\n").expect("write third");
+
+        save_snapshot(&dirs, &first, "第一版").expect("快照一");
+        save_snapshot(&dirs, &first, "第二版").expect("快照二");
+        save_snapshot(&dirs, &second, "另一篇").expect("快照三");
+
+        let documents = workspace_snapshot_documents(&dirs, &root);
+        assert_eq!(documents.len(), 2, "{documents:?}");
+        let first_entry = documents
+            .iter()
+            .find(|document| document.path == first)
+            .expect("first listed");
+        assert_eq!(first_entry.count, 2);
+
+        delete_document_snapshots(&dirs, &first).expect("删除单文档快照");
+        assert!(list_snapshots(&dirs, &first).is_empty());
+        assert_eq!(workspace_snapshot_documents(&dirs, &root).len(), 1);
+
+        delete_all_snapshots(&dirs).expect("清空全部快照");
+        assert!(workspace_snapshot_documents(&dirs, &root).is_empty());
+        // 已删除文件遗留的快照同样被清掉。
+        assert!(!dirs.snapshots_dir().exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
