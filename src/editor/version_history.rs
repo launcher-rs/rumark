@@ -313,6 +313,17 @@ pub(crate) struct VersionHistoryWindow {
     documents: Vec<SnapshotDocument>,
     /// 编辑器当前打开的文档：只有它允许「恢复此版本」。
     editor_document: Option<PathBuf>,
+    /// 等待二次确认的删除操作。
+    confirm_delete: Option<ConfirmDelete>,
+}
+
+/// 需要二次确认的删除范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmDelete {
+    /// 当前文档的全部快照。
+    Document,
+    /// 所有快照（含已删除文件遗留的）。
+    All,
 }
 
 impl VersionHistoryWindow {
@@ -361,6 +372,7 @@ impl VersionHistoryWindow {
             error: None,
             documents,
             editor_document: Some(document_path),
+            confirm_delete: None,
         };
         window.refresh_diff();
         window
@@ -390,6 +402,39 @@ impl VersionHistoryWindow {
             std::fs::read_to_string(&path).unwrap_or_default()
         };
         self.reload_snapshots();
+        cx.notify();
+    }
+
+    /// 在系统中打开快照目录（不存在时先创建），便于手动处理遗留备份。
+    fn open_snapshot_folder(&mut self, cx: &mut Context<Self>) {
+        let Ok(dirs) = RumarkConfigDirs::from_system() else {
+            return;
+        };
+        let folder = dirs.snapshots_dir();
+        let _ = std::fs::create_dir_all(&folder);
+        open_directory(&folder);
+        cx.notify();
+    }
+
+    /// 请求删除前的二次确认。
+    fn request_delete(&mut self, scope: ConfirmDelete, cx: &mut Context<Self>) {
+        self.confirm_delete = Some(scope);
+        cx.notify();
+    }
+
+    /// 执行已确认的删除。
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        match self.confirm_delete.take() {
+            Some(ConfirmDelete::Document) => self.delete_document_history(cx),
+            Some(ConfirmDelete::All) => self.delete_all_history(cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// 取消删除。
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
         cx.notify();
     }
 
@@ -709,12 +754,21 @@ impl Render for VersionHistoryWindow {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(
+                                Button::new("version-history-open-folder")
+                                    .label(i18n.t("version_history_open_folder", &[]))
+                                    .secondary()
+                                    .compact()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_snapshot_folder(cx)),
+                                    ),
+                            )
+                            .child(
                                 Button::new("version-history-delete-document")
                                     .label(i18n.t("version_history_delete_document", &[]))
                                     .secondary()
                                     .compact()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.delete_document_history(cx)
+                                        this.request_delete(ConfirmDelete::Document, cx)
                                     })),
                             )
                             .child(
@@ -722,9 +776,9 @@ impl Render for VersionHistoryWindow {
                                     .label(i18n.t("version_history_delete_all", &[]))
                                     .secondary()
                                     .compact()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.delete_all_history(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_delete(ConfirmDelete::All, cx)
+                                    })),
                             ),
                     )
                     .child(
@@ -770,6 +824,78 @@ impl Render for VersionHistoryWindow {
                     ),
             );
 
+        // 二次确认：删除快照不可恢复，必须显式确认。
+        let confirm_overlay: Option<AnyElement> = self.confirm_delete.map(|scope| {
+            let (title, detail) = match scope {
+                ConfirmDelete::Document => (
+                    i18n.t("version_history_delete_document", &[]),
+                    i18n.t("version_history_delete_document_detail", &[]),
+                ),
+                ConfirmDelete::All => (
+                    i18n.t("version_history_delete_all", &[]),
+                    i18n.t("version_history_delete_all_detail", &[]),
+                ),
+            };
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.overlay)
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .p(px(d.dialog_padding))
+                        .rounded(px(d.dialog_radius))
+                        .bg(theme.background)
+                        .border(px(d.dialog_border_width))
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(d.dialog_gap))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(rgpui::FontWeight::SEMIBOLD)
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(detail)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(d.dialog_button_gap))
+                                .child(
+                                    Button::new("version-confirm-cancel")
+                                        .label(i18n.t("pref_cancel", &[]))
+                                        .secondary()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.cancel_delete(cx)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("version-confirm-delete")
+                                        .label(i18n.t("version_history_confirm_delete", &[]))
+                                        .primary()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.confirm_delete(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        });
+
         div()
             .size_full()
             .relative()
@@ -789,6 +915,7 @@ impl Render for VersionHistoryWindow {
                 ),
             )
             .child(content)
+            .children(confirm_overlay)
     }
 }
 
@@ -818,6 +945,26 @@ impl Editor {
                 .update(cx, |_, window, _| window.activate_window())
                 .ok();
         }
+    }
+}
+
+/// 在系统文件管理器中打开目录（失败静默）。
+fn open_directory(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
     }
 }
 
