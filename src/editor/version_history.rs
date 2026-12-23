@@ -359,8 +359,6 @@ pub(crate) struct VersionHistoryWindow {
     editor_document: Option<PathBuf>,
     /// 等待二次确认的删除操作。
     confirm_delete: Option<ConfirmDelete>,
-    /// 差异视图中被勾选的行（可单独复制，不必恢复整个快照）。
-    selected_lines: std::collections::BTreeSet<usize>,
     /// 快照原文（只读多行输入框：可自由选择与复制）。
     content_input: Entity<InputState>,
     /// 内容框已同步到的快照下标（渲染时按需刷新）。
@@ -427,6 +425,7 @@ impl VersionHistoryWindow {
                 },
             );
         }
+        let focus_input = content_input.clone();
         let mut panel = Self {
             editor,
             document_path: document_path.clone(),
@@ -440,12 +439,13 @@ impl VersionHistoryWindow {
             documents,
             editor_document: Some(document_path),
             confirm_delete: None,
-            selected_lines: std::collections::BTreeSet::new(),
             content_input,
             content_synced: None,
-            view_mode: HistoryViewMode::Diff,
+            view_mode: HistoryViewMode::Content,
         };
         panel.refresh_diff();
+        // 内容视图默认打开：直接聚焦只读输入框，方便立即选择复制。
+        focus_input.update(cx, |state, cx| state.focus(window, cx));
         panel
     }
 
@@ -541,7 +541,6 @@ impl VersionHistoryWindow {
 
     /// 按选中项重算与当前正文的差异（行选择随之清空，内容框待下次渲染刷新）。
     fn refresh_diff(&mut self) {
-        self.selected_lines.clear();
         self.content_synced = None;
         self.diff = match self.selected.and_then(|index| self.snapshots.get(index)) {
             Some(entry) => read_snapshot(&entry.path)
@@ -556,28 +555,6 @@ impl VersionHistoryWindow {
             self.selected = Some(index);
             self.refresh_diff();
             cx.notify();
-        }
-    }
-
-    /// 切换差异行选中状态。
-    fn toggle_line(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.selected_lines.remove(&index) {
-            self.selected_lines.insert(index);
-        }
-        cx.notify();
-    }
-
-    /// 复制勾选的差异行（纯文本，不带 +/- 前缀）。
-    fn copy_selected_lines(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .selected_lines
-            .iter()
-            .filter_map(|index| self.diff.get(*index))
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -738,7 +715,6 @@ impl Render for VersionHistoryWindow {
                     DiffLineKind::Added => ("+", theme.success, Some(theme.success.opacity(0.12))),
                     DiffLineKind::Removed => ("-", theme.danger, Some(theme.danger.opacity(0.12))),
                 };
-                let selected = self.selected_lines.contains(&index);
                 let mut row = div()
                     .id(("version-diff", index))
                     .w_full()
@@ -746,14 +722,8 @@ impl Render for VersionHistoryWindow {
                     .text_size(px(12.0))
                     .font_family("Consolas")
                     .text_color(color)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(theme.muted))
-                    .child(SharedString::from(format!("{prefix}{}", line.text)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_line(index, cx)));
-                if selected {
-                    // 勾选行用选区色覆盖，便于挑出要复制的片段。
-                    row = row.bg(theme.selection);
-                } else if let Some(background) = background {
+                    .child(SharedString::from(format!("{prefix}{}", line.text)));
+                if let Some(background) = background {
                     row = row.bg(background);
                 }
                 row.into_any_element()
@@ -964,15 +934,6 @@ impl Render for VersionHistoryWindow {
                                     .secondary()
                                     .on_click(
                                         cx.listener(|_, _, window, _| window.remove_window()),
-                                    ),
-                            )
-                            .child(
-                                Button::new("version-history-copy-lines")
-                                    .label(i18n.t("version_history_copy_lines", &[]))
-                                    .secondary()
-                                    .disabled(self.selected_lines.is_empty())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.copy_selected_lines(cx)),
                                     ),
                             )
                             .child(

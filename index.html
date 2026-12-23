@@ -727,6 +727,34 @@
         background: var(--border);
       }
 
+      /* 右键菜单分组：默认收起，点击标题展开，缩短菜单长度。 */
+      .menu-group-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+      }
+
+      .menu-group-toggle::after {
+        content: "▸";
+        color: var(--muted);
+        font-size: 10px;
+      }
+
+      .menu-group-toggle[data-expanded="true"]::after {
+        content: "▾";
+      }
+
+      .menu-group-items {
+        display: flex;
+        flex-direction: column;
+        padding-left: 10px;
+      }
+
+      .menu-group-items[hidden] {
+        display: none;
+      }
+
       .tab.dirty .tab-label::after {
         content: " ●";
         color: var(--accent);

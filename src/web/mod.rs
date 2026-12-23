@@ -929,6 +929,25 @@ impl WebApp {
                 let Some(el) = event_element(&node) else {
                     return;
                 };
+                // 分组标题：展开 / 收起该组，不触发具体动作。
+                if let Some(toggle) = el.closest(".menu-group-toggle").ok().flatten() {
+                    let group = attr(&toggle, "data-group");
+                    let menu = app.borrow();
+                    let Ok(Some(items)) = menu
+                        .context_menu
+                        .query_selector(&format!(".menu-group-items[data-group='{group}']"))
+                    else {
+                        return;
+                    };
+                    if items.has_attribute("hidden") {
+                        items.remove_attribute("hidden").ok();
+                        toggle.set_attribute("data-expanded", "true").ok();
+                    } else {
+                        items.set_attribute("hidden", "").ok();
+                        toggle.remove_attribute("data-expanded").ok();
+                    }
+                    return;
+                }
                 let Some(item) = el.closest("[data-context]").ok().flatten() else {
                     return;
                 };
@@ -4004,6 +4023,25 @@ impl WebApp {
                 }
             }
         }
+        // 每次打开都先收起分组，保持菜单简短。
+        if let Ok(nodes) = self.context_menu.query_selector_all(".menu-group-items") {
+            for index in 0..nodes.length() {
+                if let Some(node) = nodes.get(index)
+                    && let Ok(el) = node.dyn_into::<HtmlElement>()
+                {
+                    el.set_hidden(true);
+                }
+            }
+        }
+        if let Ok(nodes) = self.context_menu.query_selector_all(".menu-group-toggle") {
+            for index in 0..nodes.length() {
+                if let Some(node) = nodes.get(index)
+                    && let Ok(el) = node.dyn_into::<HtmlElement>()
+                {
+                    el.remove_attribute("data-expanded").ok();
+                }
+            }
+        }
         self.context_menu.remove_attribute("hidden").ok();
         let width = self.context_menu.offset_width();
         let height = self.context_menu.offset_height();
@@ -4367,37 +4405,43 @@ const SHELL: &str = r#"
     <button data-context="copy" data-scope="text" data-i18n="web_ctx_copy"></button>
     <button data-context="paste" data-scope="text" data-i18n="web_ctx_paste"></button>
     <button data-context="select-all" data-scope="text" data-i18n="web_ctx_select_all"></button>
-    <div class="menu-sep" data-scope="live"></div>
-    <button data-context="bold" data-scope="live" data-i18n="web_ctx_bold"></button>
-    <button data-context="italic" data-scope="live" data-i18n="web_ctx_italic"></button>
-    <button data-context="code" data-scope="live" data-i18n="web_ctx_code"></button>
-    <button data-context="link" data-scope="live" data-i18n="web_ctx_link"></button>
-    <button data-context="heading" data-scope="live" data-i18n="web_ctx_heading"></button>
-    <button data-context="quote" data-scope="live" data-i18n="web_ctx_quote"></button>
-    <button data-context="list" data-scope="live" data-i18n="web_ctx_list"></button>
-    <button data-context="task" data-scope="live" data-i18n="web_ctx_task"></button>
-    <button data-context="rule" data-scope="live" data-i18n="web_ctx_rule"></button>
-    <button data-context="table" data-scope="live" data-i18n="web_ctx_table"></button>
-    <div class="menu-sep" data-scope="table"></div>
-    <button data-context="row-above" data-scope="table" data-i18n="web_ctx_row_above"></button>
-    <button data-context="row-below" data-scope="table" data-i18n="web_ctx_row_below"></button>
-    <button data-context="col-left" data-scope="table" data-i18n="web_ctx_col_left"></button>
-    <button data-context="col-right" data-scope="table" data-i18n="web_ctx_col_right"></button>
-    <div class="menu-sep" data-scope="table"></div>
-    <button data-context="align-left" data-scope="table" data-i18n="web_ctx_align_left"></button>
-    <button data-context="align-center" data-scope="table" data-i18n="web_ctx_align_center"></button>
-    <button data-context="align-right" data-scope="table" data-i18n="web_ctx_align_right"></button>
-    <div class="menu-sep" data-scope="table"></div>
-    <button data-context="row-delete" data-scope="table" data-i18n="web_ctx_row_delete"></button>
-    <button data-context="col-delete" data-scope="table" data-i18n="web_ctx_col_delete"></button>
-    <button data-context="table-delete" data-scope="table" data-i18n="web_ctx_table_delete"></button>
-    <div class="menu-sep" data-scope="source"></div>
-    <button data-context="insert-heading" data-scope="source" data-i18n="web_ctx_insert_heading"></button>
-    <button data-context="insert-list" data-scope="source" data-i18n="web_ctx_insert_list"></button>
-    <button data-context="insert-task" data-scope="source" data-i18n="web_ctx_insert_task"></button>
-    <button data-context="insert-quote" data-scope="source" data-i18n="web_ctx_insert_quote"></button>
-    <button data-context="insert-code" data-scope="source" data-i18n="web_ctx_insert_code"></button>
-    <button data-context="insert-table" data-scope="source" data-i18n="web_ctx_insert_table"></button>
+    <button class="menu-group-toggle" data-scope="live" data-group="format" data-i18n="web_ctx_group_format"></button>
+    <div class="menu-group-items" data-group="format" hidden>
+      <button data-context="bold" data-scope="live" data-i18n="web_ctx_bold"></button>
+      <button data-context="italic" data-scope="live" data-i18n="web_ctx_italic"></button>
+      <button data-context="code" data-scope="live" data-i18n="web_ctx_code"></button>
+      <button data-context="link" data-scope="live" data-i18n="web_ctx_link"></button>
+      <button data-context="heading" data-scope="live" data-i18n="web_ctx_heading"></button>
+      <button data-context="quote" data-scope="live" data-i18n="web_ctx_quote"></button>
+      <button data-context="list" data-scope="live" data-i18n="web_ctx_list"></button>
+      <button data-context="task" data-scope="live" data-i18n="web_ctx_task"></button>
+      <button data-context="rule" data-scope="live" data-i18n="web_ctx_rule"></button>
+      <button data-context="table" data-scope="live" data-i18n="web_ctx_table"></button>
+    </div>
+    <button class="menu-group-toggle" data-scope="table" data-group="table" data-i18n="web_ctx_group_table"></button>
+    <div class="menu-group-items" data-group="table" hidden>
+      <button data-context="row-above" data-scope="table" data-i18n="web_ctx_row_above"></button>
+      <button data-context="row-below" data-scope="table" data-i18n="web_ctx_row_below"></button>
+      <button data-context="col-left" data-scope="table" data-i18n="web_ctx_col_left"></button>
+      <button data-context="col-right" data-scope="table" data-i18n="web_ctx_col_right"></button>
+      <div class="menu-sep"></div>
+      <button data-context="align-left" data-scope="table" data-i18n="web_ctx_align_left"></button>
+      <button data-context="align-center" data-scope="table" data-i18n="web_ctx_align_center"></button>
+      <button data-context="align-right" data-scope="table" data-i18n="web_ctx_align_right"></button>
+      <div class="menu-sep"></div>
+      <button data-context="row-delete" data-scope="table" data-i18n="web_ctx_row_delete"></button>
+      <button data-context="col-delete" data-scope="table" data-i18n="web_ctx_col_delete"></button>
+      <button data-context="table-delete" data-scope="table" data-i18n="web_ctx_table_delete"></button>
+    </div>
+    <button class="menu-group-toggle" data-scope="source" data-group="insert" data-i18n="web_ctx_group_insert"></button>
+    <div class="menu-group-items" data-group="insert" hidden>
+      <button data-context="insert-heading" data-scope="source" data-i18n="web_ctx_insert_heading"></button>
+      <button data-context="insert-list" data-scope="source" data-i18n="web_ctx_insert_list"></button>
+      <button data-context="insert-task" data-scope="source" data-i18n="web_ctx_insert_task"></button>
+      <button data-context="insert-quote" data-scope="source" data-i18n="web_ctx_insert_quote"></button>
+      <button data-context="insert-code" data-scope="source" data-i18n="web_ctx_insert_code"></button>
+      <button data-context="insert-table" data-scope="source" data-i18n="web_ctx_insert_table"></button>
+    </div>
   </div>
   <div class="dialog-backdrop" id="close-dialog-backdrop" hidden>
     <div class="dialog">
