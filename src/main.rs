@@ -128,6 +128,46 @@ fn open_startup_window(cx: &mut App, startup_open: config::StartupOpenPreference
     open_editor_window(cx, String::new(), None);
 }
 
+/// 命令行无界面导出的目标格式。
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliExportFormat {
+    Pdf,
+    Docx,
+    Epub,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl CliExportFormat {
+    /// 解析格式名（大小写不敏感）。
+    fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "pdf" => Some(Self::Pdf),
+            "docx" => Some(Self::Docx),
+            "epub" => Some(Self::Epub),
+            _ => None,
+        }
+    }
+
+    /// 默认输出扩展名。
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+            Self::Epub => "epub",
+        }
+    }
+}
+
+/// 无界面导出请求：`rumark --export <format> INPUT [-o OUTPUT]`。
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, PartialEq, Eq)]
+struct ExportRequest {
+    format: CliExportFormat,
+    input: PathBuf,
+    output: Option<PathBuf>,
+}
+
 /// 命令行解析结果（仅桌面平台）。
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
@@ -136,8 +176,12 @@ enum CliInvocation {
     Print(String),
     /// 未知选项：提示后以失败码退出。
     UnknownOption(String),
+    /// 参数组合无效：提示后以失败码退出。
+    Error(String),
     /// 正常启动：待打开的文件与是否后台运行。
     Launch { paths: Vec<PathBuf>, detach: bool },
+    /// 无界面导出：渲染后写盘退出。
+    Export(ExportRequest),
 }
 
 /// 解析命令行参数（纯函数，便于单测）。
@@ -145,8 +189,11 @@ enum CliInvocation {
 fn parse_cli_args(args: &[String]) -> CliInvocation {
     let mut detach = false;
     let mut input_paths = Vec::new();
+    let mut export: Option<CliExportFormat> = None;
+    let mut output: Option<PathBuf> = None;
 
-    for arg in args.iter().skip(1) {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--version" | "-v" => {
                 return CliInvocation::Print(format!("rumark {}\n", env!("CARGO_PKG_VERSION")));
@@ -158,11 +205,14 @@ rumark {version} - A block-based Markdown editor
 
 USAGE:
     rumark [OPTIONS] [FILES...]
+    rumark --export <pdf|docx|epub> INPUT [-o OUTPUT]
 
 OPTIONS:
-    -v, --version    Print version information
-    -h, --help       Print this help message
-    -d, --detach     Launch in background (non-blocking)
+    -v, --version        Print version information
+    -h, --help           Print this help message
+    -d, --detach         Launch in background (non-blocking)
+    -e, --export FORMAT  Render INPUT to FORMAT and exit (no window)
+    -o, --output PATH    Output path for --export (default: INPUT with new extension)
 
 FILES:
     One or more markdown files to open. If no files are specified,
@@ -174,6 +224,23 @@ FILES:
             "--detach" | "-d" => {
                 detach = true;
             }
+            "--export" | "-e" => {
+                let Some(value) = iter.next() else {
+                    return CliInvocation::Error("--export requires a format".to_string());
+                };
+                let Some(format) = CliExportFormat::parse(value) else {
+                    return CliInvocation::Error(format!(
+                        "unsupported export format: {value} (expected pdf, docx or epub)"
+                    ));
+                };
+                export = Some(format);
+            }
+            "--output" | "-o" => {
+                let Some(value) = iter.next() else {
+                    return CliInvocation::Error("--output requires a path".to_string());
+                };
+                output = Some(PathBuf::from(value));
+            }
             option if option.starts_with('-') => {
                 return CliInvocation::UnknownOption(option.to_string());
             }
@@ -183,9 +250,91 @@ FILES:
         }
     }
 
+    if let Some(format) = export {
+        if input_paths.len() != 1 {
+            return CliInvocation::Error(
+                "--export requires exactly one input Markdown file".to_string(),
+            );
+        }
+        return CliInvocation::Export(ExportRequest {
+            format,
+            input: input_paths.remove(0),
+            output,
+        });
+    }
+    if output.is_some() {
+        return CliInvocation::Error("--output is only valid together with --export".to_string());
+    }
+
     CliInvocation::Launch {
         paths: input_paths,
         detach,
+    }
+}
+
+/// 无界面导出：渲染 Markdown 文件并写盘，返回进程退出码。
+#[cfg(not(target_family = "wasm"))]
+fn run_cli_export(request: &ExportRequest) -> i32 {
+    use crate::export::ExportOptions;
+
+    let markdown = match crate::editor::read_markdown_file(&request.input) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("failed to read '{}': {err:#}", request.input.display());
+            return 1;
+        }
+    };
+    let title = request
+        .input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.trim().is_empty())
+        .unwrap_or("untitled")
+        .to_string();
+    let options = ExportOptions {
+        title,
+        include_toc: false,
+        base_dir: request.input.parent().map(std::path::Path::to_path_buf),
+    };
+    let format = request.format;
+    let rendered: anyhow::Result<Vec<u8>> = match format {
+        #[cfg(feature = "export-pdf")]
+        CliExportFormat::Pdf => export::pdf::render_pdf_bytes(&markdown, &options),
+        #[cfg(feature = "export-docx")]
+        CliExportFormat::Docx => export::docx::render_docx_bytes(&markdown, &options),
+        #[cfg(feature = "export-epub")]
+        CliExportFormat::Epub => export::epub::render_epub_bytes(&markdown, &options),
+        // 三种格式的 feature 全开时上面的分支已覆盖全部取值，此臂只服务于裁剪构建。
+        #[cfg(not(all(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "export-epub"
+        )))]
+        _ => Err(anyhow::anyhow!(
+            "this build does not support {} export",
+            format.extension()
+        )),
+    };
+    let bytes = match rendered {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("failed to export {}: {err:#}", format.extension());
+            return 1;
+        }
+    };
+    let output = request
+        .output
+        .clone()
+        .unwrap_or_else(|| request.input.with_extension(format.extension()));
+    match crate::atomic_file::write_bytes(&output, &bytes) {
+        Ok(()) => {
+            println!("{}", output.display());
+            0
+        }
+        Err(err) => {
+            eprintln!("failed to write '{}': {err:#}", output.display());
+            1
+        }
     }
 }
 
@@ -232,6 +381,13 @@ fn main() {
             CliInvocation::UnknownOption(option) => {
                 eprintln!("Unknown option: {option}");
                 std::process::exit(1);
+            }
+            CliInvocation::Error(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+            CliInvocation::Export(request) => {
+                std::process::exit(run_cli_export(&request));
             }
             CliInvocation::Launch { paths, detach } => (paths, detach),
         }
@@ -394,7 +550,7 @@ fn main() {
 #[cfg(not(target_family = "wasm"))]
 #[cfg(test)]
 mod tests {
-    use super::{CliInvocation, parse_cli_args};
+    use super::{CliExportFormat, CliInvocation, ExportRequest, parse_cli_args, run_cli_export};
     use std::path::PathBuf;
 
     /// 按命令行字面量构造参数（测试辅助）。
@@ -430,6 +586,67 @@ mod tests {
                 PathBuf::from("/tmp/c.md"),
             ]
         );
+    }
+
+    #[test]
+    fn export_flags_parse_into_export_invocation() {
+        match parse_cli_args(&args(&["rumark", "--export", "epub", "note.md"])) {
+            CliInvocation::Export(request) => {
+                assert_eq!(request.format, CliExportFormat::Epub);
+                assert_eq!(request.input, PathBuf::from("note.md"));
+                assert_eq!(request.output, None);
+            }
+            other => panic!("expected an export invocation, got {other:?}"),
+        }
+        match parse_cli_args(&args(&["rumark", "-e", "PDF", "a.md", "-o", "out.pdf"])) {
+            CliInvocation::Export(request) => {
+                assert_eq!(request.format, CliExportFormat::Pdf);
+                assert_eq!(request.output, Some(PathBuf::from("out.pdf")));
+            }
+            other => panic!("expected an export invocation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_argument_errors_are_reported() {
+        for items in [
+            vec!["rumark", "--export"],
+            vec!["rumark", "--export", "txt", "a.md"],
+            vec!["rumark", "--export", "pdf", "a.md", "b.md"],
+            vec!["rumark", "--export", "pdf"],
+            vec!["rumark", "-o", "x.pdf", "a.md"],
+        ] {
+            assert!(
+                matches!(parse_cli_args(&args(&items)), CliInvocation::Error(_)),
+                "expected an error for {items:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "export-epub")]
+    #[test]
+    fn export_cli_writes_epub_file() {
+        let root = std::env::temp_dir().join(format!(
+            "rumark-cli-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let input = root.join("note.md");
+        std::fs::write(&input, "# 标题\n\n正文\n").expect("write input");
+        let output = root.join("out.epub");
+        let code = run_cli_export(&ExportRequest {
+            format: CliExportFormat::Epub,
+            input,
+            output: Some(output.clone()),
+        });
+        assert_eq!(code, 0);
+        let bytes = std::fs::read(&output).expect("read output");
+        assert!(bytes.starts_with(b"PK"), "EPUB 应为 ZIP 容器");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
