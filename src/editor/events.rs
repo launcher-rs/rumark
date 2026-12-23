@@ -2549,6 +2549,22 @@ impl Editor {
                 let _ = self.jump_to_footnote_backref(id, cx);
                 cx.notify();
             }
+            BlockEvent::RequestJumpToHeading { index } => {
+                let target = self
+                    .document
+                    .visible_blocks()
+                    .iter()
+                    .filter(|visible| {
+                        matches!(visible.entity.read(cx).kind(), BlockKind::Heading { .. })
+                    })
+                    .nth(*index)
+                    .map(|visible| visible.entity.entity_id());
+                if let Some(entity_id) = target {
+                    self.focus_block(entity_id);
+                    self.request_active_block_scroll_into_view(cx);
+                }
+                cx.notify();
+            }
             BlockEvent::RequestImageResize { zoom } => {
                 let block_id = block.entity_id();
                 if let Some(data) = self.describe_image_menu(Some(block_id), cx) {

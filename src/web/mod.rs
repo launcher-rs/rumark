@@ -1259,6 +1259,16 @@ impl WebApp {
             self.listen(&window, "click", {
                 let app = app.clone();
                 move |event: Event| {
+                    // 正文目录条目：点击跳到对应标题（复用大纲的定位逻辑）。
+                    if let Some(index) = event
+                        .target()
+                        .and_then(|node| event_element(&node))
+                        .and_then(|el| el.closest(".md-toc-entry").ok().flatten())
+                        .and_then(|el| attr(&el, "data-toc-index").parse::<usize>().ok())
+                    {
+                        app.borrow_mut().goto_outline(index);
+                        return;
+                    }
                     let inside = event
                         .target()
                         .and_then(|node| event_element(&node))

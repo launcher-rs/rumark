@@ -995,6 +995,8 @@ pub enum BlockEvent {
     },
     /// 图片缩放手柄松开；编辑器把新的缩放比例写回图片源码。
     RequestImageResize { zoom: f32 },
+    /// 点击 `[TOC]` 目录条目；编辑器聚焦并滚动到第 `index` 个标题块。
+    RequestJumpToHeading { index: usize },
     /// 从渲染的脚注引用跳转到对应的就地脚注定义块。
     RequestJumpToFootnoteDefinition { id: String },
     /// 从就地脚注定义跳回首个引用处。

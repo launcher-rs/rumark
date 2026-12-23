@@ -124,9 +124,11 @@ fn expand_toc_blocks(blocks: &[HtmlElement], body: &str) {
         set_attr(block, "data-toc", "1");
         clear(block);
         let toc = element(&doc, "div", "md-toc");
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
             let row = element(&doc, "div", "md-toc-entry");
             set_attr(&row, "data-level", &entry.level.to_string());
+            // 点击时按序号跳转（复用大纲的定位逻辑）。
+            set_attr(&row, "data-toc-index", &index.to_string());
             row.set_text_content(Some(&entry.text));
             append(&toc, &row);
         }

@@ -2766,7 +2766,7 @@ impl Render for Block {
                     .text_size(px(t.text_size))
                     .text_color(theme.foreground)
                     .line_height(rems(t.text_line_height))
-                    .child(self.render_toc_content(&theme, t))
+                    .child(self.render_toc_content(&theme, t, cx))
                     .into_any_element()
             }
             BlockKind::Separator => {
@@ -4119,8 +4119,15 @@ impl Render for Block {
 
 impl Block {
     /// 渲染 `[TOC]` 段落的目录内容：按标题级别缩进，随文档标题自动更新。
-    fn render_toc_content(&self, theme: &Theme, t: &ThemeTypography) -> AnyElement {
-        let entries = self.toc_entries();
+    ///
+    /// 每个条目可点击：发出 [`BlockEvent::RequestJumpToHeading`]，由编辑器聚焦对应标题。
+    fn render_toc_content(
+        &self,
+        theme: &Theme,
+        t: &ThemeTypography,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entries = self.toc_entries().to_vec();
         if entries.is_empty() {
             return div()
                 .text_size(px(t.text_size))
@@ -4129,15 +4136,21 @@ impl Block {
                 .into_any_element();
         }
         let mut column = div().flex().flex_col().gap(px(2.0));
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let indent = f32::from(entry.level.saturating_sub(1)) * 16.0;
             column = column.child(
                 div()
+                    .id(("toc-entry", index))
                     .ml(px(indent))
                     .text_size(px(t.text_size))
                     .line_height(rems(t.text_line_height))
                     .text_color(theme.link)
-                    .child(SharedString::from(entry.text.clone())),
+                    .cursor_pointer()
+                    .hover(|this| this.underline())
+                    .child(SharedString::from(entry.text.clone()))
+                    .on_click(cx.listener(move |_block, _, _window, cx| {
+                        cx.emit(BlockEvent::RequestJumpToHeading { index });
+                    })),
             );
         }
         column.into_any_element()
