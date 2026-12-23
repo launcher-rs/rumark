@@ -8,6 +8,8 @@
   "web_export": "导出",
   "web_export_markdown": "下载 Markdown",
   "web_export_html": "下载 HTML",
+  "web_export_epub": "下载 EPUB",
+  "web_status_exported_epub": "已导出 EPUB",
   "web_export_pdf": "打印 / 导出 PDF",
   "web_tip_export": "导出（Markdown / HTML / PDF）",
   "web_tip_more": "更多：专注、打字机、快速打开、草稿、外观、帮助",

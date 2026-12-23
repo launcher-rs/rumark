@@ -48,13 +48,17 @@ mod editor;
 /// 编辑区排版偏好（内容宽度比例与行距）：桌面与 Web 共用。
 mod editor_layout;
 /// PDF/DOCX 全关时共享块模型暂无调用方，条件放行死代码警告。
-/// Web 端也需要它的 rich_text 子模块做一键复制排版（纯 Rust，无桌面依赖）。
+/// Web 端也需要它的 rich_text 子模块做一键复制排版（纯 Rust，无桌面依赖），
+/// wasm 下导出格式的大部分代码本就按平台裁剪，同样放行。
 #[cfg_attr(
-    not(any(
-        feature = "export-pdf",
-        feature = "export-docx",
-        feature = "export-epub"
-    )),
+    any(
+        target_family = "wasm",
+        not(any(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "export-epub"
+        ))
+    ),
     allow(dead_code)
 )]
 mod export;

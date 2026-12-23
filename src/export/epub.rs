@@ -3,7 +3,7 @@
 //! 复用共享块模型（`parse_blocks`）：一级标题切分章节，标题生成 `nav.xhtml` 目录，
 //! 本地图片读盘后按原格式放进 `OEBPS/images/` 并把引用改写为相对路径；
 //! 远程图片与 `data:` URI 保持原地址，加载失败的图片回退为替代文本。
-//! 不引入额外依赖：ZIP 写入用通用依赖 `zip`，时间戳与 UUID 由标准库 / `uuid` 生成。
+//! 不引入额外依赖：ZIP 写入用通用依赖 `zip`，时间戳与书籍标识由 `date_time` 和内容哈希生成。
 
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
@@ -47,7 +47,10 @@ pub(crate) fn render_epub_bytes(markdown: &str, options: &ExportOptions) -> Resu
         chapter_docs.push((href, xhtml_document(&title, &body, language)));
     }
 
-    let book_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let book_id = format!(
+        "urn:uuid:{}",
+        book_uuid(&format!("{}:{markdown}", options.title))
+    );
     let modified = crate::date_time::utc_timestamp();
     let opf = content_opf(
         options,
@@ -172,26 +175,35 @@ impl ImageCollector {
         if url.starts_with("data:") || url.starts_with("http://") || url.starts_with("https://") {
             return None;
         }
-        let bytes = super::image::load_local_image_bytes(url, base_dir)?;
-        let extension = Path::new(url)
-            .extension()
-            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())?;
-        let (media_type, extension) = match extension.as_str() {
-            "png" => ("image/png", "png"),
-            "jpg" | "jpeg" => ("image/jpeg", "jpg"),
-            "gif" => ("image/gif", "gif"),
-            "svg" => ("image/svg+xml", "svg"),
-            "webp" => ("image/webp", "webp"),
-            "bmp" => ("image/bmp", "bmp"),
-            _ => return None,
-        };
-        let href = format!("images/image-{}.{extension}", self.items.len() + 1);
-        self.items.push(EpubImage {
-            href: href.clone(),
-            media_type,
-            bytes,
-        });
-        Some(href)
+        // 浏览器读不到本地文件：Web 端只保留原始地址，图片由 HTML 兜底显示。
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = base_dir;
+            None
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let bytes = super::image::load_local_image_bytes(url, base_dir)?;
+            let extension = Path::new(url)
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())?;
+            let (media_type, extension) = match extension.as_str() {
+                "png" => ("image/png", "png"),
+                "jpg" | "jpeg" => ("image/jpeg", "jpg"),
+                "gif" => ("image/gif", "gif"),
+                "svg" => ("image/svg+xml", "svg"),
+                "webp" => ("image/webp", "webp"),
+                "bmp" => ("image/bmp", "bmp"),
+                _ => return None,
+            };
+            let href = format!("images/image-{}.{extension}", self.items.len() + 1);
+            self.items.push(EpubImage {
+                href: href.clone(),
+                media_type,
+                bytes,
+            });
+            Some(href)
+        }
     }
 }
 
@@ -574,6 +586,33 @@ hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.2em 0; }
 .image-alt { color: #57606a; font-style: italic; }
 ";
 
+/// 由内容生成稳定的 UUID 形式书籍标识（`dc:identifier`）。
+///
+/// 同一文档重复导出得到相同标识，便于阅读器去重；不引入 `uuid` 依赖，
+/// Web 端也能使用。字节按 RFC 4122 填版本 4 与变体位。
+fn book_uuid(seed: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let second = hash.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hash.to_be_bytes());
+    bytes[8..].copy_from_slice(&second.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +631,23 @@ mod tests {
         let mut content = String::new();
         std::io::Read::read_to_string(&mut entry, &mut content).ok()?;
         Some(content)
+    }
+
+    #[test]
+    fn book_uuid_is_stable_and_well_formed() {
+        let id = book_uuid("标题:正文");
+        assert_eq!(id, book_uuid("标题:正文"));
+        assert_ne!(id, book_uuid("标题:另一篇"));
+        assert_eq!(id.len(), 36);
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert!(id.chars().all(|ch| ch == '-' || ch.is_ascii_hexdigit()));
+        // 版本 4 与 RFC 4122 变体位。
+        assert_eq!(&id[14..15], "4");
+        assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
     }
 
     #[test]

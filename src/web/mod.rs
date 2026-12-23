@@ -1827,6 +1827,7 @@ impl WebApp {
         match target {
             "markdown" => self.download_file(),
             "html" => self.export_html_file(),
+            "epub" => self.export_epub_file(),
             "pdf" => self.print_to_pdf(),
             "page-setup" => self.open_print_dialog(),
             "page-view" => self.toggle_page_view(),
@@ -1861,6 +1862,41 @@ impl WebApp {
             web_download(&format!("{title}.html"), &html, "text/html;charset=utf-8");
         });
         self.set_status("web_status_exported_html");
+    }
+
+    /// 把当前文档导出为 EPUB 电子书并下载（Web 端图片保留原地址）。
+    #[cfg(feature = "export-epub")]
+    fn export_epub_file(&mut self) {
+        self.commit_tab();
+        let markdown = self.current_markdown();
+        let title = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                tab.name
+                    .strip_suffix(".md")
+                    .unwrap_or(&tab.name)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "untitled".to_string());
+        let options = crate::export::ExportOptions {
+            title: title.clone(),
+            include_toc: false,
+            base_dir: None,
+        };
+        match crate::export::epub::render_epub_bytes(&markdown, &options) {
+            Ok(bytes) => {
+                web_download_bytes(&format!("{title}.epub"), &bytes, "application/epub+zip");
+                self.set_status("web_status_exported_epub");
+            }
+            Err(_) => self.set_status("web_status_import_failed"),
+        }
+    }
+
+    /// 未启用 EPUB feature 的构建：提示不支持。
+    #[cfg(not(feature = "export-epub"))]
+    fn export_epub_file(&mut self) {
+        self.set_status("web_status_import_failed");
     }
 
     /// 调用浏览器打印（用户可在打印对话框里另存为 PDF），打印样式只保留正文。
@@ -4166,6 +4202,7 @@ const SHELL: &str = r#"
   <div id="export-popup" class="theme-popup" hidden>
     <button type="button" data-export="markdown" data-i18n="web_export_markdown">下载 Markdown</button>
     <button type="button" data-export="html" data-i18n="web_export_html">下载 HTML</button>
+    <button type="button" data-export="epub" data-i18n="web_export_epub">下载 EPUB</button>
     <button type="button" data-export="pdf" data-i18n="web_export_pdf">打印 / 导出 PDF</button>
     <button type="button" data-export="page-setup" data-i18n="web_export_page_setup">页面设置…</button>
   </div>
@@ -5241,6 +5278,36 @@ fn web_download(name: &str, text: &str, mime: &str) {
 
 #[cfg(not(target_family = "wasm"))]
 fn web_download(_name: &str, _text: &str, _mime: &str) {}
+
+/// 下载二进制内容（EPUB 等）：Blob 由字节序列构造。
+#[cfg(all(target_family = "wasm", feature = "export-epub"))]
+fn web_download_bytes(name: &str, bytes: &[u8], mime: &str) {
+    use web_sys::{Blob, BlobPropertyBag, Url};
+
+    let array = js_sys::Uint8Array::from(bytes);
+    let buffer = array.buffer();
+    let parts = js_sys::Array::new();
+    parts.push(&buffer);
+    let bag = BlobPropertyBag::new();
+    bag.set_type(mime);
+    if let Ok(blob) = Blob::new_with_buffer_source_sequence_and_options(&parts, &bag)
+        && let Ok(url) = Url::create_object_url_with_blob(&blob)
+    {
+        if let Some(document) = web_sys::window().and_then(|w| w.document())
+            && let Ok(a) = document.create_element("a")
+        {
+            a.set_attribute("href", &url).ok();
+            a.set_attribute("download", name).ok();
+            if let Ok(node) = a.dyn_into::<HtmlElement>() {
+                node.click();
+            }
+        }
+        let _ = Url::revoke_object_url(&url);
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "export-epub"))]
+fn web_download_bytes(_name: &str, _bytes: &[u8], _mime: &str) {}
 
 /// 把预览里的 Mermaid SVG 规整为按容器宽度缩放（打印 / 导出前调用）。
 ///

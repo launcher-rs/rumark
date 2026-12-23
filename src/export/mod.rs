@@ -14,7 +14,9 @@
 #[cfg(all(not(target_family = "wasm"), feature = "export-docx"))]
 pub(crate) mod docx;
 // 图片/公式内嵌依赖桌面专属的 net / base64，Web 端 rich_text 走透传分支，不编译这两块。
-#[cfg(all(not(target_family = "wasm"), feature = "export-epub"))]
+// EPUB 只依赖纯 Rust 的 zip / roxmltree：桌面上本地图片会打包进书内，
+// Web 端读不到本地文件，图片保留原地址。
+#[cfg(feature = "export-epub")]
 pub(crate) mod epub;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod image;

@@ -8,6 +8,8 @@
   "web_export": "Export",
   "web_export_markdown": "Download Markdown",
   "web_export_html": "Download HTML",
+  "web_export_epub": "Download EPUB",
+  "web_status_exported_epub": "Exported EPUB",
   "web_export_pdf": "Print / Export PDF",
   "web_tip_export": "Export (Markdown / HTML / PDF)",
   "web_tip_more": "More: focus, typewriter, quick open, drafts, appearance, help",
