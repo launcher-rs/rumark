@@ -15,14 +15,14 @@
 
 ### P3 — 远期
 
-- [ ] 块引用、Vim / Emacs 键位模式、AI 辅助写作、Git 集成、云同步 / 多人协作（详见 `docs/ROADMAP.md` P3，暂不启动）。
+- [ ] 块引用（更完整的任意块引用）、Vim / Emacs 键位模式、云同步 / 多人协作（详见 `docs/ROADMAP.md` P3，暂不启动）。
 
 ## 3. 验证流程（每次改完照跑）
 
 ```pwsh
 cargo fmt --check
 cargo clippy -p rumark --all-targets          # 期望 0 warning
-cargo test -p rumark                          # 当前基线 1218 passed / 0 failed / 10 ignored
+cargo test -p rumark                          # 当前基线 1221 passed / 0 failed / 10 ignored
 cargo check -p rumark --no-default-features   # 期望少量既有 warning
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --bin rumark -- -D warnings
 cargo clippy -p rumark --target wasm32-unknown-unknown --no-default-features --features web-mermaid --bin mermaid_wasm -- -D warnings

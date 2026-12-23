@@ -26,6 +26,7 @@ use crate::components::{
     FootnoteRegistry, FootnoteResolvedOccurrence, ImageReferenceDefinitions, InlineTextTree,
     LinkReferenceDefinitions,
 };
+mod ai_assist_panel;
 mod attachments;
 mod autosave;
 #[cfg(feature = "gui")]

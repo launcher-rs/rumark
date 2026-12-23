@@ -134,7 +134,27 @@ Web 端工具栏的「复制」按钮提供同样的四个平台选项。核心�
 
 导出产物里的原始 HTML 会经过安全清洗：脚本标签、事件属性（`on*`）与 `javascript:` 一类危险协议会被剔除或转义为文本。
 
-**图片与图床**：目前本地图片以 `data:` URI 内嵌、远程图片保留原地址。微信公众号等平台可能不接受 `data:` 内嵌图，需要把图片上传到平台图床换成 `https://` URL——这项能力尚未接入，架构上预留了位置：将来在 `rich_text.rs` 的 `resolve_image_src` 处加一个可配置的上传适配器即可（文颜的做法是复用公众号 `material/add_material` 接口，传 appId/secret 并把返回的 `mmbiz.qpic.cn` URL 写回）。未配置图床时，功能仍可正常复制文字、代码、表格与 Mermaid 源码。
+**图片与图床**：本地图片默认以 `data:` URI 内嵌、远程图片保留原地址。微信公众号等平台可能不接受 `data:` 内嵌图，可先把图片上传到图床换成 `https://` URL：桌面端图片右键菜单「上传到图床」，端点 / 字段名 / `Authorization` 在「偏好设置 → 图片」或 `config.toml` 的 `[image_upload]` 段配置。内置的是通用 HTTP 上传（PicGo 等自建服务可直接用），公众号的 `material/add_material` 需要走自定义端点。未配置图床时，功能仍可正常复制文字、代码、表格与 Mermaid 源码。
+
+**命令行导出**（无界面，适合脚本 / 批量转换）：
+
+```sh
+rumark --export pdf notes.md            # 生成 notes.pdf
+rumark -e docx notes.md -o out.docx     # 指定输出路径
+```
+
+## AI 写作助手（可选）
+
+AI 功能默认关闭，未配置时不会发送任何内容。需要时在应用配置目录的 `config.toml` 里填写 OpenAI 兼容的 chat completions 配置：
+
+```toml
+[ai]
+endpoint = "https://api.openai.com/v1/chat/completions"
+api_key = "sk-..."
+model = "gpt-4o-mini"
+```
+
+配置后从「文件 → AI 写作助手」打开：窗口带上当前块选中的文字（无选区时为整块），输入指令（如「润色为更简洁的书面语」）后点「生成」，结果可一键替换回原文。也可以指向本地兼容服务（如 Ollama 的 `/v1/chat/completions`），此时 `api_key` 可留空。
 
 ## 校验
 

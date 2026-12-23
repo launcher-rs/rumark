@@ -304,6 +304,12 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_field: String,
     /// 图床 `Authorization` 头原文（可空）。
     pub(crate) image_upload_token: String,
+    /// AI 写作助手的 chat completions 地址（空串表示未配置）。
+    pub(crate) ai_endpoint: String,
+    /// AI 服务的 API Key（可空）。
+    pub(crate) ai_api_key: String,
+    /// AI 模型名。
+    pub(crate) ai_model: String,
 }
 
 impl Default for AppPreferences {
@@ -333,6 +339,9 @@ impl Default for AppPreferences {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_endpoint: String::new(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
         }
     }
 }
@@ -517,6 +526,7 @@ struct PreferencesFile {
     keybindings: BTreeMap<String, Vec<String>>,
     update: UpdatePreferencesFile,
     image_upload: ImageUploadPreferencesFile,
+    ai: AiPreferencesFile,
 }
 
 #[derive(Serialize)]
@@ -524,6 +534,13 @@ struct ImageUploadPreferencesFile {
     endpoint: String,
     field: String,
     token: String,
+}
+
+#[derive(Serialize)]
+struct AiPreferencesFile {
+    endpoint: String,
+    api_key: String,
+    model: String,
 }
 
 #[derive(Serialize, Default)]
@@ -666,6 +683,11 @@ impl From<&AppPreferences> for PreferencesFile {
                 endpoint: value.image_upload_endpoint.clone(),
                 field: value.image_upload_field.clone(),
                 token: value.image_upload_token.clone(),
+            },
+            ai: AiPreferencesFile {
+                endpoint: value.ai_endpoint.clone(),
+                api_key: value.ai_api_key.clone(),
+                model: value.ai_model.clone(),
             },
         }
     }
@@ -1024,6 +1046,17 @@ fn app_preferences_from_toml_value(
         }
     };
     let image_upload_token = image_upload_text("token");
+    let ai_text = |key: &str| {
+        value
+            .get("ai")
+            .and_then(|ai| ai.get(key))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ai_endpoint = ai_text("endpoint");
+    let ai_api_key = ai_text("api_key");
+    let ai_model = ai_text("model");
 
     AppPreferences {
         startup_open,
@@ -1048,6 +1081,9 @@ fn app_preferences_from_toml_value(
         image_upload_endpoint,
         image_upload_field,
         image_upload_token,
+        ai_endpoint,
+        ai_api_key,
+        ai_model,
     }
 }
 
@@ -3717,6 +3753,9 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_endpoint: String::new(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -3866,6 +3905,9 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_endpoint: String::new(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");

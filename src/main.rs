@@ -30,6 +30,8 @@ use rgpui::*;
 mod web_editor;
 
 #[cfg(not(target_family = "wasm"))]
+mod ai_assist;
+#[cfg(not(target_family = "wasm"))]
 mod app_identity;
 #[cfg(not(target_family = "wasm"))]
 mod app_menu;
