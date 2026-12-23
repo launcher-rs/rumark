@@ -151,6 +151,31 @@ mod tests {
         assert_eq!(encode_segment("a?b#c"), "a%3Fb%23c");
     }
 
+    /// 本地 WebDAV 端到端回环：先启动服务，再手动运行
+    /// `RUMARK_WEBDAV_TEST_URL=http://127.0.0.1:6065 cargo test -p rumark webdav_roundtrip -- --ignored`。
+    #[test]
+    #[ignore = "需要本地 WebDAV 服务（RUMARK_WEBDAV_TEST_URL）"]
+    fn webdav_roundtrip_against_local_server() {
+        let Ok(url) = std::env::var("RUMARK_WEBDAV_TEST_URL") else {
+            return;
+        };
+        let config = WebDavConfig {
+            url,
+            username: std::env::var("RUMARK_WEBDAV_TEST_USER").unwrap_or_default(),
+            password: std::env::var("RUMARK_WEBDAV_TEST_PASSWORD").unwrap_or_default(),
+        };
+        let name = format!("rumark-sync-test-{}.md", std::process::id());
+        let content = "# 同步测试\n\n正文\n";
+        super::upload(&config, &name, content).expect("上传成功");
+        let downloaded = super::download(&config, &name).expect("下载成功");
+        assert_eq!(downloaded.as_deref(), Some(content));
+        // 不存在的文件返回 None。
+        assert_eq!(
+            super::download(&config, "missing-file.md").expect("下载成功"),
+            None
+        );
+    }
+
     #[test]
     fn file_url_joins_directory_and_escapes_name() {
         let config = WebDavConfig {
