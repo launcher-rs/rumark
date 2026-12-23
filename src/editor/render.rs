@@ -1807,6 +1807,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_toggle_view_mode_action))
             .on_action(cx.listener(Self::on_toggle_workspace_action))
+            .on_action(cx.listener(Self::on_start_workspace_rename))
             .on_action(cx.listener(Self::on_toggle_focus_mode))
             .on_action(cx.listener(Self::on_toggle_typewriter_mode))
             .on_action(cx.listener(Self::on_quick_open))

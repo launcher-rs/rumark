@@ -97,7 +97,7 @@ pub(crate) const MIN_LOADING_DISPLAY: Duration = Duration::from_millis(900);
 /// 文档达到该字节数时走分批载入路径：先展示加载视图再分块建树。
 pub(crate) const DEFERRED_LOAD_THRESHOLD: usize = 128 * 1024;
 
-use self::workspace::WorkspaceState;
+use self::workspace::{WorkspaceRename, WorkspaceState};
 
 /// 延迟到有 `Window` 可用时再执行的链接跳转请求。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +202,8 @@ pub struct Editor {
     pending_drop_replace_after_save: bool,
     drop_replace_restore_focus: Option<EntityId>,
     workspace: WorkspaceState,
+    /// 文件树就地重命名会话（输入框在侧栏行内渲染）。
+    workspace_rename: Option<WorkspaceRename>,
     /// 工作区大纲 tab 的框架树状态（标题树渲染与交互由此承载）。
     /// 文件树不用框架树（命中框 id 帧内唯一会导致点击错位），改为自己摊平渲染。
     outline_tree_state: Entity<TreeState>,
@@ -547,6 +549,7 @@ impl Editor {
             pending_drop_replace_after_save: false,
             drop_replace_restore_focus: None,
             workspace: WorkspaceState::default(),
+            workspace_rename: None,
             outline_tree_state: outline_tree_state.clone(),
             pending_reveal: None,
             context_menu: None,

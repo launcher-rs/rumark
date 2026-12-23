@@ -9,12 +9,13 @@ use anyhow::Result;
 use futures::StreamExt as _;
 use rgpui::input_ui::{Input, InputEvent, InputState};
 use rgpui::list::ListItem;
+use rgpui::menu::{ContextMenuExt, PopupMenuItem};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use rgpui::*;
 
 use super::{BlockKind, Editor, PendingReveal, SelectionUndoSnapshot};
-use crate::i18n::I18nSnapshot;
+use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::ThemeDimensions;
 
 const WORKSPACE_TARGET_RATIO: f32 = 0.15;
@@ -296,6 +297,16 @@ impl WorkspaceState {
 pub(super) struct WorkspacePanelResizeDrag {
     start_x: f32,
     start_width: f32,
+}
+
+/// 工作区文件树里的就地重命名会话。
+pub(super) struct WorkspaceRename {
+    /// 被重命名的文件路径。
+    pub(super) path: PathBuf,
+    /// 行内输入框。
+    pub(super) input: Entity<InputState>,
+    /// 最近一次失败的提示（文件已存在、重命名失败等）。
+    pub(super) error: Option<String>,
 }
 
 /// 侧栏同步区页签：两种同步方式都可用时切换显示。
@@ -1110,6 +1121,104 @@ impl Editor {
         self.open_workspace_file(path, window, cx);
     }
 
+    /// 开始文件树就地重命名（右键菜单「重命名」）。
+    pub(super) fn on_start_workspace_rename(
+        &mut self,
+        action: &crate::components::StartWorkspaceRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = PathBuf::from(&action.path);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name.as_str()));
+        input.update(cx, |state, cx| {
+            let len = state.value().len();
+            state.set_selected_range(0..len, cx);
+            state.focus(window, cx);
+        });
+        cx.subscribe(&input, Self::on_workspace_rename_input)
+            .detach();
+        self.workspace_rename = Some(WorkspaceRename {
+            path,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 重命名输入框事件：回车提交，失焦取消。
+    fn on_workspace_rename_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => self.commit_workspace_rename(cx),
+            InputEvent::Blur => self.cancel_workspace_rename(cx),
+            _ => {}
+        }
+    }
+
+    /// 提交重命名：同目录改名，并同步当前文档路径与文件树。
+    fn commit_workspace_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.workspace_rename.take() else {
+            return;
+        };
+        let new_name = rename.input.read(cx).value().trim().to_string();
+        let invalid = new_name.is_empty()
+            || new_name.contains(['/', '\\'])
+            || new_name == "."
+            || new_name == "..";
+        let Some(parent) = rename.path.parent() else {
+            return;
+        };
+        let target = parent.join(&new_name);
+        if invalid || target == rename.path {
+            self.workspace_rename = Some(rename);
+            cx.notify();
+            return;
+        }
+        if target.exists() {
+            self.workspace_rename = Some(WorkspaceRename {
+                error: Some(cx.global::<I18nManager>().t("workspace_rename_exists", &[])),
+                ..rename
+            });
+            cx.notify();
+            return;
+        }
+        match std::fs::rename(&rename.path, &target) {
+            Ok(()) => {
+                if self.file_path.as_deref() == Some(rename.path.as_path()) {
+                    self.file_path = Some(target.clone());
+                    self.pending_window_title_refresh = true;
+                }
+                self.workspace.selected = Some(WorkspaceSelection::File(target));
+                self.workspace.file_tree = None;
+            }
+            Err(err) => {
+                self.workspace_rename = Some(WorkspaceRename {
+                    error: Some(err.to_string()),
+                    ..rename
+                });
+                cx.notify();
+                return;
+            }
+        }
+        self.sync_workspace_models(cx);
+        cx.notify();
+    }
+
+    /// 取消重命名。
+    fn cancel_workspace_rename(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_rename.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
     pub(super) fn workspace_effective_panel_width(&self, viewport_width: f32) -> f32 {
         let base = match self.workspace.panel_width {
@@ -1530,10 +1639,37 @@ impl Editor {
             Some(WorkspaceSelection::File(path)) => Some(path.as_path()),
             _ => None,
         };
+        let rename = self.workspace_rename.as_ref();
         let row_elements = rows
             .iter()
             .enumerate()
-            .map(|(ix, row)| render_workspace_file_row(ix, row, selected_path, theme, cx))
+            .map(|(ix, row)| {
+                // 正在重命名的文件行换成输入框（回车提交、失焦取消）。
+                if let Some(rename) = rename
+                    && matches!(&row.node.kind, WorkspaceTreeKind::MarkdownFile(path) if path == &rename.path)
+                {
+                    let mut container = div()
+                        .w_full()
+                        .pl(px(8.0 + row.depth as f32 * WORKSPACE_ROW_INDENT))
+                        .pr(px(6.0))
+                        .py(px(2.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(Input::new(&rename.input));
+                    if let Some(error) = rename.error.clone() {
+                        container = container.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .truncate()
+                                .child(SharedString::from(error)),
+                        );
+                    }
+                    return container.into_any_element();
+                }
+                render_workspace_file_row(ix, row, selected_path, theme, cx)
+            })
             .collect::<Vec<_>>();
 
         let mut panel = div()
@@ -1614,22 +1750,11 @@ impl Editor {
                         let busy = self.workspace.git_busy;
                         let op_button =
                             |id: &'static str, label: String, op: WorkspaceGitOp| -> AnyElement {
-                                div()
-                                    .id(id)
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(11.0))
-                                    .when(busy, |this| {
-                                        this.text_color(theme.muted_foreground).bg(theme.muted)
-                                    })
-                                    .when(!busy, |this| {
-                                        this.text_color(theme.foreground)
-                                            .bg(theme.muted)
-                                            .cursor_pointer()
-                                            .hover(|this| this.bg(theme.border))
-                                    })
-                                    .child(SharedString::from(label))
+                                Button::new(id)
+                                    .label(label)
+                                    .secondary()
+                                    .compact()
+                                    .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.run_workspace_git(op, cx)
                                     }))
@@ -1705,17 +1830,10 @@ impl Editor {
                 SyncTab::WebDav => {
                     let sync_button =
                         |id: &'static str, label: String, upload: bool| -> AnyElement {
-                            div()
-                                .id(id)
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .bg(theme.muted)
-                                .text_color(theme.foreground)
-                                .cursor_pointer()
-                                .hover(|this| this.bg(theme.border))
-                                .child(SharedString::from(label))
+                            Button::new(id)
+                                .label(label)
+                                .secondary()
+                                .compact()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if upload {
                                         this.sync_upload(window, cx);
@@ -1767,21 +1885,17 @@ impl Editor {
                     .gap(px(10.0))
                     .pb(px(6.0))
                     .child(
-                        div()
-                            .id("workspace-tool-history")
-                            .text_size(px(11.0))
-                            .text_color(theme.link)
-                            .cursor_pointer()
-                            .child(i18n.t("menu_file_version_history", &[]))
+                        Button::new("workspace-tool-history")
+                            .label(i18n.t("menu_file_version_history", &[]))
+                            .ghost()
+                            .compact()
                             .on_click(cx.listener(|this, _, _, cx| this.open_version_history(cx))),
                     )
                     .child(
-                        div()
-                            .id("workspace-tool-attachments")
-                            .text_size(px(11.0))
-                            .text_color(theme.link)
-                            .cursor_pointer()
-                            .child(i18n.t("menu_file_attachments", &[]))
+                        Button::new("workspace-tool-attachments")
+                            .label(i18n.t("menu_file_attachments", &[]))
+                            .ghost()
+                            .compact()
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.open_attachments(window, cx)
@@ -2082,7 +2196,7 @@ fn render_workspace_file_row(
     let hover_bg = theme.border;
     let row_depth = row.depth;
 
-    div()
+    let row_element = div()
         .id(("ws-file-row", ix))
         .debug_selector(move || format!("ws-tree-row-{ix}"))
         .h(px(WORKSPACE_ROW_HEIGHT))
@@ -2136,8 +2250,62 @@ fn render_workspace_file_row(
                         })
                         .child(label),
                 ),
-        )
-        .into_any_element()
+        );
+    // 文件行支持右键菜单：定位文件与就地重命名。
+    let menu_path = match &row.node.kind {
+        WorkspaceTreeKind::MarkdownFile(path) => Some(path.clone()),
+        WorkspaceTreeKind::Directory(_) | WorkspaceTreeKind::Heading { .. } => None,
+    };
+    match menu_path {
+        Some(path) => row_element
+            .context_menu(move |menu, _window, cx| {
+                let i18n = cx.global::<I18nManager>().snapshot();
+                let reveal_path = path.clone();
+                let rename_path = path.clone();
+                menu.item(
+                    PopupMenuItem::new(i18n.t("workspace_reveal_file", &[]))
+                        .on_click(move |_, _, _cx| reveal_in_file_manager(&reveal_path)),
+                )
+                .item(
+                    PopupMenuItem::new(i18n.t("workspace_rename_file", &[])).on_click(
+                        move |_, _, cx| {
+                            cx.dispatch_action(&crate::components::StartWorkspaceRename {
+                                path: rename_path.to_string_lossy().to_string(),
+                            });
+                        },
+                    ),
+                )
+            })
+            .into_any_element(),
+        None => row_element.into_any_element(),
+    }
+}
+
+/// 在系统文件管理器中定位文件（失败静默：只是便捷操作）。
+fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+    }
 }
 
 /// 判断路径是否为 Markdown 文件（`md` 后缀）。

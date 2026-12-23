@@ -155,6 +155,15 @@ pub struct OpenRecentFile {
     pub path: String,
 }
 
+/// 在工作区文件树里就地重命名指定文件。
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, rgpui::Action)]
+#[action(namespace = rumark)]
+#[serde(deny_unknown_fields)]
+pub struct StartWorkspaceRename {
+    /// 要重命名的文件路径。
+    pub path: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// 快捷键分组。
 pub(crate) enum ShortcutCategory {
