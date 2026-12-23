@@ -950,22 +950,34 @@ impl Editor {
         roots
     }
 
-    /// 跟随双向链接 `[[页面名]]`：优先激活已打开同一文件的窗口，否则在工作区查找并打开。
+    /// 跟随双向链接 `[[页面名]]` 或块引用 `[[页面名#标题]]`。
+    ///
+    /// 优先激活已打开同一文件的窗口，否则在工作区查找并打开；带 `#片段` 时
+    /// 打开后定位到匹配的标题（没有匹配标题则退回文档开头）。
     pub(crate) fn follow_wiki_link(
         &mut self,
         target: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (document, fragment) = crate::wiki_link::split_wiki_target(target);
         let roots = self.wiki_link_roots();
-        let cache = cx.default_global::<crate::wiki_link::WikiLinkCache>();
-        let Some(entry) = cache.resolve(&roots, target) else {
+        // `[[#标题]]`：文档部分是当前文档；否则在工作区查找目标文档。
+        let path = if document.trim().is_empty() {
+            self.file_path.clone()
+        } else {
+            let cache = cx.default_global::<crate::wiki_link::WikiLinkCache>();
+            cache.resolve(&roots, document).map(|entry| entry.path)
+        };
+        let Some(path) = path else {
             let detail = cx
                 .global::<crate::i18n::I18nManager>()
                 .t("message_wiki_link_not_found", &[("target", target)]);
             self.show_drop_open_failed_prompt(detail, window, cx);
             return;
         };
+        // 片段定位复用搜索命中的待定位机制：等文档就绪后选中标题行。
+        let reveal = fragment.and_then(|fragment| locate_wiki_fragment(&path, fragment));
 
         // 跳过正在更新的当前窗口：窗口在更新栈上时不允许再次读取。
         let current_window_id = window.window_handle().window_id();
@@ -977,15 +989,39 @@ impl Editor {
             .find(|other| {
                 other
                     .read_with(cx, |editor, _| {
-                        editor.file_path.as_deref() == Some(entry.path.as_path())
+                        editor.file_path.as_deref() == Some(path.as_path())
                     })
                     .unwrap_or(false)
             });
         if let Some(other) = matching_window {
-            let _ = other.update(cx, |_, window, _| window.activate_window());
+            let _ = other.update(cx, |other_editor, window, _cx| {
+                if let Some((line, query)) = reveal.clone() {
+                    other_editor.pending_reveal = Some(PendingReveal {
+                        path: path.clone(),
+                        query,
+                        line,
+                        match_case: false,
+                        whole_word: false,
+                    });
+                }
+                window.activate_window();
+            });
             return;
         }
-        self.open_workspace_file(entry.path, window, cx);
+        if let Some((line, query)) = reveal {
+            self.pending_reveal = Some(PendingReveal {
+                path: path.clone(),
+                query,
+                line,
+                match_case: false,
+                whole_word: false,
+            });
+        }
+        if self.file_path.as_deref() == Some(path.as_path()) {
+            self.apply_pending_reveal(cx);
+            return;
+        }
+        self.open_workspace_file(path, window, cx);
     }
 
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
@@ -2182,6 +2218,35 @@ fn is_closing_fence(trimmed: &str, marker: char, len: usize) -> bool {
     count >= len && trimmed[count..].trim().is_empty()
 }
 
+/// 在目标文档中定位块引用片段：优先匹配标题文本，其次匹配首个包含该文本的行。
+///
+/// 返回（1 基行号, 用于高亮的查询词）。
+fn locate_wiki_fragment(path: &Path, fragment: &str) -> Option<(usize, String)> {
+    let text = super::read_markdown_file(path).ok()?;
+    let wanted = fragment
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut fallback = None;
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = rest.trim_start_matches('#').trim();
+            if heading.to_lowercase() == wanted {
+                return Some((index + 1, heading.to_string()));
+            }
+        }
+        if fallback.is_none() && trimmed.to_lowercase().contains(&wanted) {
+            fallback = Some((index + 1, fragment.trim().to_string()));
+        }
+    }
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2190,9 +2255,9 @@ mod tests {
         WORKSPACE_SEARCH_MAX_HITS, WorkspaceSearchOptions, WorkspaceSelection, WorkspaceState,
         WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
         clamp_workspace_panel_resize_width, collect_workspace_tags, find_outline_line,
-        flatten_file_tree, load_workspace_directory, locate_source_match, outline_tree_item,
-        prune_outline_state, scan_workspace_dir, scan_workspace_dir_at, search_workspace,
-        workspace_panel_width_for_viewport,
+        flatten_file_tree, load_workspace_directory, locate_source_match, locate_wiki_fragment,
+        outline_tree_item, prune_outline_state, scan_workspace_dir, scan_workspace_dir_at,
+        search_workspace, workspace_panel_width_for_viewport,
     };
     use std::collections::HashSet;
     use std::fs;
@@ -2202,6 +2267,23 @@ mod tests {
 
     use super::super::Editor;
     use crate::components::InlineTextTree;
+
+    #[test]
+    fn wiki_fragment_locates_heading_then_any_line() {
+        let path =
+            std::env::temp_dir().join(format!("rumark-fragment-{}.md", uuid::Uuid::new_v4()));
+        fs::write(&path, "# 第一章\n\n正文\n\n## 小节 A\n\n目标内容\n").expect("write md");
+        assert_eq!(
+            locate_wiki_fragment(&path, "小节 a"),
+            Some((5, "小节 A".to_string()))
+        );
+        assert_eq!(
+            locate_wiki_fragment(&path, "目标内容"),
+            Some((7, "目标内容".to_string()))
+        );
+        assert_eq!(locate_wiki_fragment(&path, "不存在"), None);
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn workspace_tag_collection_counts_front_matter_tags() {

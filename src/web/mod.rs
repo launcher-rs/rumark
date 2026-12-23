@@ -2656,26 +2656,48 @@ impl WebApp {
         }
     }
 
-    /// 跟随双向链接 `[[页面名]]`：切换到同名（或路径后缀匹配）的已打开 tab。
+    /// 跟随双向链接 `[[页面名]]` 或块引用 `[[页面名#标题]]`：切换到匹配的已打开 tab，
+    /// 带片段时再跳到对应标题。
     ///
     /// Web 没有工作区目录扫描能力，只能在已打开文档中查找；找不到时在状态栏提示。
     fn follow_wiki_link(&mut self, target: &str) {
-        let normalized = crate::wiki_link::normalize_wiki_target(target);
-        let hit = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, tab)| {
-                crate::wiki_link::wiki_match_score(&normalized, &tab.name)
-                    .map(|score| (score, index))
-            })
-            .min_by_key(|(score, _)| *score);
-        if let Some((_, index)) = hit {
-            self.activate_tab(index, true);
+        let (document, fragment) = crate::wiki_link::split_wiki_target(target);
+        // `[[#标题]]`：文档部分是当前 tab。
+        let index = if document.trim().is_empty() {
+            Some(self.active_tab)
+        } else {
+            let normalized = crate::wiki_link::normalize_wiki_target(document);
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    crate::wiki_link::wiki_match_score(&normalized, &tab.name)
+                        .map(|score| (score, index))
+                })
+                .min_by_key(|(score, _)| *score)
+                .map(|(_, index)| index)
+        };
+        let Some(index) = index else {
+            let message = self.t_args("web_status_wiki_not_found", &[("target", target)]);
+            self.status.set_text_content(Some(&message));
             return;
+        };
+        self.activate_tab(index, true);
+        if let Some(fragment) = fragment {
+            // 与桌面一致：优先精确匹配标题文本。
+            let markdown = self.tabs[index].markdown.clone();
+            let wanted = fragment
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .to_lowercase();
+            if let Some(heading_index) = markdown::headings(&markdown)
+                .iter()
+                .position(|heading| heading.text.trim().to_lowercase() == wanted)
+            {
+                self.goto_outline(heading_index);
+            }
         }
-        let message = self.t_args("web_status_wiki_not_found", &[("target", target)]);
-        self.status.set_text_content(Some(&message));
     }
 
     fn activate_tab(&mut self, index: usize, commit: bool) {

@@ -21,6 +21,18 @@ pub(crate) fn wiki_target_from_open_target(open_target: &str) -> Option<&str> {
     open_target.strip_prefix(WIKI_LINK_SCHEME)
 }
 
+/// 拆分 `文档#片段`（块引用语法）：返回（文档部分, 可选的片段）。
+///
+/// `#` 之后为空时视为没有片段，整串按文档名处理。
+pub(crate) fn split_wiki_target(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('#') {
+        Some((document, fragment)) if !fragment.trim().is_empty() => {
+            (document, Some(fragment.trim()))
+        }
+        _ => (raw, None),
+    }
+}
+
 /// 规范化 `[[目标]]`：去首尾空白、统一路径分隔符、去掉前导 `./`、`../` 与 `.md` 后缀，转小写供比较。
 pub(crate) fn normalize_wiki_target(raw: &str) -> String {
     let mut target = raw.trim().replace('\\', "/");
@@ -320,9 +332,10 @@ mod native {
     impl rgpui::Global for WikiLinkCache {}
 
     impl WikiLinkCache {
-        /// 按顺序在候选根目录中查找页面名对应的文档。
+        /// 按顺序在候选根目录中查找页面名对应的文档（`文档#片段` 只按文档部分匹配）。
         pub(crate) fn resolve(&self, roots: &[PathBuf], target: &str) -> Option<WikiLinkEntry> {
-            let normalized = normalize_wiki_target(target);
+            let (document, _fragment) = super::split_wiki_target(target);
+            let normalized = normalize_wiki_target(document);
             if normalized.is_empty() {
                 return None;
             }
@@ -406,6 +419,15 @@ pub(crate) use native::WikiLinkCache;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_document_and_fragment() {
+        assert_eq!(split_wiki_target("笔记#小节 A"), ("笔记", Some("小节 A")));
+        assert_eq!(split_wiki_target(" 笔记.md "), (" 笔记.md ", None));
+        assert_eq!(split_wiki_target("笔记#"), ("笔记#", None));
+        // 只有片段：文档部分为空，调用方按「当前文档」处理。
+        assert_eq!(split_wiki_target("#只有片段"), ("", Some("只有片段")));
+    }
 
     #[test]
     fn normalizes_wiki_targets_consistently() {
