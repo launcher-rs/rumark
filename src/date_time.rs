@@ -17,12 +17,27 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// 当前 Unix 毫秒时间。
+///
+/// wasm32-unknown-unknown 没有系统时钟（`SystemTime::now` 会 panic），
+/// 浏览器里改用 JS 的 `Date.now()`。
+fn now_millis() -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        js_sys::Date::now().max(0.0) as u64
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
 /// 当前 UTC 时间：(年, 月, 日, 时, 分, 秒)。
 pub(crate) fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let secs = now_millis() / 1000;
     let days = (secs / 86_400) as i64;
     let rest = secs % 86_400;
     let (year, month, day) = civil_from_days(days);
