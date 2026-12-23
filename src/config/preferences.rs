@@ -314,6 +314,8 @@ pub(crate) struct AppPreferences {
     pub(crate) line_height: f32,
     /// 正文字号（px，默认 17）。
     pub(crate) font_size: f32,
+    /// 界面与导出的字体族（空串表示跟随系统默认）。
+    pub(crate) font_family: String,
     /// 是否记录版本快照（默认开启）。
     pub(crate) snapshot_enabled: bool,
     /// 每个文档最多保留的快照数。
@@ -357,6 +359,7 @@ impl Default for AppPreferences {
             content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
             line_height: LINE_HEIGHT_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
+            font_family: String::new(),
             snapshot_enabled: true,
             snapshot_max_count: SNAPSHOT_COUNT_DEFAULT,
             snapshot_max_age_days: SNAPSHOT_AGE_DEFAULT,
@@ -602,6 +605,7 @@ struct EditorPreferencesFile {
     content_width_scale: f64,
     line_height: f64,
     font_size: f64,
+    font_family: String,
     snapshot_enabled: bool,
     snapshot_max_count: u32,
     snapshot_max_age_days: u32,
@@ -704,6 +708,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 content_width_scale: layout_toml_float(value.content_width_scale),
                 line_height: layout_toml_float(value.line_height),
                 font_size: layout_toml_float(value.font_size),
+                font_family: value.font_family.clone(),
                 snapshot_enabled: value.snapshot_enabled,
                 snapshot_max_count: value.snapshot_max_count,
                 snapshot_max_age_days: value.snapshot_max_age_days,
@@ -969,6 +974,11 @@ fn app_preferences_from_toml_value(
             .and_then(|editor| editor.get(key))
             .and_then(|value| value.as_integer())
     };
+    let font_family = editor_table
+        .and_then(|editor| editor.get("font_family"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
     let snapshot_enabled = editor_bool("snapshot_enabled").unwrap_or(true);
     let snapshot_max_count = editor_int("snapshot_max_count")
         .map(|value| {
@@ -1121,6 +1131,7 @@ fn app_preferences_from_toml_value(
         content_width_scale: layout.content_width_scale,
         line_height: layout.line_height,
         font_size: layout.font_size,
+        font_family,
         snapshot_enabled,
         snapshot_max_count,
         snapshot_max_age_days,
@@ -1311,6 +1322,7 @@ pub(crate) fn save_preferences_from_window(
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
     snapshots: &SnapshotPreferences,
+    font_family: &str,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1328,6 +1340,7 @@ pub(crate) fn save_preferences_from_window(
         publish_dir,
         image_upload,
         snapshots,
+        font_family,
         &dirs,
     )
 }
@@ -1349,6 +1362,7 @@ fn save_preferences_from_window_with_dirs(
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
     snapshots: &SnapshotPreferences,
+    font_family: &str,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1391,6 +1405,7 @@ fn save_preferences_from_window_with_dirs(
     preferences.snapshot_max_age_days = snapshots
         .max_age_days
         .clamp(SNAPSHOT_AGE_MIN, SNAPSHOT_AGE_MAX);
+    preferences.font_family = font_family.trim().to_string();
     // 密码不做 trim：首尾字符也可能是密码的一部分。
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
@@ -1496,6 +1511,9 @@ pub(crate) struct PreferencesWindow {
     /// 版本快照设置草稿与保存基线。
     snapshots: SnapshotPreferences,
     saved_snapshots: SnapshotPreferences,
+    /// 字体族草稿与保存基线（空串为系统默认）。
+    font_family: String,
+    saved_font_family: String,
     snapshot_count_slider: Entity<SliderState>,
     snapshot_age_slider: Entity<SliderState>,
 }
@@ -1624,6 +1642,7 @@ impl PreferencesWindow {
             },
         )
         .detach();
+        let font_family = preferences.font_family.clone();
         let snapshots = SnapshotPreferences {
             enabled: preferences.snapshot_enabled,
             max_count: preferences.snapshot_max_count,
@@ -1800,6 +1819,8 @@ impl PreferencesWindow {
             snapshots,
             snapshot_count_slider,
             snapshot_age_slider,
+            saved_font_family: font_family.clone(),
+            font_family,
             saved_image_upload: image_upload.clone(),
             image_upload,
             upload_endpoint_input,
@@ -1831,6 +1852,7 @@ impl PreferencesWindow {
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
             || self.image_upload != self.saved_image_upload
             || self.snapshots != self.saved_snapshots
+            || self.font_family != self.saved_font_family
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -2028,6 +2050,7 @@ impl PreferencesWindow {
             &self.publish_dir,
             &self.image_upload,
             &self.snapshots,
+            &self.font_family,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -2095,6 +2118,7 @@ impl PreferencesWindow {
             settings.use_mirrors = preferences.use_mirrors;
             settings.snapshot_enabled = preferences.snapshot_enabled;
         });
+        crate::theme::apply_font_family(cx, &preferences.font_family);
         cx.refresh_windows();
         window.activate_window();
         self.focus_handle.focus(window, cx);
@@ -2121,6 +2145,7 @@ impl PreferencesWindow {
         self.saved_publish_dir = self.publish_dir.clone();
         self.saved_image_upload = self.image_upload.clone();
         self.saved_snapshots = self.snapshots;
+        self.saved_font_family = self.font_family.clone();
         cx.notify();
     }
 
@@ -2371,9 +2396,44 @@ impl PreferencesWindow {
         &self,
         theme: &Theme,
         i18n: &crate::i18n::I18nSnapshot,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &ThemeTypography::DEFAULT;
+        // 字体族下拉：首项为系统默认，其余来自系统已安装字体。
+        let mut font_names: Vec<String> = cx.text_system().all_font_names();
+        font_names.sort_by_key(|name| name.to_lowercase());
+        font_names.dedup();
+        let default_label = i18n.t("pref_layout_font_default", &[]);
+        let mut font_labels: Vec<SharedString> = vec![SharedString::from(default_label)];
+        font_labels.extend(font_names.iter().cloned().map(SharedString::from));
+        let selected_font = if self.font_family.trim().is_empty() {
+            Some(0)
+        } else {
+            font_names
+                .iter()
+                .position(|name| name == self.font_family.trim())
+                .map(|index| index + 1)
+        };
+        let font_entity = cx.entity();
+        let font_names_for_change = font_names.clone();
+        let font_select = Select::new(font_labels)
+            .id("preferences-font-family")
+            .selected(selected_font)
+            .w(px(280.0))
+            .on_change(move |index, _, _, cx| {
+                let family = if index == 0 {
+                    String::new()
+                } else {
+                    font_names_for_change
+                        .get(index.saturating_sub(1))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                font_entity.update(cx, |this, cx| {
+                    this.font_family = family;
+                    cx.notify();
+                });
+            });
         let slider_row = |label: String, value: String, slider: &Entity<SliderState>| -> Div {
             div()
                 .w_full()
@@ -2423,6 +2483,11 @@ impl PreferencesWindow {
                 i18n.t("pref_layout_font_size", &[]),
                 font_size_value,
                 &self.font_size_slider,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_layout_font_family", &[]),
+                font_select,
+                theme,
             ))
             .child(
                 div()
@@ -3830,6 +3895,7 @@ mod tests {
             "",
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
+            "",
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3906,6 +3972,7 @@ mod tests {
             content_width_scale: 1.2,
             line_height: 1.9,
             font_size: 18.5,
+            font_family: String::new(),
             snapshot_enabled: true,
             snapshot_max_count: 20,
             snapshot_max_age_days: 30,
@@ -4058,6 +4125,7 @@ mod tests {
             content_width_scale: 1.0,
             line_height: 1.6,
             font_size: 17.0,
+            font_family: String::new(),
             snapshot_enabled: true,
             snapshot_max_count: 20,
             snapshot_max_age_days: 30,
@@ -4097,6 +4165,7 @@ mod tests {
             "",
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
+            "",
             &dirs,
         )
         .expect("window preferences should save");
@@ -4167,6 +4236,7 @@ mod tests {
             "",
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
+            "",
             &dirs,
         )
         .expect("window preferences should save");

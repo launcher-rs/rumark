@@ -257,6 +257,43 @@ fn system_cjk_font() -> Option<(Vec<u8>, usize, String)> {
     None
 }
 
+/// 用户选择的界面字体对应的字体文件（尽力匹配常见中文字体族）。
+///
+/// 只做文件名映射：真正的可用性仍由后续读盘判断，匹配不到就返回空列表。
+#[cfg(target_os = "windows")]
+fn preferred_font_files(fonts_dir: &str) -> Vec<(String, usize)> {
+    let Ok(preferences) = crate::config::read_app_preferences() else {
+        return Vec::new();
+    };
+    let family = preferences.font_family.to_lowercase();
+    if family.trim().is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<(&str, usize)> = if family.contains("yahei") || family.contains("雅黑") {
+        vec![("msyh.ttc", 0)]
+    } else if family.contains("simsun") || family.contains("宋体") {
+        vec![("simsun.ttc", 0)]
+    } else if family.contains("simhei") || family.contains("黑体") {
+        vec![("simhei.ttf", 0)]
+    } else if family.contains("kaiti") || family.contains("楷体") {
+        vec![("simkai.ttf", 0)]
+    } else if family.contains("fangsong") || family.contains("仿宋") {
+        vec![("simfang.ttf", 0)]
+    } else if family.contains("noto") {
+        vec![
+            ("NotoSansSC-VF.ttf", 0),
+            ("NotoSansSC-Regular.ttf", 0),
+            ("NotoSansSC-Regular.otf", 0),
+        ]
+    } else {
+        Vec::new()
+    };
+    names
+        .into_iter()
+        .map(|(name, index)| (format!("{fonts_dir}\\{name}"), index))
+        .collect()
+}
+
 /// 各平台系统目录的中文字体候选（OFL 的 Noto 优先，避免商用字体嵌入争议）。
 fn system_cjk_candidates() -> Vec<(String, usize)> {
     #[cfg(target_os = "windows")]
@@ -264,17 +301,20 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         let dir = std::env::var("SystemRoot")
             .map(|root| format!("{root}\\Fonts"))
             .unwrap_or_else(|_| "C:\\Windows\\Fonts".to_string());
-        let mut candidates: Vec<(String, usize)> = [
-            ("NotoSansSC-Regular.ttf", 0),
-            ("NotoSansSC-Regular.otf", 0),
-            ("NotoSansSC-VF.ttf", 0),
-            ("msyh.ttc", 0),
-            ("simsun.ttc", 0),
-            ("simhei.ttf", 0),
-        ]
-        .into_iter()
-        .map(|(name, index)| (format!("{dir}\\{name}"), index))
-        .collect();
+        // 用户在偏好里选过界面字体时，优先用同名字体，让导出观感一致。
+        let mut candidates: Vec<(String, usize)> = preferred_font_files(&dir);
+        candidates.extend(
+            [
+                ("NotoSansSC-Regular.ttf", 0),
+                ("NotoSansSC-Regular.otf", 0),
+                ("NotoSansSC-VF.ttf", 0),
+                ("msyh.ttc", 0),
+                ("simsun.ttc", 0),
+                ("simhei.ttf", 0),
+            ]
+            .into_iter()
+            .map(|(name, index)| (format!("{dir}\\{name}"), index)),
+        );
         // 用户级安装的字体落在 LocalAppData，不一定同步进系统字体目录。
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             for (name, index) in [

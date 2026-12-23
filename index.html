@@ -727,7 +727,11 @@
         background: var(--border);
       }
 
-      /* 右键菜单分组：默认收起，点击标题展开，缩短菜单长度。 */
+      /* 右键菜单分组：默认收起，点击标题向右浮出子菜单（右侧放不下时向左）。 */
+      .menu-group {
+        position: relative;
+      }
+
       .menu-group-toggle {
         display: flex;
         align-items: center;
@@ -746,9 +750,23 @@
       }
 
       .menu-group-items {
+        position: absolute;
+        top: -4px;
+        left: calc(100% + 4px);
+        z-index: 30;
         display: flex;
         flex-direction: column;
-        padding-left: 10px;
+        min-width: 168px;
+        padding: 4px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--panel);
+        box-shadow: 0 8px 24px var(--shadow);
+      }
+
+      .menu-group-items.flip {
+        right: calc(100% + 4px);
+        left: auto;
       }
 
       .menu-group-items[hidden] {

@@ -96,6 +96,20 @@ pub fn init(cx: &mut App, theme_id: &str) {
     rgpui::theme::init(cx);
     load_persisted_theme_configs(cx);
     set_theme_by_id(cx, theme_id);
+    // 用户选择过字体族就覆盖主题默认（空串跟随系统）。
+    if let Ok(preferences) = crate::config::read_app_preferences() {
+        apply_font_family(cx, &preferences.font_family);
+    }
+}
+
+/// 把字体族应用到全局主题；空串恢复框架默认。
+pub fn apply_font_family(cx: &mut App, family: &str) {
+    let family = family.trim();
+    Theme::global_mut(cx).font_family = if family.is_empty() {
+        ".SystemUIFont".into()
+    } else {
+        family.into()
+    };
 }
 
 /// 按标识切换主题：内置走默认明暗主题，自定义包走注册表按名称应用；未知标识返回 `false`。

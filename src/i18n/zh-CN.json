@@ -157,6 +157,8 @@
   "pref_layout_content_width": "编辑区宽度",
   "pref_layout_line_height": "正文行距",
   "pref_layout_font_size": "正文字号",
+  "pref_layout_font_family": "界面字体",
+  "pref_layout_font_default": "系统默认",
   "pref_layout_hint": "拖动滑块即可实时预览，保存后生效并持久化；取消会恢复原设置。",
   "pref_nav_shortcuts": "快捷键",
   "pref_startup_label": "启动选项",

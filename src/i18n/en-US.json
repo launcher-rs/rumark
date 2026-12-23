@@ -160,6 +160,8 @@
   "pref_layout_content_width": "Content width",
   "pref_layout_line_height": "Line height",
   "pref_layout_font_size": "Font size",
+  "pref_layout_font_family": "UI font",
+  "pref_layout_font_default": "System default",
   "pref_layout_hint": "Drag the sliders to preview changes live. Saving persists them; cancel restores the previous values.",
   "pref_nav_image": "Image",
   "pref_nav_export": "Export",

@@ -929,7 +929,7 @@ impl WebApp {
                 let Some(el) = event_element(&node) else {
                     return;
                 };
-                // 分组标题：展开 / 收起该组，不触发具体动作。
+                // 分组标题：向右（空间不足时向左）浮出二级菜单，不触发具体动作。
                 if let Some(toggle) = el.closest(".menu-group-toggle").ok().flatten() {
                     let group = attr(&toggle, "data-group");
                     let menu = app.borrow();
@@ -939,12 +939,39 @@ impl WebApp {
                     else {
                         return;
                     };
-                    if items.has_attribute("hidden") {
+                    let opening = items.has_attribute("hidden");
+                    // 一次只保留一个二级菜单。
+                    if let Ok(nodes) = menu.context_menu.query_selector_all(".menu-group-items") {
+                        for index in 0..nodes.length() {
+                            if let Some(node) = nodes.get(index)
+                                && let Some(other) = node.dyn_ref::<HtmlElement>()
+                            {
+                                other.set_hidden(true);
+                            }
+                        }
+                    }
+                    if let Ok(nodes) = menu.context_menu.query_selector_all(".menu-group-toggle") {
+                        for index in 0..nodes.length() {
+                            if let Some(node) = nodes.get(index)
+                                && let Some(other) = node.dyn_ref::<HtmlElement>()
+                            {
+                                other.remove_attribute("data-expanded").ok();
+                            }
+                        }
+                    }
+                    if opening {
+                        // 右边缘放不下时翻到左侧展开。
+                        let rect = toggle.get_bounding_client_rect();
+                        let viewport_width = web_sys::window()
+                            .and_then(|window| window.inner_width().ok())
+                            .and_then(|value| value.as_f64())
+                            .unwrap_or(1024.0);
+                        items
+                            .class_list()
+                            .toggle_with_force("flip", rect.right() + 190.0 > viewport_width)
+                            .ok();
                         items.remove_attribute("hidden").ok();
                         toggle.set_attribute("data-expanded", "true").ok();
-                    } else {
-                        items.set_attribute("hidden", "").ok();
-                        toggle.remove_attribute("data-expanded").ok();
                     }
                     return;
                 }
@@ -4407,6 +4434,7 @@ const SHELL: &str = r#"
     <button data-context="copy" data-scope="text" data-i18n="web_ctx_copy"></button>
     <button data-context="paste" data-scope="text" data-i18n="web_ctx_paste"></button>
     <button data-context="select-all" data-scope="text" data-i18n="web_ctx_select_all"></button>
+    <div class="menu-group">
     <button class="menu-group-toggle" data-scope="live" data-group="format" data-i18n="web_ctx_group_format"></button>
     <div class="menu-group-items" data-group="format" hidden>
       <button data-context="bold" data-scope="live" data-i18n="web_ctx_bold"></button>
@@ -4420,6 +4448,8 @@ const SHELL: &str = r#"
       <button data-context="rule" data-scope="live" data-i18n="web_ctx_rule"></button>
       <button data-context="table" data-scope="live" data-i18n="web_ctx_table"></button>
     </div>
+    </div>
+    <div class="menu-group">
     <button class="menu-group-toggle" data-scope="table" data-group="table" data-i18n="web_ctx_group_table"></button>
     <div class="menu-group-items" data-group="table" hidden>
       <button data-context="row-above" data-scope="table" data-i18n="web_ctx_row_above"></button>
@@ -4435,6 +4465,8 @@ const SHELL: &str = r#"
       <button data-context="col-delete" data-scope="table" data-i18n="web_ctx_col_delete"></button>
       <button data-context="table-delete" data-scope="table" data-i18n="web_ctx_table_delete"></button>
     </div>
+    </div>
+    <div class="menu-group">
     <button class="menu-group-toggle" data-scope="source" data-group="insert" data-i18n="web_ctx_group_insert"></button>
     <div class="menu-group-items" data-group="insert" hidden>
       <button data-context="insert-heading" data-scope="source" data-i18n="web_ctx_insert_heading"></button>
@@ -4443,6 +4475,7 @@ const SHELL: &str = r#"
       <button data-context="insert-quote" data-scope="source" data-i18n="web_ctx_insert_quote"></button>
       <button data-context="insert-code" data-scope="source" data-i18n="web_ctx_insert_code"></button>
       <button data-context="insert-table" data-scope="source" data-i18n="web_ctx_insert_table"></button>
+    </div>
     </div>
   </div>
   <div class="dialog-backdrop" id="close-dialog-backdrop" hidden>
