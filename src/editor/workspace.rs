@@ -1594,8 +1594,8 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
-        // 工具入口：版本历史与附件管理（从文件菜单移入工作区）。
-        if self.file_path.is_some() {
+        // 工具入口：版本历史与附件管理（各自开独立窗口，Android 单窗口下不提供）。
+        if cfg!(not(target_os = "android")) && self.file_path.is_some() {
             panel =
                 panel.child(
                     div()
