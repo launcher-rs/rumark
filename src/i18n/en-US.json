@@ -189,6 +189,7 @@
   "pref_nav_export": "Export",
   "pref_nav_sync": "Sync",
   "pref_sync_git_enabled": "Enable workspace Git integration",
+  "pref_sync_webdav_enabled": "Enable WebDAV sync",
   "pref_sync_url": "WebDAV URL (empty disables)",
   "pref_sync_username": "WebDAV username",
   "pref_sync_password": "WebDAV password",

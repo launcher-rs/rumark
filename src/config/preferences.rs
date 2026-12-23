@@ -252,6 +252,7 @@ impl Default for PdfPreferences {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SyncPreferences {
     pub(crate) git_enabled: bool,
+    pub(crate) webdav_enabled: bool,
     pub(crate) url: String,
     pub(crate) username: String,
     pub(crate) password: String,
@@ -261,6 +262,7 @@ impl Default for SyncPreferences {
     fn default() -> Self {
         Self {
             git_enabled: true,
+            webdav_enabled: false,
             url: String::new(),
             username: String::new(),
             password: String::new(),
@@ -326,6 +328,8 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_token: String,
     /// 是否启用工作区 Git 集成（默认开启，关闭后不显示 Git 行）。
     pub(crate) git_enabled: bool,
+    /// 是否启用 WebDAV 同步。
+    pub(crate) webdav_enabled: bool,
     /// WebDAV 同步目录地址（空串表示未配置）。
     pub(crate) sync_url: String,
     /// WebDAV 用户名。
@@ -362,6 +366,7 @@ impl Default for AppPreferences {
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
             git_enabled: true,
+            webdav_enabled: false,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),
@@ -412,7 +417,7 @@ impl EditorSettings {
                         }
                         .sanitized(),
                         p.git_enabled,
-                        !p.sync_url.trim().is_empty(),
+                        p.webdav_enabled && !p.sync_url.trim().is_empty(),
                     )
                 })
                 .unwrap_or((
@@ -593,6 +598,7 @@ struct PreferencesFile {
 #[derive(Serialize)]
 struct SyncPreferencesFile {
     git_enabled: bool,
+    webdav_enabled: bool,
     url: String,
     username: String,
     password: String,
@@ -748,6 +754,7 @@ impl From<&AppPreferences> for PreferencesFile {
             },
             sync: SyncPreferencesFile {
                 git_enabled: value.git_enabled,
+                webdav_enabled: value.webdav_enabled,
                 url: value.sync_url.clone(),
                 username: value.sync_username.clone(),
                 password: value.sync_password.clone(),
@@ -1122,6 +1129,11 @@ fn app_preferences_from_toml_value(
         .and_then(|sync| sync.get("git_enabled"))
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
+    let webdav_enabled = value
+        .get("sync")
+        .and_then(|sync| sync.get("webdav_enabled"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let sync_url = sync_text("url");
     let sync_username = sync_text("username");
     let sync_password = sync_text("password");
@@ -1150,6 +1162,7 @@ fn app_preferences_from_toml_value(
         image_upload_field,
         image_upload_token,
         git_enabled,
+        webdav_enabled,
         sync_url,
         sync_username,
         sync_password,
@@ -1406,6 +1419,7 @@ fn save_preferences_from_window_with_dirs(
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
     preferences.git_enabled = sync.git_enabled;
+    preferences.webdav_enabled = sync.webdav_enabled;
     preferences.sync_url = sync.url.trim().to_string();
     preferences.sync_username = sync.username.trim().to_string();
     // 密码不做 trim：首尾字符也可能是密码的一部分。
@@ -1646,6 +1660,7 @@ impl PreferencesWindow {
         .detach();
         let sync = SyncPreferences {
             git_enabled: preferences.git_enabled,
+            webdav_enabled: preferences.webdav_enabled,
             url: preferences.sync_url.clone(),
             username: preferences.sync_username.clone(),
             password: preferences.sync_password.clone(),
@@ -1929,6 +1944,17 @@ impl PreferencesWindow {
                     cx.notify();
                 });
             });
+        let webdav_entity = cx.entity();
+        let webdav_enabled = self.sync.webdav_enabled;
+        let webdav_toggle = Switch::new(ElementId::Name("preferences-toggle-webdav".into()))
+            .checked(webdav_enabled)
+            .color(theme.button_primary)
+            .on_change(move |value: bool, _, cx| {
+                webdav_entity.update(cx, |this, cx| {
+                    this.sync.webdav_enabled = value;
+                    cx.notify();
+                });
+            });
         Self::settings_page(
             "preferences-page-sync",
             div()
@@ -1939,6 +1965,11 @@ impl PreferencesWindow {
                 .child(Self::setting_row(
                     &i18n.t("pref_sync_git_enabled", &[]),
                     toggle,
+                    theme,
+                ))
+                .child(Self::setting_row(
+                    &i18n.t("pref_sync_webdav_enabled", &[]),
+                    webdav_toggle,
                     theme,
                 ))
                 .child(Self::setting_row(
@@ -2176,7 +2207,8 @@ impl PreferencesWindow {
             settings.custom_mirrors = preferences.custom_mirrors.clone();
             settings.use_mirrors = preferences.use_mirrors;
             settings.git_enabled = preferences.git_enabled;
-            settings.webdav_configured = !preferences.sync_url.trim().is_empty();
+            settings.webdav_configured =
+                preferences.webdav_enabled && !preferences.sync_url.trim().is_empty();
         });
         cx.refresh_windows();
         window.activate_window();
@@ -3954,6 +3986,7 @@ mod tests {
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
             git_enabled: true,
+            webdav_enabled: false,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),
@@ -4107,6 +4140,7 @@ mod tests {
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
             git_enabled: true,
+            webdav_enabled: false,
             sync_url: String::new(),
             sync_username: String::new(),
             sync_password: String::new(),

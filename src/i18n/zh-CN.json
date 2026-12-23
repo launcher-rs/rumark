@@ -395,6 +395,7 @@
   "pref_nav_export": "导出",
   "pref_nav_sync": "同步",
   "pref_sync_git_enabled": "启用工作区 Git 集成",
+  "pref_sync_webdav_enabled": "启用 WebDAV 同步",
   "pref_sync_url": "WebDAV 地址（留空不启用）",
   "pref_sync_username": "WebDAV 用户名",
   "pref_sync_password": "WebDAV 密码",
