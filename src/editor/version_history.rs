@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rgpui::components::Select;
+use rgpui::input_ui::{Input, InputState};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::title_bar::TitleBar;
 use rgpui::*;
@@ -24,6 +25,41 @@ const MAX_SNAPSHOTS: usize = 20;
 const MAX_SNAPSHOT_AGE_DAYS: u64 = 30;
 /// 差异计算的行数上限：超过时退化为整段替换，避免 O(n·m) 表撑爆内存。
 const MAX_DIFF_LINES: usize = 1200;
+
+/// 快照保留策略（偏好设置可自定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotRetention {
+    /// 是否记录快照。
+    pub(crate) enabled: bool,
+    /// 每个文档最多保留的份数。
+    pub(crate) max_count: usize,
+    /// 最长保留天数。
+    pub(crate) max_age_days: u64,
+}
+
+impl Default for SnapshotRetention {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_count: MAX_SNAPSHOTS,
+            max_age_days: MAX_SNAPSHOT_AGE_DAYS,
+        }
+    }
+}
+
+impl SnapshotRetention {
+    /// 从应用偏好读取（读盘失败时用默认策略）。
+    pub(crate) fn from_preferences() -> Self {
+        let Ok(preferences) = crate::config::read_app_preferences() else {
+            return Self::default();
+        };
+        Self {
+            enabled: preferences.snapshot_enabled,
+            max_count: (preferences.snapshot_max_count as usize).clamp(5, 100),
+            max_age_days: u64::from(preferences.snapshot_max_age_days).clamp(1, 365),
+        }
+    }
+}
 
 /// 一个保存点快照。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,8 +234,9 @@ pub(crate) fn save_snapshot(
     dirs: &RumarkConfigDirs,
     document: &Path,
     content: &str,
+    retention: SnapshotRetention,
 ) -> Option<PathBuf> {
-    if content.trim().is_empty() {
+    if !retention.enabled || content.trim().is_empty() {
         return None;
     }
     let dir = document_dir(dirs, document);
@@ -218,10 +255,10 @@ pub(crate) fn save_snapshot(
     );
     let path = dir.join(format!("{millis}.md"));
     write_text(&path, content).ok()?;
-    // 保留策略：最多 MAX_SNAPSHOTS 份，且不超过 MAX_SNAPSHOT_AGE_DAYS 天。
-    let cutoff = millis.saturating_sub(MAX_SNAPSHOT_AGE_DAYS * 86_400_000);
+    // 保留策略：最多 max_count 份，且不超过 max_age_days 天。
+    let cutoff = millis.saturating_sub(retention.max_age_days * 86_400_000);
     for (index, stale) in existing.iter().enumerate() {
-        if index >= MAX_SNAPSHOTS - 1 || stale.millis < cutoff {
+        if index + 1 >= retention.max_count || stale.millis < cutoff {
             let _ = std::fs::remove_file(&stale.path);
         }
     }
@@ -324,6 +361,19 @@ pub(crate) struct VersionHistoryWindow {
     confirm_delete: Option<ConfirmDelete>,
     /// 差异视图中被勾选的行（可单独复制，不必恢复整个快照）。
     selected_lines: std::collections::BTreeSet<usize>,
+    /// 快照原文（只读多行输入框：可自由选择与复制）。
+    content_input: Entity<InputState>,
+    /// 内容框已同步到的快照下标（渲染时按需刷新）。
+    content_synced: Option<usize>,
+    /// 右侧视图模式：差异 / 原文。
+    view_mode: HistoryViewMode,
+}
+
+/// 右侧内容视图：差异或快照原文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryViewMode {
+    Diff,
+    Content,
 }
 
 /// 需要二次确认的删除范围。
@@ -341,8 +391,16 @@ impl VersionHistoryWindow {
         document_path: PathBuf,
         current_text: String,
         workspace_root: Option<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 只读多行输入框：保留普通编辑器的选择 / 复制能力，但不能改内容。
+        let content_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .read_only(true)
+                .submit_on_enter(false)
+        });
         let snapshots = RumarkConfigDirs::from_system()
             .map(|dirs| list_snapshots(&dirs, &document_path))
             .unwrap_or_default();
@@ -369,7 +427,7 @@ impl VersionHistoryWindow {
                 },
             );
         }
-        let mut window = Self {
+        let mut panel = Self {
             editor,
             document_path: document_path.clone(),
             current_text,
@@ -383,9 +441,12 @@ impl VersionHistoryWindow {
             editor_document: Some(document_path),
             confirm_delete: None,
             selected_lines: std::collections::BTreeSet::new(),
+            content_input,
+            content_synced: None,
+            view_mode: HistoryViewMode::Diff,
         };
-        window.refresh_diff();
-        window
+        panel.refresh_diff();
+        panel
     }
 
     /// 重新加载当前文档的快照并刷新差异。
@@ -478,9 +539,10 @@ impl VersionHistoryWindow {
         cx.notify();
     }
 
-    /// 按选中项重算与当前正文的差异（行选择随之清空）。
+    /// 按选中项重算与当前正文的差异（行选择随之清空，内容框待下次渲染刷新）。
     fn refresh_diff(&mut self) {
         self.selected_lines.clear();
+        self.content_synced = None;
         self.diff = match self.selected.and_then(|index| self.snapshots.get(index)) {
             Some(entry) => read_snapshot(&entry.path)
                 .map(|text| line_diff(&text, &self.current_text))
@@ -591,6 +653,18 @@ impl Render for VersionHistoryWindow {
             i18n.t("version_history_title", &[])
         );
         window.set_window_title(&window_title);
+
+        // 按需把选中快照原文同步到只读内容框（可自由选择复制）。
+        if self.content_synced != self.selected {
+            let text = self
+                .selected
+                .and_then(|index| self.snapshots.get(index))
+                .and_then(|entry| read_snapshot(&entry.path))
+                .unwrap_or_default();
+            let input = self.content_input.clone();
+            input.update(cx, |state, cx| state.set_value(&text, window, cx));
+            self.content_synced = self.selected;
+        }
 
         let age_label = |millis: u64| -> String {
             match snapshot_age(millis, self.now_millis) {
@@ -766,9 +840,58 @@ impl Render for VersionHistoryWindow {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(t.dialog_body_size))
-                            .text_color(theme.muted_foreground)
-                            .child(i18n.t("version_history_diff_hint", &[])),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("version-view-diff")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .text_size(px(11.0))
+                                    .cursor_pointer()
+                                    .when(self.view_mode == HistoryViewMode::Diff, |this| {
+                                        this.bg(theme.accent).text_color(theme.accent_foreground)
+                                    })
+                                    .when(self.view_mode != HistoryViewMode::Diff, |this| {
+                                        this.bg(theme.muted).text_color(theme.foreground)
+                                    })
+                                    .child(i18n.t("version_history_view_diff", &[]))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.view_mode = HistoryViewMode::Diff;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("version-view-content")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .text_size(px(11.0))
+                                    .cursor_pointer()
+                                    .when(self.view_mode == HistoryViewMode::Content, |this| {
+                                        this.bg(theme.accent).text_color(theme.accent_foreground)
+                                    })
+                                    .when(self.view_mode != HistoryViewMode::Content, |this| {
+                                        this.bg(theme.muted).text_color(theme.foreground)
+                                    })
+                                    .child(i18n.t("version_history_view_content", &[]))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.view_mode = HistoryViewMode::Content;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(t.dialog_body_size))
+                                    .text_color(theme.muted_foreground)
+                                    .child(i18n.t("version_history_diff_hint", &[])),
+                            ),
                     )
                     .child(
                         div()
@@ -777,7 +900,12 @@ impl Render for VersionHistoryWindow {
                             .overflow_scrollbar()
                             .flex()
                             .flex_col()
-                            .children(diff_rows),
+                            .when(self.view_mode == HistoryViewMode::Content, |this| {
+                                this.child(Input::new(&self.content_input))
+                            })
+                            .when(self.view_mode == HistoryViewMode::Diff, |this| {
+                                this.children(diff_rows)
+                            }),
                     )
                     .when_some(self.error.clone(), |this, error| {
                         this.child(
@@ -987,8 +1115,10 @@ impl Editor {
         let bounds = Bounds::centered(None, size(px(860.0), px(560.0)), cx);
         let handle = cx.open_window(
             crate::app_menu::rumark_window_options(bounds),
-            move |_, cx| {
-                cx.new(|cx| VersionHistoryWindow::new(editor, path, current, workspace_root, cx))
+            move |window, cx| {
+                cx.new(|cx| {
+                    VersionHistoryWindow::new(editor, path, current, workspace_root, window, cx)
+                })
             },
         );
         if let Ok(handle) = handle {
@@ -1022,8 +1152,9 @@ fn open_directory(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffLineKind, SnapshotAge, delete_all_snapshots, delete_document_snapshots, document_key,
-        line_diff, list_snapshots, save_snapshot, snapshot_age, workspace_snapshot_documents,
+        DiffLineKind, SnapshotAge, SnapshotRetention, delete_all_snapshots,
+        delete_document_snapshots, document_key, line_diff, list_snapshots, save_snapshot,
+        snapshot_age, workspace_snapshot_documents,
     };
     use crate::config::RumarkConfigDirs;
     use std::path::Path;
@@ -1084,7 +1215,8 @@ mod tests {
         let old = super::now_millis().saturating_sub(31 * 86_400_000);
         std::fs::write(dir.join(format!("{old}.md")), "旧版本").expect("write old snapshot");
 
-        save_snapshot(&dirs, &document, "新版本").expect("save snapshot");
+        save_snapshot(&dirs, &document, "新版本", SnapshotRetention::default())
+            .expect("save snapshot");
         let remaining = list_snapshots(&dirs, &document);
         assert_eq!(remaining.len(), 1, "{remaining:?}");
         assert!(remaining[0].millis > old);
@@ -1102,9 +1234,9 @@ mod tests {
         std::fs::write(&second, "# 二\n").expect("write second");
         std::fs::write(root.join("no-history.md"), "# 无\n").expect("write third");
 
-        save_snapshot(&dirs, &first, "第一版").expect("快照一");
-        save_snapshot(&dirs, &first, "第二版").expect("快照二");
-        save_snapshot(&dirs, &second, "另一篇").expect("快照三");
+        save_snapshot(&dirs, &first, "第一版", SnapshotRetention::default()).expect("快照一");
+        save_snapshot(&dirs, &first, "第二版", SnapshotRetention::default()).expect("快照二");
+        save_snapshot(&dirs, &second, "另一篇", SnapshotRetention::default()).expect("快照三");
 
         let documents = workspace_snapshot_documents(&dirs, &root);
         assert_eq!(documents.len(), 2, "{documents:?}");
@@ -1132,11 +1264,11 @@ mod tests {
         let document = root.join("note.md");
         std::fs::create_dir_all(&root).expect("temp dir");
 
-        assert!(save_snapshot(&dirs, &document, "第一版").is_some());
+        assert!(save_snapshot(&dirs, &document, "第一版", SnapshotRetention::default()).is_some());
         // 相同内容不重复记录。
-        assert!(save_snapshot(&dirs, &document, "第一版").is_none());
-        assert!(save_snapshot(&dirs, &document, "第二版").is_some());
-        assert!(save_snapshot(&dirs, &document, "   ").is_none());
+        assert!(save_snapshot(&dirs, &document, "第一版", SnapshotRetention::default()).is_none());
+        assert!(save_snapshot(&dirs, &document, "第二版", SnapshotRetention::default()).is_some());
+        assert!(save_snapshot(&dirs, &document, "   ", SnapshotRetention::default()).is_none());
 
         let snapshots = list_snapshots(&dirs, &document);
         assert_eq!(snapshots.len(), 2);
@@ -1144,7 +1276,13 @@ mod tests {
         assert!(snapshots[0].millis > snapshots[1].millis);
 
         for index in 0..25 {
-            save_snapshot(&dirs, &document, &format!("版本 {index}")).expect("写入快照");
+            save_snapshot(
+                &dirs,
+                &document,
+                &format!("版本 {index}"),
+                SnapshotRetention::default(),
+            )
+            .expect("写入快照");
         }
         assert_eq!(list_snapshots(&dirs, &document).len(), super::MAX_SNAPSHOTS);
         let _ = std::fs::remove_dir_all(root);

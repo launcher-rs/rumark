@@ -305,13 +305,18 @@ impl Editor {
                 let snapshot_text = written_markdown.clone();
                 self.apply_successful_save(saved_path, saved_uri, cx);
                 // 保存点版本快照：去重与清理在后台完成，不阻塞界面。
-                if let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() {
+                // 开关与保留策略来自偏好设置。
+                let retention = super::version_history::SnapshotRetention::from_preferences();
+                if retention.enabled
+                    && let Ok(dirs) = crate::config::RumarkConfigDirs::from_system()
+                {
                     cx.background_executor()
                         .spawn(async move {
                             let _ = super::version_history::save_snapshot(
                                 &dirs,
                                 &snapshot_path,
                                 &snapshot_text,
+                                retention,
                             );
                         })
                         .detach();

@@ -45,6 +45,14 @@ pub(crate) const PDF_FONT_SIZE_MIN: f32 = 8.0;
 pub(crate) const PDF_FONT_SIZE_MAX: f32 = 16.0;
 pub(crate) const PDF_FONT_SIZE_STEP: f32 = 0.5;
 pub(crate) const PDF_FONT_SIZE_DEFAULT: f32 = 10.5;
+/// 版本快照保留策略的取值范围与默认值。
+pub(crate) const SNAPSHOT_COUNT_MIN: u32 = 5;
+pub(crate) const SNAPSHOT_COUNT_MAX: u32 = 100;
+pub(crate) const SNAPSHOT_COUNT_STEP: u32 = 5;
+pub(crate) const SNAPSHOT_COUNT_DEFAULT: u32 = 20;
+pub(crate) const SNAPSHOT_AGE_MIN: u32 = 1;
+pub(crate) const SNAPSHOT_AGE_MAX: u32 = 365;
+pub(crate) const SNAPSHOT_AGE_DEFAULT: u32 = 30;
 
 /// 配置文件格式版本。
 ///
@@ -266,6 +274,24 @@ impl Default for ImageUploadPreferences {
     }
 }
 
+/// 版本快照设置草稿：偏好窗口暂存与保存共用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotPreferences {
+    pub(crate) enabled: bool,
+    pub(crate) max_count: u32,
+    pub(crate) max_age_days: u32,
+}
+
+impl Default for SnapshotPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_count: SNAPSHOT_COUNT_DEFAULT,
+            max_age_days: SNAPSHOT_AGE_DEFAULT,
+        }
+    }
+}
+
 /// 保存在应用配置目录下的用户偏好。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppPreferences {
@@ -288,6 +314,12 @@ pub(crate) struct AppPreferences {
     pub(crate) line_height: f32,
     /// 正文字号（px，默认 17）。
     pub(crate) font_size: f32,
+    /// 是否记录版本快照（默认开启）。
+    pub(crate) snapshot_enabled: bool,
+    /// 每个文档最多保留的快照数。
+    pub(crate) snapshot_max_count: u32,
+    /// 快照最长保留天数。
+    pub(crate) snapshot_max_age_days: u32,
     /// PDF 页边距（毫米，默认 20）。
     pub(crate) pdf_margin_mm: f32,
     /// PDF 正文字号（pt，默认 10.5）。
@@ -325,6 +357,9 @@ impl Default for AppPreferences {
             content_width_scale: CONTENT_WIDTH_SCALE_DEFAULT,
             line_height: LINE_HEIGHT_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
+            snapshot_enabled: true,
+            snapshot_max_count: SNAPSHOT_COUNT_DEFAULT,
+            snapshot_max_age_days: SNAPSHOT_AGE_DEFAULT,
             pdf_margin_mm: PDF_MARGIN_DEFAULT,
             pdf_font_size: PDF_FONT_SIZE_DEFAULT,
             pdf_header: String::new(),
@@ -548,6 +583,9 @@ struct EditorPreferencesFile {
     content_width_scale: f64,
     line_height: f64,
     font_size: f64,
+    snapshot_enabled: bool,
+    snapshot_max_count: u32,
+    snapshot_max_age_days: u32,
 }
 
 /// 把排版偏好浮点值规范成两位小数（滑块步长 0.05，两位足够）。
@@ -647,6 +685,9 @@ impl From<&AppPreferences> for PreferencesFile {
                 content_width_scale: layout_toml_float(value.content_width_scale),
                 line_height: layout_toml_float(value.line_height),
                 font_size: layout_toml_float(value.font_size),
+                snapshot_enabled: value.snapshot_enabled,
+                snapshot_max_count: value.snapshot_max_count,
+                snapshot_max_age_days: value.snapshot_max_age_days,
             },
             export: ExportPreferencesFile {
                 include_toc: value.export_include_toc,
@@ -898,6 +939,26 @@ fn app_preferences_from_toml_value(
         font_size: editor_float("font_size").unwrap_or(FONT_SIZE_DEFAULT),
     }
     .sanitized();
+    // 版本快照：默认开启，保留策略越界时收敛到合法范围。
+    let editor_bool = |key: &str| {
+        editor_table
+            .and_then(|editor| editor.get(key))
+            .and_then(|value| value.as_bool())
+    };
+    let editor_int = |key: &str| {
+        editor_table
+            .and_then(|editor| editor.get(key))
+            .and_then(|value| value.as_integer())
+    };
+    let snapshot_enabled = editor_bool("snapshot_enabled").unwrap_or(true);
+    let snapshot_max_count = editor_int("snapshot_max_count")
+        .map(|value| {
+            value.clamp(i64::from(SNAPSHOT_COUNT_MIN), i64::from(SNAPSHOT_COUNT_MAX)) as u32
+        })
+        .unwrap_or(SNAPSHOT_COUNT_DEFAULT);
+    let snapshot_max_age_days = editor_int("snapshot_max_age_days")
+        .map(|value| value.clamp(i64::from(SNAPSHOT_AGE_MIN), i64::from(SNAPSHOT_AGE_MAX)) as u32)
+        .unwrap_or(SNAPSHOT_AGE_DEFAULT);
     let mut export_include_toc = value
         .get("export")
         .and_then(|export| export.get("include_toc"))
@@ -1041,6 +1102,9 @@ fn app_preferences_from_toml_value(
         content_width_scale: layout.content_width_scale,
         line_height: layout.line_height,
         font_size: layout.font_size,
+        snapshot_enabled,
+        snapshot_max_count,
+        snapshot_max_age_days,
         pdf_margin_mm,
         pdf_font_size,
         pdf_header,
@@ -1227,6 +1291,7 @@ pub(crate) fn save_preferences_from_window(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
+    snapshots: &SnapshotPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1243,6 +1308,7 @@ pub(crate) fn save_preferences_from_window(
         pdf,
         publish_dir,
         image_upload,
+        snapshots,
         &dirs,
     )
 }
@@ -1263,6 +1329,7 @@ fn save_preferences_from_window_with_dirs(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
+    snapshots: &SnapshotPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1298,6 +1365,13 @@ fn save_preferences_from_window_with_dirs(
         }
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
+    preferences.snapshot_enabled = snapshots.enabled;
+    preferences.snapshot_max_count = snapshots
+        .max_count
+        .clamp(SNAPSHOT_COUNT_MIN, SNAPSHOT_COUNT_MAX);
+    preferences.snapshot_max_age_days = snapshots
+        .max_age_days
+        .clamp(SNAPSHOT_AGE_MIN, SNAPSHOT_AGE_MAX);
     // 密码不做 trim：首尾字符也可能是密码的一部分。
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
@@ -1400,6 +1474,11 @@ pub(crate) struct PreferencesWindow {
     publish_dir: String,
     saved_publish_dir: String,
     publish_dir_input: Entity<InputState>,
+    /// 版本快照设置草稿与保存基线。
+    snapshots: SnapshotPreferences,
+    saved_snapshots: SnapshotPreferences,
+    snapshot_count_slider: Entity<SliderState>,
+    snapshot_age_slider: Entity<SliderState>,
 }
 
 /// 快捷键字符串转框架值（解析失败的条目丢弃，与旧规范化语义一致）。
@@ -1525,6 +1604,39 @@ impl PreferencesWindow {
                 cx.notify();
             },
         )
+        .detach();
+        let snapshots = SnapshotPreferences {
+            enabled: preferences.snapshot_enabled,
+            max_count: preferences.snapshot_max_count,
+            max_age_days: preferences.snapshot_max_age_days,
+        };
+        let snapshot_count_slider = cx.new(|_| {
+            SliderState::new()
+                .min(SNAPSHOT_COUNT_MIN as f32)
+                .max(SNAPSHOT_COUNT_MAX as f32)
+                .step(SNAPSHOT_COUNT_STEP as f32)
+                .default_value(snapshots.max_count as f32)
+        });
+        let snapshot_age_slider = cx.new(|_| {
+            SliderState::new()
+                .min(SNAPSHOT_AGE_MIN as f32)
+                .max(SNAPSHOT_AGE_MAX as f32)
+                .step(1.0)
+                .default_value(snapshots.max_age_days as f32)
+        });
+        cx.subscribe(&snapshot_count_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.snapshots.max_count = value.start().round() as u32;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&snapshot_age_slider, |this, _slider, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                this.snapshots.max_age_days = value.start().round() as u32;
+                cx.notify();
+            }
+        })
         .detach();
         let image_upload = ImageUploadPreferences {
             endpoint: preferences.image_upload_endpoint.clone(),
@@ -1665,6 +1777,10 @@ impl PreferencesWindow {
             saved_publish_dir: publish_dir.clone(),
             publish_dir,
             publish_dir_input,
+            saved_snapshots: snapshots,
+            snapshots,
+            snapshot_count_slider,
+            snapshot_age_slider,
             saved_image_upload: image_upload.clone(),
             image_upload,
             upload_endpoint_input,
@@ -1695,6 +1811,7 @@ impl PreferencesWindow {
             || self.pdf != self.saved_pdf
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
             || self.image_upload != self.saved_image_upload
+            || self.snapshots != self.saved_snapshots
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1891,6 +2008,7 @@ impl PreferencesWindow {
             &self.pdf,
             &self.publish_dir,
             &self.image_upload,
+            &self.snapshots,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -1982,6 +2100,7 @@ impl PreferencesWindow {
         self.saved_pdf = self.pdf.clone();
         self.saved_publish_dir = self.publish_dir.clone();
         self.saved_image_upload = self.image_upload.clone();
+        self.saved_snapshots = self.snapshots;
         cx.notify();
     }
 
@@ -2079,6 +2198,46 @@ impl PreferencesWindow {
                     });
                 }
             });
+        // 版本快照：总开关 + 保留份数 / 天数滑块。
+        let snapshot_entity = cx.entity();
+        let snapshot_enabled = self.snapshots.enabled;
+        let snapshot_toggle = Switch::new(ElementId::Name("preferences-toggle-snapshots".into()))
+            .checked(snapshot_enabled)
+            .color(theme.button_primary)
+            .on_change(move |value: bool, _, cx| {
+                snapshot_entity.update(cx, |this, cx| {
+                    this.snapshots.enabled = value;
+                    cx.notify();
+                });
+            });
+        let slider_row = |label: String, value: String, slider: &Entity<SliderState>| -> Div {
+            let t = &ThemeTypography::DEFAULT;
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.foreground)
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t.dialog_body_size))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(value)),
+                        ),
+                )
+                .child(Slider::new(slider).horizontal().w_full())
+        };
         let page = div()
             .w_full()
             .flex()
@@ -2088,6 +2247,21 @@ impl PreferencesWindow {
                 &i18n.t("pref_startup_label", &[]),
                 select,
                 theme,
+            ))
+            .child(Self::setting_row(
+                &i18n.t("pref_snapshot_enabled", &[]),
+                snapshot_toggle,
+                theme,
+            ))
+            .child(slider_row(
+                i18n.t("pref_snapshot_max_count", &[]),
+                self.snapshots.max_count.to_string(),
+                &self.snapshot_count_slider,
+            ))
+            .child(slider_row(
+                i18n.t("pref_snapshot_max_age", &[]),
+                self.snapshots.max_age_days.to_string(),
+                &self.snapshot_age_slider,
             ));
         #[cfg(target_os = "windows")]
         let page = page
@@ -3318,8 +3492,8 @@ mod tests {
     use super::{
         AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
         ImageUploadPreferences, PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery,
-        PreferencesRecovery, StartupOpenPreference, StatusBarButton, StatusBarPreferences,
-        content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
+        PreferencesRecovery, SnapshotPreferences, StartupOpenPreference, StatusBarButton,
+        StatusBarPreferences, content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
@@ -3635,6 +3809,7 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
+            &SnapshotPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3711,6 +3886,9 @@ mod tests {
             content_width_scale: 1.2,
             line_height: 1.9,
             font_size: 18.5,
+            snapshot_enabled: true,
+            snapshot_max_count: 20,
+            snapshot_max_age_days: 30,
             pdf_margin_mm: 20.0,
             pdf_font_size: 10.5,
             pdf_header: String::new(),
@@ -3860,6 +4038,9 @@ mod tests {
             content_width_scale: 1.0,
             line_height: 1.6,
             font_size: 17.0,
+            snapshot_enabled: true,
+            snapshot_max_count: 20,
+            snapshot_max_age_days: 30,
             pdf_margin_mm: 20.0,
             pdf_font_size: 10.5,
             pdf_header: String::new(),
@@ -3895,6 +4076,7 @@ mod tests {
             },
             "",
             &ImageUploadPreferences::default(),
+            &SnapshotPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");
@@ -3964,6 +4146,7 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
+            &SnapshotPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");
