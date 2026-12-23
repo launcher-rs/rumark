@@ -366,6 +366,8 @@ impl DocxWriter {
     /// 单个块装配（消费并返回文档，适配消费式 builder）。
     fn push_block(&mut self, doc: Docx, block: &Block) -> Docx {
         match block {
+            // 手动分页：段前分页符。
+            Block::PageBreak => doc.add_paragraph(Paragraph::new().page_break_before(true)),
             Block::Heading { level, inline } => {
                 let text = inline_text(inline);
                 if text.trim().is_empty() {

@@ -611,6 +611,8 @@ impl<'a> Layout<'a> {
         let x = self.style.margin_mm + indent;
         let width = self.content_width_mm() - indent;
         match block {
+            // 手动分页：强制换页，后续内容从新页开始。
+            Block::PageBreak => self.new_page(),
             Block::Heading { level, inline } => {
                 let size = match (*level).clamp(1, 6) {
                     1 => 20.0,

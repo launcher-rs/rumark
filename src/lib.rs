@@ -33,6 +33,7 @@ mod image_upload;
 mod import;
 mod markdown_input;
 mod net;
+mod page_break;
 mod publish;
 mod text_offsets;
 mod text_stats;

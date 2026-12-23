@@ -292,6 +292,8 @@ impl Renderer<'_> {
 
     fn render_block(&mut self, block: &Block, out: &mut String) {
         match block {
+            // 分页在 EPUB 里由阅读器决定，保留一条分隔线作为语义提示。
+            Block::PageBreak => out.push_str("<hr class=\"page-break\"/>\n"),
             Block::Heading { level, inline } => {
                 let level = (*level).clamp(1, 6);
                 self.next_anchor += 1;

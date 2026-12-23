@@ -112,6 +112,7 @@ img { max-width: 100%; }
 .md-toc-entry[data-level=\"4\"] { padding-left: 48px; }
 .md-toc-entry[data-level=\"5\"], .md-toc-entry[data-level=\"6\"] { padding-left: 64px; }
 .md-front-matter-source { color: #57606a; font-family: Consolas, monospace; }
+.print-page-break { break-after: page; page-break-after: always; height: 0; }
 @media (prefers-color-scheme: dark) {
   body { background: #0d1117; color: #e6edf3; }
   code, .md-code { background: #21262d; }
@@ -212,6 +213,8 @@ pub(crate) enum Block {
         rows: Vec<Vec<Vec<Inline>>>,
     },
     Rule,
+    /// 手动分页（`[page-break]` / `\newpage` 单独成段）。
+    PageBreak,
     /// 原生 HTML 块：各格式按纯文本收纳，避免内容丢失。
     Html(String),
 }
@@ -262,7 +265,38 @@ pub(crate) fn parse_blocks(markdown: &str) -> Vec<Block> {
     options.insert(Options::ENABLE_GFM);
     // 上下标在部分旧版本不存在时编译失败，故不开启：渲染器遇到未知标签会跳过。
     let mut events = Parser::new_ext(markdown, options).peekable();
-    expand_toc_markers(parse_block_list(&mut events))
+    expand_page_breaks(expand_toc_markers(parse_block_list(&mut events)))
+}
+
+/// 把单独的 `[page-break]` / `\newpage` 段落转成分页块（含引用与列表内部）。
+fn expand_page_breaks(blocks: Vec<Block>) -> Vec<Block> {
+    blocks
+        .into_iter()
+        .flat_map(|block| match block {
+            Block::Paragraph(inline)
+                if crate::page_break::is_page_break_marker(&inline_text(&inline)) =>
+            {
+                vec![Block::PageBreak]
+            }
+            Block::Quote(inner) => vec![Block::Quote(expand_page_breaks(inner))],
+            Block::List {
+                ordered,
+                start,
+                items,
+            } => vec![Block::List {
+                ordered,
+                start,
+                items: items
+                    .into_iter()
+                    .map(|item| ListItem {
+                        checked: item.checked,
+                        blocks: expand_page_breaks(item.blocks),
+                    })
+                    .collect(),
+            }],
+            other => vec![other],
+        })
+        .collect()
 }
 
 /// 把正文中的 `[TOC]` 段落替换为按标题生成的嵌套目录列表（导出时同步生成目录）。
@@ -794,6 +828,7 @@ where
 fn block_text_fallback(block: &Block) -> String {
     match block {
         Block::Paragraph(inline) | Block::Heading { inline, .. } => inline_text(inline),
+        Block::PageBreak => String::new(),
         Block::Code { code, .. } | Block::Mermaid(code) | Block::Math(code) | Block::Html(code) => {
             code.clone()
         }
@@ -869,6 +904,21 @@ mod tests {
         };
         assert_eq!(lang.as_deref(), Some("rust"));
         assert!(code.contains("let x = 1;"), "code: {code}");
+    }
+
+    #[test]
+    fn page_break_marker_becomes_page_break_block() {
+        let blocks = parse_blocks("段落\n\n[page-break]\n\n> \\newpage\n\n后续\n");
+        assert!(matches!(blocks[1], Block::PageBreak), "{blocks:?}");
+        let Block::Quote(inner) = &blocks[2] else {
+            panic!("expected quote: {blocks:?}");
+        };
+        assert!(matches!(inner[0], Block::PageBreak), "{inner:?}");
+        assert!(matches!(blocks[3], Block::Paragraph(_)), "{blocks:?}");
+
+        // 标记只在一段恰好是它时生效。
+        let blocks = parse_blocks("这不是分页 [page-break] 文本\n");
+        assert!(!blocks.iter().any(|block| matches!(block, Block::PageBreak)));
     }
 
     #[test]

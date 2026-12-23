@@ -5397,7 +5397,8 @@ fn normalize_preview_svgs(preview: &HtmlElement) {
     }
 }
 
-/// 导出 HTML 前清理预览副本：去掉 Front Matter 与 Mermaid 源码折叠块，只留正文。
+/// 导出 HTML 前清理预览副本：去掉 Front Matter 与 Mermaid 源码折叠块，只留正文，
+/// 并把手动分页标记转成分页元素。
 fn clean_preview_html(preview: &HtmlElement) -> String {
     let fallback = || preview.inner_html();
     let Ok(node) = preview.clone_node_with_deep(true) else {
@@ -5406,6 +5407,26 @@ fn clean_preview_html(preview: &HtmlElement) -> String {
     let Ok(clone) = node.dyn_into::<HtmlElement>() else {
         return fallback();
     };
+    // `[page-break]` / `\newpage` 段落 → 分页元素（HTML 导出与打印共用）。
+    if let Ok(list) = clone.query_selector_all("[data-block='paragraph']") {
+        for index in (0..list.length()).rev() {
+            let Some(element) = list
+                .get(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            else {
+                continue;
+            };
+            if !crate::page_break::is_page_break_marker(&element.text_content().unwrap_or_default())
+            {
+                continue;
+            }
+            let marker = dom::element(&document(), "div", "print-page-break");
+            if let Some(parent) = element.parent_node() {
+                let _ = parent.insert_before(&marker, Some(&element));
+            }
+            element.remove();
+        }
+    }
     for selector in ["[data-block='front-matter']", ".md-mermaid-source-wrap"] {
         let Ok(list) = clone.query_selector_all(selector) else {
             continue;

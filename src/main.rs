@@ -80,6 +80,8 @@ mod import;
 mod markdown_input;
 #[cfg(not(target_family = "wasm"))]
 mod net;
+/// 手动分页标记：导出与打印共用。
+mod page_break;
 /// 博客 / 静态站点发布：写带 Front Matter 的 Markdown 到目标目录。
 #[cfg(not(target_family = "wasm"))]
 mod publish;

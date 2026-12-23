@@ -179,6 +179,7 @@ impl RenderCtx<'_> {
                 self.render_inline(inline);
                 self.out.push_str("</p>");
             }
+            Block::PageBreak => self.out.push_str("<hr/>"),
             Block::Code { lang: _, code } => self.render_code(code),
             Block::Mermaid(code) => self.render_mermaid(code),
             Block::Math(code) => self.render_math(code),
