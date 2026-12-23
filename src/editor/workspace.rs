@@ -1596,33 +1596,42 @@ impl Editor {
             .py(px(10.0));
         // 工具入口：版本历史与附件管理（从文件菜单移入工作区）。
         if self.file_path.is_some() {
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .pb(px(6.0))
-                    .child(
-                        Button::new("workspace-tool-history")
-                            .label(i18n.t("menu_file_version_history", &[]))
-                            .ghost()
-                            .compact()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_version_history(cx))),
-                    )
-                    .child(
-                        Button::new("workspace-tool-attachments")
-                            .label(i18n.t("menu_file_attachments", &[]))
-                            .ghost()
-                            .compact()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
+            panel =
+                panel.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .pb(px(6.0))
+                        // 关闭快照后隐藏版本历史入口（重新开启即可管理旧快照）。
+                        .when(
+                            cx.try_global::<crate::config::EditorSettings>()
+                                .map(|settings| settings.snapshot_enabled())
+                                .unwrap_or(true),
+                            |this| {
+                                this.child(
+                                    Button::new("workspace-tool-history")
+                                        .label(i18n.t("menu_file_version_history", &[]))
+                                        .ghost()
+                                        .compact()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_version_history(cx)
+                                        })),
+                                )
+                            },
+                        )
+                        .child(
+                            Button::new("workspace-tool-attachments")
+                                .label(i18n.t("menu_file_attachments", &[]))
+                                .ghost()
+                                .compact()
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_attachments(window, cx)
-                                }),
-                            ),
-                    ),
-            );
+                                })),
+                        ),
+                );
         }
         if !self.workspace.tags.is_empty() {
             // 标签行：点击即按标签内容搜索，与侧栏搜索联动。

@@ -389,6 +389,8 @@ pub struct EditorSettings {
     custom_mirrors: Vec<String>,
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
+    /// 是否记录版本快照（关闭时工作区隐藏版本历史入口）。
+    snapshot_enabled: bool,
 }
 
 impl Global for EditorSettings {}
@@ -397,26 +399,29 @@ impl EditorSettings {
     /// 初始化全局编辑器设置。
     pub fn init(cx: &mut App, table_headers_visible: bool) {
         let fallback = AppPreferences::default();
-        let (status_bar, custom_mirrors, use_mirrors, layout) = read_app_preferences()
-            .map(|p| {
-                (
-                    p.status_bar,
-                    p.custom_mirrors,
-                    p.use_mirrors,
-                    EditorLayoutPreferences {
-                        content_width_scale: p.content_width_scale,
-                        line_height: p.line_height,
-                        font_size: p.font_size,
-                    }
-                    .sanitized(),
-                )
-            })
-            .unwrap_or((
-                StatusBarPreferences::default(),
-                fallback.custom_mirrors,
-                fallback.use_mirrors,
-                EditorLayoutPreferences::DEFAULT,
-            ));
+        let (status_bar, custom_mirrors, use_mirrors, layout, snapshot_enabled) =
+            read_app_preferences()
+                .map(|p| {
+                    (
+                        p.status_bar,
+                        p.custom_mirrors,
+                        p.use_mirrors,
+                        EditorLayoutPreferences {
+                            content_width_scale: p.content_width_scale,
+                            line_height: p.line_height,
+                            font_size: p.font_size,
+                        }
+                        .sanitized(),
+                        p.snapshot_enabled,
+                    )
+                })
+                .unwrap_or((
+                    StatusBarPreferences::default(),
+                    fallback.custom_mirrors,
+                    fallback.use_mirrors,
+                    EditorLayoutPreferences::DEFAULT,
+                    fallback.snapshot_enabled,
+                ));
         // 先写入进程级排版偏好，渲染路径随后即可读到。
         crate::editor_layout::set_current(layout);
         Self::set_global(
@@ -425,6 +430,7 @@ impl EditorSettings {
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            snapshot_enabled,
         );
     }
 
@@ -436,6 +442,7 @@ impl EditorSettings {
         status_bar: &StatusBarPreferences,
         custom_mirrors: &[String],
         use_mirrors: bool,
+        snapshot_enabled: bool,
     ) {
         cx.set_global(Self {
             table_headers_visible,
@@ -450,7 +457,13 @@ impl EditorSettings {
             custom_mirrors: custom_mirrors.to_vec(),
             use_mirrors,
             layout: crate::editor_layout::current(),
+            snapshot_enabled,
         });
+    }
+
+    /// 是否记录版本快照。
+    pub(crate) fn snapshot_enabled(&self) -> bool {
+        self.snapshot_enabled
     }
 
     /// 表格首行是否按表头样式渲染，未安装全局时默认开启。
@@ -481,6 +494,9 @@ impl EditorSettings {
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            cx.try_global::<Self>()
+                .map(|settings| settings.snapshot_enabled)
+                .unwrap_or(true),
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.table_headers_visible = table_headers_visible;
@@ -519,6 +535,9 @@ impl EditorSettings {
             &status_bar,
             &mirrors,
             Self::use_mirrors(cx),
+            cx.try_global::<Self>()
+                .map(|settings| settings.snapshot_enabled)
+                .unwrap_or(true),
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.custom_mirrors = mirrors;
@@ -2074,6 +2093,7 @@ impl PreferencesWindow {
                 preferences.status_bar.show_mode_switch;
             settings.custom_mirrors = preferences.custom_mirrors.clone();
             settings.use_mirrors = preferences.use_mirrors;
+            settings.snapshot_enabled = preferences.snapshot_enabled;
         });
         cx.refresh_windows();
         window.activate_window();
@@ -4170,7 +4190,7 @@ mod tests {
         };
         cx.update(|cx| {
             // 运行时全局快照必须携带自定义按钮，否则状态栏永远拿不到它们。
-            EditorSettings::set_global(cx, true, &status_bar, &[], false);
+            EditorSettings::set_global(cx, true, &status_bar, &[], false, true);
             let snapshot = EditorSettings::status_bar_preferences(cx);
             assert_eq!(snapshot.custom_buttons, custom);
         });
