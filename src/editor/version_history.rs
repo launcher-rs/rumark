@@ -716,8 +716,8 @@ impl Render for VersionHistoryWindow {
             .map(|(index, line)| {
                 let (prefix, color, background) = match line.kind {
                     DiffLineKind::Same => (" ", theme.foreground, None),
-                    DiffLineKind::Added => ("+", theme.success, Some(theme.success.opacity(0.12))),
-                    DiffLineKind::Removed => ("-", theme.danger, Some(theme.danger.opacity(0.12))),
+                    DiffLineKind::Added => ("+", theme.success, Some(theme.success.opacity(0.22))),
+                    DiffLineKind::Removed => ("-", theme.danger, Some(theme.danger.opacity(0.22))),
                 };
                 let mut row = div()
                     .id(("version-diff", index))
@@ -763,6 +763,17 @@ impl Render for VersionHistoryWindow {
         // 只有当前编辑器打开的文档才能恢复到编辑器。
         let can_restore = self.selected.is_some()
             && self.editor_document.as_deref() == Some(self.document_path.as_path());
+        // 差异摘要：让改动量一眼可见（内容视图下也能看到）。
+        let added_lines = self
+            .diff
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .count();
+        let removed_lines = self
+            .diff
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .count();
         let content = div()
             .w_full()
             .flex_1()
@@ -859,6 +870,23 @@ impl Render for VersionHistoryWindow {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.0))
+                                    .child(
+                                        div()
+                                            .text_color(theme.success)
+                                            .child(SharedString::from(format!("+{added_lines}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.danger)
+                                            .child(SharedString::from(format!("-{removed_lines}"))),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
@@ -867,27 +895,24 @@ impl Render for VersionHistoryWindow {
                                     .child(i18n.t("version_history_diff_hint", &[])),
                             ),
                     )
-                    .child(
-                        div()
+                    .child(match self.view_mode {
+                        // 内容视图：只读多行输入框直接占满剩余高度（外面不能再包滚动容器，
+                        // 否则拿不到确定高度会退化成一行）。
+                        HistoryViewMode::Content => div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(Input::new(&self.content_input).h_full())
+                            .into_any_element(),
+                        HistoryViewMode::Diff => div()
                             .flex_1()
                             .min_h(px(0.0))
                             .overflow_scrollbar()
                             .flex()
                             .flex_col()
-                            .when(self.view_mode == HistoryViewMode::Content, |this| {
-                                // 只读内容框要占满可用高度，否则多行文本只显示一行。
-                                this.child(
-                                    div()
-                                        .flex_1()
-                                        .min_h(px(0.0))
-                                        .w_full()
-                                        .child(Input::new(&self.content_input).h_full()),
-                                )
-                            })
-                            .when(self.view_mode == HistoryViewMode::Diff, |this| {
-                                this.children(diff_rows)
-                            }),
-                    )
+                            .children(diff_rows)
+                            .into_any_element(),
+                    })
                     .when_some(self.error.clone(), |this, error| {
                         this.child(
                             div()
