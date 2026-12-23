@@ -41,13 +41,25 @@ impl AiConfig {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 构造 chat completions 请求体（纯函数，便于单测）。
-pub(crate) fn request_body(model: &str, instruction: &str, text: &str) -> String {
+///
+/// `context` 是可选的全文档上下文：只供模型理解语气与术语，提示中明确要求不要改写它。
+pub(crate) fn request_body(
+    model: &str,
+    instruction: &str,
+    text: &str,
+    context: Option<&str>,
+) -> String {
     let instruction = instruction.trim();
     let instruction = if instruction.is_empty() {
         "润色这段文字，保持 Markdown 格式。"
     } else {
         instruction
     };
+    let mut user = format!("{instruction}\n\n---\n{text}");
+    if let Some(context) = context.map(str::trim).filter(|context| !context.is_empty()) {
+        user.push_str("\n\n文档上下文（仅供参考，不要改写它）：\n");
+        user.push_str(context);
+    }
     serde_json::json!({
         "model": model,
         "temperature": 0.3,
@@ -58,7 +70,7 @@ pub(crate) fn request_body(model: &str, instruction: &str, text: &str) -> String
             },
             {
                 "role": "user",
-                "content": format!("{instruction}\n\n---\n{text}")
+                "content": user
             }
         ]
     })
@@ -78,7 +90,12 @@ pub(crate) fn extract_reply(body: &str) -> Option<String> {
 }
 
 /// 调用模型并返回回复文本（阻塞调用，只在后台线程运行）。
-pub(crate) fn complete(config: &AiConfig, instruction: &str, text: &str) -> Result<String> {
+pub(crate) fn complete(
+    config: &AiConfig,
+    instruction: &str,
+    text: &str,
+    context: Option<&str>,
+) -> Result<String> {
     anyhow::ensure!(config.is_configured(), "AI service is not configured");
     let client = reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -87,7 +104,12 @@ pub(crate) fn complete(config: &AiConfig, instruction: &str, text: &str) -> Resu
     let mut request = client
         .post(config.endpoint.trim())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(request_body(config.model.trim(), instruction, text));
+        .body(request_body(
+            config.model.trim(),
+            instruction,
+            text,
+            context,
+        ));
     if !config.api_key.trim().is_empty() {
         request = request.header(
             reqwest::header::AUTHORIZATION,
@@ -111,15 +133,22 @@ mod tests {
 
     #[test]
     fn request_body_carries_model_instruction_and_text() {
-        let body = request_body("test-model", "改成更简洁的表达", "原文 **加粗**");
+        let body = request_body("test-model", "改成更简洁的表达", "原文 **加粗**", None);
         let value: serde_json::Value = serde_json::from_str(&body).expect("合法 JSON");
         assert_eq!(value["model"], "test-model");
         let user = value["messages"][1]["content"].as_str().expect("user 消息");
         assert!(user.contains("改成更简洁的表达"));
         assert!(user.contains("原文 **加粗**"));
         // 空指令回退到默认润色提示。
-        let fallback = request_body("m", "  ", "文本");
+        let fallback = request_body("m", "  ", "文本", None);
         assert!(fallback.contains("润色"));
+        // 附带全文上下文时放在正文之后。
+        let with_context = request_body("m", "润色", "选中文字", Some("整篇文档"));
+        let value: serde_json::Value = serde_json::from_str(&with_context).expect("合法 JSON");
+        let user = value["messages"][1]["content"].as_str().expect("user 消息");
+        assert!(user.contains("选中文字"));
+        assert!(user.contains("整篇文档"));
+        assert!(user.find("选中文字") < user.find("整篇文档"));
     }
 
     #[test]

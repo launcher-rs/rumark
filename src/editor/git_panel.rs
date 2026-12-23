@@ -200,17 +200,28 @@ impl GitPanelWindow {
     }
 
     /// 推送到远端（后台执行，凭据缺失时返回 git 的错误信息）。
+    ///
+    /// 分支还没有上游时自动 `push -u origin <branch>`，避免首次推送直接失败。
     fn push(&mut self, cx: &mut Context<Self>) {
         let Some(repo_root) = self.snapshot.repo_root.clone() else {
             return;
         };
+        let branch = self.snapshot.branch.clone();
         self.busy = true;
         self.message = None;
         let pushed = cx.global::<I18nManager>().t("git_pushed", &[]);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { git(&repo_root, &["push"]).map(|_| ()) })
+                .spawn(async move {
+                    let has_upstream =
+                        git(&repo_root, &["rev-parse", "--abbrev-ref", "@{u}"]).is_ok();
+                    if has_upstream || branch.is_empty() {
+                        git(&repo_root, &["push"]).map(|_| ())
+                    } else {
+                        git(&repo_root, &["push", "-u", "origin", branch.as_str()]).map(|_| ())
+                    }
+                })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.busy = false;
@@ -288,6 +299,8 @@ impl Render for GitPanelWindow {
             .collect();
 
         let can_act = self.snapshot.repo_root.is_some() && !self.busy;
+        // 没有改动时提交必然失败，直接禁用更清楚。
+        let can_commit = can_act && status_kind != "clean";
         let content = div()
             .w_full()
             .flex_1()
@@ -342,6 +355,16 @@ impl Render for GitPanelWindow {
                             ),
                     ),
             )
+            .when_some(self.snapshot.repo_root.clone(), |this, root| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(root.display().to_string())),
+                )
+            })
             .when_some(self.snapshot.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -386,7 +409,7 @@ impl Render for GitPanelWindow {
                         Button::new("git-commit")
                             .label(i18n.t("git_commit", &[]))
                             .primary()
-                            .disabled(!can_act)
+                            .disabled(!can_commit)
                             .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
                     )
                     .child(

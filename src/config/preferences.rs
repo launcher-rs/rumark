@@ -304,6 +304,8 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_field: String,
     /// 图床 `Authorization` 头原文（可空）。
     pub(crate) image_upload_token: String,
+    /// 是否启用 AI 写作助手（默认关闭，关闭时不显示入口）。
+    pub(crate) ai_enabled: bool,
     /// AI 写作助手的 chat completions 地址（空串表示未配置）。
     pub(crate) ai_endpoint: String,
     /// AI 服务的 API Key（可空）。
@@ -339,6 +341,7 @@ impl Default for AppPreferences {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_enabled: false,
             ai_endpoint: String::new(),
             ai_api_key: String::new(),
             ai_model: String::new(),
@@ -538,6 +541,7 @@ struct ImageUploadPreferencesFile {
 
 #[derive(Serialize)]
 struct AiPreferencesFile {
+    enabled: bool,
     endpoint: String,
     api_key: String,
     model: String,
@@ -685,6 +689,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 token: value.image_upload_token.clone(),
             },
             ai: AiPreferencesFile {
+                enabled: value.ai_enabled,
                 endpoint: value.ai_endpoint.clone(),
                 api_key: value.ai_api_key.clone(),
                 model: value.ai_model.clone(),
@@ -1054,6 +1059,11 @@ fn app_preferences_from_toml_value(
             .unwrap_or("")
             .to_string()
     };
+    let ai_enabled = value
+        .get("ai")
+        .and_then(|ai| ai.get("enabled"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let ai_endpoint = ai_text("endpoint");
     let ai_api_key = ai_text("api_key");
     let ai_model = ai_text("model");
@@ -1078,6 +1088,7 @@ fn app_preferences_from_toml_value(
         pdf_header,
         pdf_footer,
         publish_dir,
+        ai_enabled,
         image_upload_endpoint,
         image_upload_field,
         image_upload_token,
@@ -1336,6 +1347,7 @@ fn save_preferences_from_window_with_dirs(
         }
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
+    preferences.ai_enabled = ai.enabled;
     preferences.ai_endpoint = ai.endpoint.trim().to_string();
     preferences.ai_api_key = ai.api_key.trim().to_string();
     preferences.ai_model = ai.model.trim().to_string();
@@ -1376,6 +1388,7 @@ enum PreferencesNav {
 /// AI 写作助手的配置草稿（偏好窗口暂存与保存共用）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AiPreferences {
+    pub(crate) enabled: bool,
     pub(crate) endpoint: String,
     pub(crate) api_key: String,
     pub(crate) model: String,
@@ -1617,6 +1630,7 @@ impl PreferencesWindow {
         )
         .detach();
         let ai = AiPreferences {
+            enabled: preferences.ai_enabled,
             endpoint: preferences.ai_endpoint.clone(),
             api_key: preferences.ai_api_key.clone(),
             model: preferences.ai_model.clone(),
@@ -1844,8 +1858,24 @@ impl PreferencesWindow {
         cx.notify();
     }
 
-    /// 渲染 AI 写作助手配置页（OpenAI 兼容接口）。
-    fn render_ai_page(&self, theme: &Theme, i18n: &crate::i18n::I18nSnapshot) -> AnyElement {
+    /// 渲染 AI 写作助手配置页（开关 + OpenAI 兼容接口）。
+    fn render_ai_page(
+        &self,
+        theme: &Theme,
+        i18n: &crate::i18n::I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let enabled = self.ai.enabled;
+        let toggle = Switch::new(ElementId::Name("preferences-toggle-ai".into()))
+            .checked(enabled)
+            .color(theme.button_primary)
+            .on_change(move |value: bool, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.ai.enabled = value;
+                    cx.notify();
+                });
+            });
         Self::settings_page(
             "preferences-page-ai",
             div()
@@ -1853,6 +1883,11 @@ impl PreferencesWindow {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
+                .child(Self::setting_row(
+                    &i18n.t("pref_ai_enabled", &[]),
+                    toggle,
+                    theme,
+                ))
                 .child(Self::setting_row(
                     &i18n.t("pref_ai_endpoint", &[]),
                     Input::new(&self.ai_endpoint_input),
@@ -3368,7 +3403,9 @@ impl Render for PreferencesWindow {
                         PreferencesNav::Export => self
                             .render_export_page(&theme, &i18n, cx)
                             .into_any_element(),
-                        PreferencesNav::Ai => self.render_ai_page(&theme, &i18n).into_any_element(),
+                        PreferencesNav::Ai => {
+                            self.render_ai_page(&theme, &i18n, cx).into_any_element()
+                        }
                         PreferencesNav::Shortcuts => self
                             .render_shortcuts_page(&theme, &i18n, cx)
                             .into_any_element(),
@@ -3861,6 +3898,7 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_enabled: false,
             ai_endpoint: String::new(),
             ai_api_key: String::new(),
             ai_model: String::new(),
@@ -4013,6 +4051,7 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
+            ai_enabled: false,
             ai_endpoint: String::new(),
             ai_api_key: String::new(),
             ai_model: String::new(),
@@ -4044,6 +4083,7 @@ mod tests {
             "",
             &ImageUploadPreferences::default(),
             &AiPreferences {
+                enabled: true,
                 endpoint: "https://api.example.com/v1/chat/completions".into(),
                 api_key: " secret-key ".into(),
                 model: "demo-model".into(),
@@ -4051,6 +4091,7 @@ mod tests {
             &dirs,
         )
         .expect("window preferences should save");
+        assert!(saved.ai_enabled);
         assert_eq!(
             saved.ai_endpoint,
             "https://api.example.com/v1/chat/completions"

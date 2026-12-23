@@ -289,6 +289,33 @@ impl VersionHistoryWindow {
         }
     }
 
+    /// 复制选中快照内容到剪贴板。
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .selected
+            .and_then(|index| self.snapshots.get(index))
+            .and_then(|entry| read_snapshot(&entry.path))
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// 删除选中快照并刷新列表与差异。
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(entry) = self.snapshots.get(index) else {
+            return;
+        };
+        let _ = std::fs::remove_file(&entry.path);
+        self.snapshots.remove(index);
+        self.selected = (!self.snapshots.is_empty()).then_some(index.min(self.snapshots.len() - 1));
+        self.refresh_diff();
+        cx.notify();
+    }
+
     /// 把选中快照恢复进编辑器（标记为未保存，用户确认后自行保存）。
     fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
@@ -501,6 +528,22 @@ impl Render for VersionHistoryWindow {
                                     .secondary()
                                     .on_click(
                                         cx.listener(|_, _, window, _| window.remove_window()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("version-history-copy")
+                                    .label(i18n.t("version_history_copy", &[]))
+                                    .secondary()
+                                    .disabled(!can_restore)
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_selected(cx))),
+                            )
+                            .child(
+                                Button::new("version-history-delete")
+                                    .label(i18n.t("version_history_delete", &[]))
+                                    .secondary()
+                                    .disabled(!can_restore)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.delete_selected(cx)),
                                     ),
                             )
                             .child(
