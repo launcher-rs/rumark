@@ -1269,27 +1269,40 @@ impl Editor {
         .detach();
     }
 
-    /// 打开远端文件：下载后作为未保存文档打开，并记住远端路径，保存成功后自动上传。
+    /// 打开远端文件：下载后在当前窗口打开，并记住远端路径，保存成功后自动上传。
+    ///
+    /// 若能在工作区目录下安全地建立本地镜像（目标不存在或内容相同），会同时
+    /// 把文档引用的本地图片从远端补齐，这样图片能正常显示；存在冲突时只打开
+    /// 内存副本，不覆盖本地文件。
     fn open_remote_document(&mut self, remote_path: String, cx: &mut Context<Self>) {
         let config = crate::webdav::WebDavConfig::from_preferences();
         if !config.is_configured() {
             return;
         }
+        let Some(base) = self.workspace.root.clone().or_else(|| {
+            self.file_path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf)
+        }) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn({
                     let config = config.clone();
                     let path = remote_path.clone();
-                    async move { crate::webdav::download(&config, &path) }
+                    let base = base.clone();
+                    async move { open_remote_file(&config, &path, &base) }
                 })
                 .await;
-            let Ok(Some(text)) = result else {
+            let Ok((text, local_path)) = result else {
                 return;
             };
             let _ = this.update(cx, |editor, cx| {
                 // 直接在当前窗口打开，避免每点一个文件就多出一个窗口。
-                editor.replace_document_from_markdown(text, None, cx);
+                editor.replace_document_from_markdown(text, local_path, cx);
                 editor.mark_dirty(cx);
                 editor.sync_target = Some(remote_path.clone());
                 cx.notify();
@@ -2961,6 +2974,60 @@ fn is_closing_fence(trimmed: &str, marker: char, len: usize) -> bool {
     count >= len && trimmed[count..].trim().is_empty()
 }
 
+/// 下载远端文档并建立本地镜像（含引用的图片），返回（正文, 本地镜像路径）。
+///
+/// 本地已有不同内容时放弃镜像，只返回内存副本（`None` 路径），避免覆盖用户文件。
+fn open_remote_file(
+    config: &crate::webdav::WebDavConfig,
+    remote_path: &str,
+    base: &Path,
+) -> anyhow::Result<(String, Option<PathBuf>)> {
+    let text = crate::webdav::download(config, remote_path)?
+        .ok_or_else(|| anyhow::anyhow!("remote file not found: {remote_path}"))?;
+    let Some(target) = safe_local_join(base, remote_path) else {
+        return Ok((text, None));
+    };
+    let existing = std::fs::read_to_string(&target).ok();
+    if existing.as_deref().is_some_and(|existing| existing != text) {
+        return Ok((text, None));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::atomic_file::write_text(&target, &text)?;
+
+    // 补齐文档引用的本地图片（只下载缺失项，失败不影响打开文档）。
+    let remote_dir = remote_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    if let Some(parent) = target.parent() {
+        for entry in super::attachments::collect_attachments(&text, Some(parent)) {
+            if entry.exists || !entry.path.starts_with(parent) {
+                continue;
+            }
+            let remote_image = crate::webdav::join_remote_path(remote_dir, &entry.source);
+            if let Ok(Some(bytes)) = crate::webdav::download_bytes(config, &remote_image) {
+                if let Some(image_dir) = entry.path.parent() {
+                    let _ = std::fs::create_dir_all(image_dir);
+                }
+                let _ = crate::atomic_file::write_bytes(&entry.path, &bytes);
+            }
+        }
+    }
+    Ok((text, Some(target)))
+}
+
+/// 把远端相对路径安全地拼到本地根目录下（拒绝 `..` 越界）。
+fn safe_local_join(base: &Path, remote: &str) -> Option<PathBuf> {
+    let mut path = base.to_path_buf();
+    for part in remote.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => path.push(other),
+        }
+    }
+    (path != base).then_some(path)
+}
+
 /// 在目标文档中定位块引用片段：优先匹配标题文本，其次匹配首个包含该文本的行。
 ///
 /// 返回（1 基行号, 用于高亮的查询词）。
@@ -2999,8 +3066,8 @@ mod tests {
         WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
         clamp_workspace_panel_resize_width, collect_workspace_tags, find_outline_line,
         flatten_file_tree, load_workspace_directory, locate_source_match, locate_wiki_fragment,
-        outline_tree_item, prune_outline_state, scan_workspace_dir, scan_workspace_dir_at,
-        search_workspace, workspace_panel_width_for_viewport,
+        outline_tree_item, prune_outline_state, safe_local_join, scan_workspace_dir,
+        scan_workspace_dir_at, search_workspace, workspace_panel_width_for_viewport,
     };
     use std::collections::HashSet;
     use std::fs;
@@ -3010,6 +3077,18 @@ mod tests {
 
     use super::super::Editor;
     use crate::components::InlineTextTree;
+
+    #[test]
+    fn safe_local_join_rejects_parent_escapes() {
+        let base = PathBuf::from("C:/docs");
+        assert_eq!(
+            safe_local_join(&base, "sub/a.md"),
+            Some(base.join("sub").join("a.md"))
+        );
+        assert_eq!(safe_local_join(&base, "./a.md"), Some(base.join("a.md")));
+        assert_eq!(safe_local_join(&base, "../a.md"), None);
+        assert_eq!(safe_local_join(&base, ""), None);
+    }
 
     #[test]
     fn wiki_fragment_locates_heading_then_any_line() {

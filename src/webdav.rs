@@ -34,13 +34,14 @@ impl WebDavConfig {
         !self.url.trim().is_empty()
     }
 
-    /// 远端文件地址：目录地址 + 转义后的文件名。
+    /// 远端文件地址：目录地址 + 逐段转义的相对路径。
     pub(crate) fn file_url(&self, file_name: &str) -> String {
-        format!(
-            "{}/{}",
-            self.url.trim().trim_end_matches('/'),
-            encode_segment(file_name)
-        )
+        let encoded = file_name
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{}/{}", self.url.trim().trim_end_matches('/'), encoded)
     }
 }
 
@@ -264,6 +265,36 @@ pub(crate) fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 读取远端文件的二进制内容；不存在返回 `Ok(None)`（图片等附件用）。
+pub(crate) fn download_bytes(config: &WebDavConfig, file_name: &str) -> Result<Option<Vec<u8>>> {
+    anyhow::ensure!(config.is_configured(), "WebDAV is not configured");
+    let url = config.file_url(file_name);
+    let response = request(config, reqwest::Method::GET, &url)?
+        .send()
+        .with_context(|| format!("WebDAV GET {url} failed"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let status = response.status();
+    anyhow::ensure!(status.is_success(), "WebDAV returned {status}");
+    Ok(Some(response.bytes().context("读取远端内容失败")?.to_vec()))
+}
+
+/// 以 `/` 分隔的远端路径拼接，处理 `.` / `..`（`..` 不会越过根）。
+pub(crate) fn join_remote_path(base: &str, relative: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(relative.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 /// 上传文本到远端（覆盖写入）。
 pub(crate) fn upload(config: &WebDavConfig, file_name: &str, text: &str) -> Result<()> {
     anyhow::ensure!(config.is_configured(), "WebDAV is not configured");
@@ -323,6 +354,20 @@ mod tests {
     }
 
     #[test]
+    fn joins_remote_paths_without_escaping_root() {
+        assert_eq!(
+            super::join_remote_path("notes/sub", "../img/a.png"),
+            "notes/img/a.png"
+        );
+        assert_eq!(super::join_remote_path("", "./a.png"), "a.png");
+        assert_eq!(super::join_remote_path("notes", "../../a.png"), "a.png");
+        assert_eq!(
+            super::join_remote_path("notes", "sub//b.md"),
+            "notes/sub/b.md"
+        );
+    }
+
+    #[test]
     fn encodes_url_segments() {
         assert_eq!(encode_segment("note.md"), "note.md");
         assert_eq!(
@@ -375,6 +420,11 @@ mod tests {
         assert_eq!(
             config.file_url("我的 笔记.md"),
             "https://dav.example.com/notes/%E6%88%91%E7%9A%84%20%E7%AC%94%E8%AE%B0.md"
+        );
+        // 子目录路径逐段转义，斜杠本身保留。
+        assert_eq!(
+            config.file_url("sub/a b.md"),
+            "https://dav.example.com/notes/sub/a%20b.md"
         );
         assert!(config.is_configured());
         assert!(!WebDavConfig::default().is_configured());
