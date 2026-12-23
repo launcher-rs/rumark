@@ -323,8 +323,12 @@ pub(super) struct WorkspaceRename {
 /// 侧栏同步区页签：两种同步方式都可用时切换显示。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SyncTab {
+    /// 本地文件树。
     #[default]
+    Files,
+    /// Git 快捷操作。
     Git,
+    /// WebDAV 同步与远程目录。
     WebDav,
 }
 
@@ -1271,7 +1275,7 @@ impl Editor {
         if !config.is_configured() {
             return;
         }
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn({
@@ -1283,12 +1287,12 @@ impl Editor {
             let Ok(Some(text)) = result else {
                 return;
             };
-            cx.update(|cx: &mut App| {
-                let handle = crate::app_menu::open_editor_window(cx, text, None);
-                let _ = handle.update(cx, |editor, _window, cx| {
-                    editor.mark_dirty(cx);
-                    editor.sync_target = Some(remote_path.clone());
-                });
+            let _ = this.update(cx, |editor, cx| {
+                // 直接在当前窗口打开，避免每点一个文件就多出一个窗口。
+                editor.replace_document_from_markdown(text, None, cx);
+                editor.mark_dirty(cx);
+                editor.sync_target = Some(remote_path.clone());
+                cx.notify();
             });
         })
         .detach();
@@ -1773,37 +1777,181 @@ impl Editor {
         let has_webdav = settings
             .map(|settings| settings.webdav_configured())
             .unwrap_or(false);
+        // 文件 / Git / WebDAV 在同一区域用页签切换；无同步入口时只显示文件。
+        let active = match self.workspace.sync_tab {
+            SyncTab::Git if has_git => SyncTab::Git,
+            SyncTab::WebDav if has_webdav => SyncTab::WebDav,
+            _ => SyncTab::Files,
+        };
         if has_git || has_webdav {
-            // 两种同步方式都可用时给出页签切换；只有一种就直接显示。
-            let active = if has_git && has_webdav {
-                self.workspace.sync_tab
-            } else if has_git {
-                SyncTab::Git
-            } else {
-                SyncTab::WebDav
-            };
-            if has_git && has_webdav {
-                let tab_chip = |id: &'static str,
-                                label: &'static str,
-                                selected: bool,
-                                target: SyncTab|
-                 -> AnyElement {
+            let tab_chip =
+                |id: &'static str, label: String, selected: bool, target: SyncTab| -> AnyElement {
+                    // 下划线式页签：与文件列表同一区域，选中项用强调色标出。
                     div()
                         .id(id)
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .text_size(px(11.0))
+                        .px(px(6.0))
+                        .pb(px(4.0))
+                        .mb(px(-1.0))
+                        .text_size(px(12.0))
                         .cursor_pointer()
-                        .when(selected, |this| {
-                            this.bg(theme.accent).text_color(theme.accent_foreground)
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
                         })
-                        .when(!selected, |this| {
-                            this.bg(theme.muted).text_color(theme.foreground)
+                        .hover(|this| this.text_color(theme.foreground))
+                        .border_b(px(2.0))
+                        .border_color(if selected {
+                            theme.accent
+                        } else {
+                            theme.popover.opacity(0.0)
                         })
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.switch_sync_tab(target, cx);
+                        }))
+                        .into_any_element()
+                };
+            let mut tabs = vec![tab_chip(
+                "workspace-tab-files",
+                i18n.t("workspace_tab_files", &[]),
+                active == SyncTab::Files,
+                SyncTab::Files,
+            )];
+            if has_git {
+                tabs.push(tab_chip(
+                    "workspace-sync-tab-git",
+                    "Git".to_string(),
+                    active == SyncTab::Git,
+                    SyncTab::Git,
+                ));
+            }
+            if has_webdav {
+                tabs.push(tab_chip(
+                    "workspace-sync-tab-webdav",
+                    "WebDAV".to_string(),
+                    active == SyncTab::WebDav,
+                    SyncTab::WebDav,
+                ));
+            }
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(2.0))
+                    .mb(px(6.0))
+                    .border_b(px(1.0))
+                    .border_color(theme.border)
+                    .children(tabs),
+            );
+        }
+        match active {
+            // 文件页签的内容在下方统一渲染（标签 + 文件树）。
+            SyncTab::Files => {}
+            SyncTab::Git => {
+                if let Some(git) = self.workspace.git.clone() {
+                    // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
+                    let status_label = match super::git_panel::status_kind(&git.status) {
+                        "clean" => i18n.t("git_status_clean", &[]),
+                        "untracked" => i18n.t("git_status_untracked", &[]),
+                        _ => i18n.t("git_status_modified", &[]),
+                    };
+                    let busy = self.workspace.git_busy;
+                    let op_button = |id: &'static str,
+                                     label: String,
+                                     op: WorkspaceGitOp|
+                     -> AnyElement {
+                        Button::new(id)
+                            .label(label)
+                            .secondary()
+                            .compact()
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.run_workspace_git(op, cx)),
+                            )
+                            .into_any_element()
+                    };
+                    let buttons = vec![
+                        op_button(
+                            "workspace-git-pull",
+                            i18n.t("workspace_git_pull", &[]),
+                            WorkspaceGitOp::Pull,
+                        ),
+                        op_button(
+                            "workspace-git-push",
+                            i18n.t("workspace_git_push", &[]),
+                            WorkspaceGitOp::Push,
+                        ),
+                        op_button(
+                            "workspace-git-sync",
+                            i18n.t("workspace_git_sync", &[]),
+                            WorkspaceGitOp::Sync,
+                        ),
+                    ];
+                    let mut git_row = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .pb(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(format!(
+                                            "⎇ {} · {status_label}",
+                                            git.branch
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .id("workspace-git-open")
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.link)
+                                        .cursor_pointer()
+                                        .child(i18n.t("workspace_git_panel", &[]))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_git_panel(cx)),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
+                    if let Some((ok, message)) = self.workspace.git_message.clone() {
+                        git_row = git_row.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if ok { theme.success } else { theme.danger })
+                                .truncate()
+                                .child(SharedString::from(message)),
+                        );
+                    }
+                    panel = panel.child(git_row);
+                }
+            }
+            SyncTab::WebDav => {
+                let sync_button = |id: &'static str, label: String, upload: bool| -> AnyElement {
+                    Button::new(id)
+                        .label(label)
+                        .secondary()
+                        .compact()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if upload {
+                                this.sync_upload(window, cx);
+                            } else {
+                                this.sync_download(window, cx);
+                            }
                         }))
                         .into_any_element()
                 };
@@ -1812,135 +1960,59 @@ impl Editor {
                         .w_full()
                         .flex_shrink_0()
                         .flex()
+                        .items_center()
                         .gap(px(4.0))
                         .pb(px(6.0))
-                        .child(tab_chip(
-                            "workspace-sync-tab-git",
-                            "Git",
-                            active == SyncTab::Git,
-                            SyncTab::Git,
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.t("workspace_webdav", &[])),
+                        )
+                        .child(sync_button(
+                            "workspace-webdav-upload",
+                            i18n.t("workspace_sync_upload", &[]),
+                            true,
                         ))
-                        .child(tab_chip(
-                            "workspace-sync-tab-webdav",
-                            "WebDAV",
-                            active == SyncTab::WebDav,
-                            SyncTab::WebDav,
+                        .child(sync_button(
+                            "workspace-webdav-download",
+                            i18n.t("workspace_sync_download", &[]),
+                            false,
                         )),
                 );
-            }
-            match active {
-                SyncTab::Git => {
-                    if let Some(git) = self.workspace.git.clone() {
-                        // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
-                        let status_label = match super::git_panel::status_kind(&git.status) {
-                            "clean" => i18n.t("git_status_clean", &[]),
-                            "untracked" => i18n.t("git_status_untracked", &[]),
-                            _ => i18n.t("git_status_modified", &[]),
-                        };
-                        let busy = self.workspace.git_busy;
-                        let op_button =
-                            |id: &'static str, label: String, op: WorkspaceGitOp| -> AnyElement {
-                                Button::new(id)
-                                    .label(label)
-                                    .secondary()
-                                    .compact()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_workspace_git(op, cx)
-                                    }))
-                                    .into_any_element()
-                            };
-                        let buttons = vec![
-                            op_button(
-                                "workspace-git-pull",
-                                i18n.t("workspace_git_pull", &[]),
-                                WorkspaceGitOp::Pull,
-                            ),
-                            op_button(
-                                "workspace-git-push",
-                                i18n.t("workspace_git_push", &[]),
-                                WorkspaceGitOp::Push,
-                            ),
-                            op_button(
-                                "workspace-git-sync",
-                                i18n.t("workspace_git_sync", &[]),
-                                WorkspaceGitOp::Sync,
-                            ),
-                        ];
-                        let mut git_row = div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .pb(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(SharedString::from(format!(
-                                                "⎇ {} · {status_label}",
-                                                git.branch
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("workspace-git-open")
-                                            .flex_shrink_0()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.link)
-                                            .cursor_pointer()
-                                            .child(i18n.t("workspace_git_panel", &[]))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_git_panel(cx)
-                                            })),
-                                    ),
-                            )
-                            .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
-                        if let Some((ok, message)) = self.workspace.git_message.clone() {
-                            git_row = git_row.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if ok { theme.success } else { theme.danger })
-                                    .truncate()
-                                    .child(SharedString::from(message)),
-                            );
-                        }
-                        panel = panel.child(git_row);
-                    }
-                }
-                SyncTab::WebDav => {
-                    let sync_button =
-                        |id: &'static str, label: String, upload: bool| -> AnyElement {
-                            Button::new(id)
-                                .label(label)
-                                .secondary()
-                                .compact()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if upload {
-                                        this.sync_upload(window, cx);
-                                    } else {
-                                        this.sync_download(window, cx);
-                                    }
-                                }))
-                                .into_any_element()
-                        };
-                    panel = panel.child(
+                // 远端目录浏览：按需加载，大目录只渲染前若干项。
+                let remote_entries = self.workspace.remote_entries.clone();
+                let remote_dir = self.workspace.remote_dir.clone();
+                let remote_busy = self.workspace.remote_busy;
+                let remote_error = self.workspace.remote_error.clone();
+                let is_browsable = |entry: &crate::webdav::RemoteEntry| {
+                    entry.is_dir || entry.name.to_lowercase().ends_with(".md")
+                };
+                let total = remote_entries
+                    .iter()
+                    .filter(|entry| is_browsable(entry))
+                    .count();
+                let truncated = total > WORKSPACE_REMOTE_MAX_ROWS;
+                let visible: Vec<crate::webdav::RemoteEntry> = remote_entries
+                    .into_iter()
+                    .filter(is_browsable)
+                    .take(WORKSPACE_REMOTE_MAX_ROWS)
+                    .collect();
+                let mut browser = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pb(px(6.0))
+                    .child(
                         div()
-                            .w_full()
-                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .pb(px(6.0))
                             .child(
                                 div()
                                     .flex_1()
@@ -1948,152 +2020,101 @@ impl Editor {
                                     .truncate()
                                     .text_size(px(11.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(i18n.t("workspace_webdav", &[])),
+                                    .child(SharedString::from(if remote_dir.is_empty() {
+                                        "/".to_string()
+                                    } else {
+                                        format!("/{remote_dir}")
+                                    })),
                             )
-                            .child(sync_button(
-                                "workspace-webdav-upload",
-                                i18n.t("workspace_sync_upload", &[]),
-                                true,
-                            ))
-                            .child(sync_button(
-                                "workspace-webdav-download",
-                                i18n.t("workspace_sync_download", &[]),
-                                false,
-                            )),
-                    );
-                    // 远端目录浏览：按需加载，大目录只渲染前若干项。
-                    let remote_entries = self.workspace.remote_entries.clone();
-                    let remote_dir = self.workspace.remote_dir.clone();
-                    let remote_busy = self.workspace.remote_busy;
-                    let remote_error = self.workspace.remote_error.clone();
-                    let is_browsable = |entry: &crate::webdav::RemoteEntry| {
-                        entry.is_dir || entry.name.to_lowercase().ends_with(".md")
-                    };
-                    let total = remote_entries
-                        .iter()
-                        .filter(|entry| is_browsable(entry))
-                        .count();
-                    let truncated = total > WORKSPACE_REMOTE_MAX_ROWS;
-                    let visible: Vec<crate::webdav::RemoteEntry> = remote_entries
-                        .into_iter()
-                        .filter(is_browsable)
-                        .take(WORKSPACE_REMOTE_MAX_ROWS)
-                        .collect();
-                    let mut browser = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.muted_foreground)
-                                        .child(SharedString::from(if remote_dir.is_empty() {
-                                            "/".to_string()
-                                        } else {
-                                            format!("/{remote_dir}")
-                                        })),
-                                )
-                                .when(!remote_dir.is_empty(), |this| {
-                                    this.child(
-                                        Button::new("workspace-remote-up")
-                                            .label("..")
-                                            .secondary()
-                                            .compact()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.remote_dir = this
-                                                    .workspace
-                                                    .remote_dir
-                                                    .rsplit_once('/')
-                                                    .map(|(parent, _)| parent.to_string())
-                                                    .unwrap_or_default();
-                                                this.load_remote_listing(cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("workspace-remote-refresh")
-                                        .label(i18n.t("workspace_remote_refresh", &[]))
+                            .when(!remote_dir.is_empty(), |this| {
+                                this.child(
+                                    Button::new("workspace-remote-up")
+                                        .label("..")
                                         .secondary()
                                         .compact()
-                                        .disabled(remote_busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.load_remote_listing(cx)
+                                            this.workspace.remote_dir = this
+                                                .workspace
+                                                .remote_dir
+                                                .rsplit_once('/')
+                                                .map(|(parent, _)| parent.to_string())
+                                                .unwrap_or_default();
+                                            this.load_remote_listing(cx);
                                         })),
-                                ),
-                        );
-                    if let Some(error) = remote_error {
-                        browser = browser.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.danger)
-                                .truncate()
-                                .child(SharedString::from(error)),
-                        );
-                    }
-                    if remote_busy {
-                        browser = browser.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.t("workspace_remote_loading", &[])),
-                        );
-                    }
-                    for entry in visible {
-                        let is_dir = entry.is_dir;
-                        let path = entry.path.clone();
-                        let label = if is_dir {
-                            format!("{}/", entry.name)
-                        } else {
-                            entry.name.clone()
-                        };
-                        browser = browser.child(
-                            div()
-                                .id(SharedString::from(format!("workspace-remote-{path}")))
-                                .pl(px(if is_dir { 4.0 } else { 14.0 }))
-                                .py(px(2.0))
-                                .pr(px(4.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(|this| this.bg(theme.border))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(if is_dir {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(SharedString::from(label))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_dir {
-                                        this.workspace.remote_dir = path.clone();
-                                        this.load_remote_listing(cx);
-                                    } else {
-                                        this.open_remote_document(path.clone(), cx);
-                                    }
-                                })),
-                        );
-                    }
-                    if truncated {
-                        browser = browser.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.t("workspace_remote_truncated", &[])),
-                        );
-                    }
-                    panel = panel.child(browser);
+                                )
+                            })
+                            .child(
+                                Button::new("workspace-remote-refresh")
+                                    .label(i18n.t("workspace_remote_refresh", &[]))
+                                    .secondary()
+                                    .compact()
+                                    .disabled(remote_busy)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.load_remote_listing(cx)),
+                                    ),
+                            ),
+                    );
+                if let Some(error) = remote_error {
+                    browser = browser.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.danger)
+                            .truncate()
+                            .child(SharedString::from(error)),
+                    );
                 }
+                if remote_busy {
+                    browser = browser.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.t("workspace_remote_loading", &[])),
+                    );
+                }
+                for entry in visible {
+                    let is_dir = entry.is_dir;
+                    let path = entry.path.clone();
+                    let label = if is_dir {
+                        format!("{}/", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    browser = browser.child(
+                        div()
+                            .id(SharedString::from(format!("workspace-remote-{path}")))
+                            .pl(px(if is_dir { 4.0 } else { 14.0 }))
+                            .py(px(2.0))
+                            .pr(px(4.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(theme.border))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(if is_dir {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(SharedString::from(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_dir {
+                                    this.workspace.remote_dir = path.clone();
+                                    this.load_remote_listing(cx);
+                                } else {
+                                    this.open_remote_document(path.clone(), cx);
+                                }
+                            })),
+                    );
+                }
+                if truncated {
+                    browser = browser.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.t("workspace_remote_truncated", &[])),
+                    );
+                }
+                panel = panel.child(browser);
             }
         }
         // 工具入口：版本历史与附件管理（从文件菜单移入工作区）。
@@ -2126,75 +2147,75 @@ impl Editor {
                     ),
             );
         }
-        if !self.workspace.tags.is_empty() {
-            // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
-            let chips = self
-                .workspace
-                .tags
-                .iter()
-                .enumerate()
-                .map(|(index, (tag, count))| {
-                    let tag_text = tag.clone();
+        if active == SyncTab::Files {
+            if !self.workspace.tags.is_empty() {
+                // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
+                let chips = self
+                    .workspace
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (tag, count))| {
+                        let tag_text = tag.clone();
+                        div()
+                            .id(("workspace-tag", index))
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.0))
+                            .bg(theme.muted)
+                            .text_color(theme.foreground)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(theme.border))
+                            .child(SharedString::from(format!("#{tag} {count}")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_workspace_search_for_tag(tag_text.clone(), window, cx)
+                            }))
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
+                panel = panel.child(
                     div()
-                        .id(("workspace-tag", index))
+                        .w_full()
                         .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .text_size(px(11.0))
-                        .bg(theme.muted)
-                        .text_color(theme.foreground)
-                        .cursor_pointer()
-                        .hover(|this| this.bg(theme.border))
-                        .child(SharedString::from(format!("#{tag} {count}")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_workspace_search_for_tag(tag_text.clone(), window, cx)
-                        }))
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .pb(px(6.0))
+                        .children(chips),
+                );
+            }
             panel = panel.child(
                 div()
+                    .id("workspace-file-list")
                     .w_full()
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .pb(px(6.0))
-                    .children(chips),
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(row_elements),
             );
-        }
-        let panel = panel.child(
-            div()
-                .id("workspace-file-list")
-                .w_full()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .children(row_elements),
-        );
 
-        if self.workspace.file_tree_truncated {
-            // 数字走参数，避免常量调整后文案与实际截断值脱节。
-            let limit = WORKSPACE_SCAN_MAX_ENTRIES.to_string();
-            let hint = i18n.t("workspace_files_truncated", &[("limit", limit.as_str())]);
-            panel.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(4.0))
-                    .pt(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(SharedString::from(hint)),
-            )
-        } else {
-            panel
+            if self.workspace.file_tree_truncated {
+                // 数字走参数，避免常量调整后文案与实际截断值脱节。
+                let limit = WORKSPACE_SCAN_MAX_ENTRIES.to_string();
+                let hint = i18n.t("workspace_files_truncated", &[("limit", limit.as_str())]);
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(4.0))
+                        .pt(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(hint)),
+                );
+            }
         }
-        .into_any_element()
+        panel.into_any_element()
     }
 
     /// 渲染工作区大纲树（为空时显示空状态；列表由框架树承载）。

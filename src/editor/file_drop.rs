@@ -461,6 +461,8 @@ impl Editor {
             .as_deref()
             .and_then(crate::android_paths::document_uri_for_path);
         self.file_path = file_path;
+        // 换文档时清掉远端同步目标；从 WebDAV 打开的流程会在替换后重新设置。
+        self.sync_target = None;
         #[cfg(target_os = "android")]
         {
             self.document_uri = restored_uri;
