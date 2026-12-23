@@ -439,6 +439,8 @@
   "web_tip_more": "More: focus, typewriter, quick open, drafts, appearance, help",
   "web_page_view": "Page view",
   "web_spellcheck": "Spell check",
+  "web_undo": "Undo",
+  "web_redo": "Redo",
   "web_tip_spellcheck": "Use the browser's native spell checker (system dictionary, suggestions on right click)",
   "web_tip_page_view": "Lay out by the paper size and margins from page setup while writing",
   "web_export_page_setup": "Page setup…",

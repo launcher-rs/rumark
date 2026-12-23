@@ -521,7 +521,9 @@ impl WebApp {
                 .map(|el| attr(&el, "data-action"));
             if matches!(
                 action.as_deref(),
-                Some("bold")
+                Some("undo")
+                    | Some("redo")
+                    | Some("bold")
                     | Some("italic")
                     | Some("code")
                     | Some("link")
@@ -1985,6 +1987,13 @@ impl WebApp {
             "find" => self.open_find(false),
             "outline" => self.toggle_outline(),
             "new-tab" => self.new_tab(),
+            "undo" | "redo" => {
+                // 浏览器原生撤销栈：执行后同步 DOM 与草稿。
+                let command = if action == "undo" { "undo" } else { "redo" };
+                if exec_command(&document(), command, "") {
+                    self.sync_from_editor();
+                }
+            }
             "bold" => self.format("bold", ""),
             "italic" => self.format("italic", ""),
             "code" => self.wrap_inline_code(),
@@ -4203,6 +4212,9 @@ const SHELL: &str = r#"
       <button data-action="mode-split" data-i18n="web_mode_split"></button>
     </div>
     <div class="group">
+      <button data-action="undo" data-i18n-title="web_undo" title="Undo">↶</button>
+      <button data-action="redo" data-i18n-title="web_redo" title="Redo">↷</button>
+      <span class="group-sep" aria-hidden="true"></span>
       <button data-action="bold" class="format" title="Ctrl+B"><b>B</b></button>
       <button data-action="italic" class="format" title="Ctrl+I"><i>I</i></button>
       <button data-action="code" class="format" title="Code">&lt;/&gt;</button>
