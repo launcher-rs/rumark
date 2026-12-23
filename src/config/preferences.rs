@@ -10,6 +10,7 @@ use anyhow::Context as _;
 use rgpui::components::Select;
 use rgpui::components::{HotkeyListInput, HotkeyListInputState, HotkeyValue};
 use rgpui::input_ui::{Input, InputEvent, InputState, TextArea};
+use rgpui::menu::PopupMenuItem;
 use rgpui::prelude::FluentBuilder;
 use rgpui::title_bar::TitleBar;
 use rgpui::*;
@@ -614,6 +615,49 @@ struct EditorPreferencesFile {
 /// 把排版偏好浮点值规范成两位小数（滑块步长 0.05，两位足够）。
 fn layout_toml_float(value: f32) -> f64 {
     (f64::from(value) * 100.0).round() / 100.0
+}
+
+/// 字体显示名：常见字体的英文族名映射为中文，其余原样返回。
+///
+/// 字体枚举给的是英文族名（如 `Microsoft YaHei`），有通行中文名时优先显示中文，
+/// 便于中文用户查找；名称本身已含中日韩文字时直接保留。
+fn font_display_name(name: &str) -> String {
+    if name.chars().any(|ch| (ch as u32) >= 0x2E80) {
+        return name.to_string();
+    }
+    let lower = name.to_lowercase();
+    let mapped = if lower.starts_with("microsoft yahei ui") {
+        "微软雅黑 UI"
+    } else if lower.starts_with("microsoft yahei") {
+        "微软雅黑"
+    } else if lower.starts_with("nsimsun") {
+        "新宋体"
+    } else if lower.starts_with("simsun") {
+        "宋体"
+    } else if lower.starts_with("simhei") {
+        "黑体"
+    } else if lower.starts_with("simkai") || lower.starts_with("kaiti") {
+        "楷体"
+    } else if lower.starts_with("simfang") || lower.starts_with("fangsong") {
+        "仿宋"
+    } else if lower.starts_with("dengxian") {
+        "等线"
+    } else if lower.starts_with("microsoft jhenghei") {
+        "微软正黑体"
+    } else if lower.starts_with("pingfang") {
+        "苹方"
+    } else if lower.starts_with("noto sans sc") {
+        "Noto Sans SC（思源黑体）"
+    } else if lower.starts_with("noto serif sc") {
+        "Noto Serif SC（思源宋体）"
+    } else if lower.starts_with("source han sans") {
+        "思源黑体"
+    } else if lower.starts_with("source han serif") {
+        "思源宋体"
+    } else {
+        return name.to_string();
+    };
+    mapped.to_string()
 }
 
 /// 把正文字号格式化成展示文案：整数不带小数，半像素保留一位。
@@ -2404,35 +2448,43 @@ impl PreferencesWindow {
         font_names.sort_by_key(|name| name.to_lowercase());
         font_names.dedup();
         let default_label = i18n.t("pref_layout_font_default", &[]);
-        let mut font_labels: Vec<SharedString> = vec![SharedString::from(default_label)];
-        font_labels.extend(font_names.iter().cloned().map(SharedString::from));
-        let selected_font = if self.font_family.trim().is_empty() {
-            Some(0)
+        // 当前字体显示名：有中文名时优先中文。
+        let current_font = if self.font_family.trim().is_empty() {
+            default_label.clone()
         } else {
-            font_names
-                .iter()
-                .position(|name| name == self.font_family.trim())
-                .map(|index| index + 1)
+            font_display_name(self.font_family.trim())
         };
+        // 不用框架 `Select`：字体可能有几百项，需要可滚动、限高的弹出列表。
         let font_entity = cx.entity();
-        let font_names_for_change = font_names.clone();
-        let font_select = Select::new(font_labels)
-            .id("preferences-font-family")
-            .selected(selected_font)
+        let font_options = font_names.clone();
+        let font_select = Button::new("preferences-font-family")
+            .label(current_font)
+            .icon(IconName::ChevronDown)
+            .secondary()
             .w(px(280.0))
-            .on_change(move |index, _, _, cx| {
-                let family = if index == 0 {
-                    String::new()
-                } else {
-                    font_names_for_change
-                        .get(index.saturating_sub(1))
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                font_entity.update(cx, |this, cx| {
-                    this.font_family = family;
-                    cx.notify();
-                });
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu.scrollable(true).max_h(px(320.0));
+                let entity = font_entity.clone();
+                let menu = menu.item(PopupMenuItem::new(default_label.clone()).on_click(
+                    move |_, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.font_family.clear();
+                            cx.notify();
+                        });
+                    },
+                ));
+                font_options.iter().fold(menu, |menu, name| {
+                    let entity = font_entity.clone();
+                    let value = name.clone();
+                    menu.item(PopupMenuItem::new(font_display_name(name)).on_click(
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.font_family = value.clone();
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
             });
         let slider_row = |label: String, value: String, slider: &Entity<SliderState>| -> Div {
             div()
@@ -3950,6 +4002,19 @@ mod tests {
         assert!(loaded.use_mirrors);
         assert_eq!(loaded.custom_mirrors, vec!["https://mirror.example"]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn font_display_names_prefer_chinese() {
+        assert_eq!(super::font_display_name("Microsoft YaHei"), "微软雅黑");
+        assert_eq!(super::font_display_name("NSimSun"), "新宋体");
+        assert_eq!(
+            super::font_display_name("Noto Sans SC"),
+            "Noto Sans SC（思源黑体）"
+        );
+        // 未知或本身含中文的名称原样保留。
+        assert_eq!(super::font_display_name("Consolas"), "Consolas");
+        assert_eq!(super::font_display_name("微软雅黑"), "微软雅黑");
     }
 
     #[test]
