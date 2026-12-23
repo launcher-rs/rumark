@@ -113,6 +113,15 @@ impl RumarkConfigDirs {
     pub(crate) fn snapshots_dir(&self) -> PathBuf {
         self.root.join("snapshots")
     }
+
+    /// 返回控制通道发现文件路径（监听地址与密钥）。
+    #[cfg_attr(
+        any(target_family = "wasm", not(feature = "automation")),
+        allow(dead_code)
+    )]
+    pub(crate) fn control_channel_file(&self) -> PathBuf {
+        self.root.join("control-channel.json")
+    }
 }
 
 /// 最近文件历史防抖落盘间隔：连续记录（启动恢复、保存、切换文件）合并成一次写盘。

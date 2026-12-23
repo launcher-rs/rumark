@@ -5843,6 +5843,7 @@ dependencies = [
  "tendril",
  "thiserror 2.0.21",
  "tiny-skia-path",
+ "tokio",
  "tracing",
  "ttf-parser",
  "unicase",
