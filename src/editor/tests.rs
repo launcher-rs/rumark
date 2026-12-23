@@ -1440,6 +1440,37 @@ async fn open_file_reuses_active_blank_window_instead_of_opening_another(cx: &mu
     let _ = fs::remove_file(opened_path);
 }
 
+/// `[TOC]` 条目点击（块事件）会聚焦对应标题块。
+#[rgpui::test]
+async fn toc_entry_request_focuses_matching_heading(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "# 一级\n\n[TOC]\n\n## 二级\n\n正文\n".to_string(), None)
+    });
+    let (toc_block, heading_id) = editor.read_with(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let toc = visible
+            .iter()
+            .find(|visible| visible.entity.read(cx).record.title.plain_text().trim() == "[TOC]")
+            .map(|visible| visible.entity.clone())
+            .expect("toc block");
+        let heading = visible
+            .iter()
+            .filter(|visible| matches!(visible.entity.read(cx).kind(), BlockKind::Heading { .. }))
+            .nth(1)
+            .map(|visible| visible.entity.entity_id())
+            .expect("second heading");
+        (toc, heading)
+    });
+    toc_block.update(cx, |_block, cx| {
+        cx.emit(crate::components::BlockEvent::RequestJumpToHeading { index: 1 });
+    });
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _cx| {
+        assert_eq!(editor.active_entity_id, Some(heading_id));
+    });
+}
+
 /// 双向链接按当前文档所在目录解析，并切换到目标文档。
 #[rgpui::test]
 async fn follow_wiki_link_opens_matching_document_in_same_directory(cx: &mut TestAppContext) {

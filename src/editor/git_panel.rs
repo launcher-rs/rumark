@@ -452,7 +452,55 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{status_code, status_kind};
+    use super::{DiffLineKind, git, load_snapshot, status_code, status_kind};
+
+    #[test]
+    fn snapshot_reports_untracked_then_clean_after_commit() {
+        // 依赖系统 git：没有安装时跳过（功能本身就是调用 git）。
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rumark-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        git(&root, &["init", "-q"]).expect("git init");
+        git(&root, &["config", "user.email", "test@example.com"]).expect("config email");
+        git(&root, &["config", "user.name", "Test"]).expect("config name");
+        let file = root.join("note.md");
+        std::fs::write(&file, "# 标题\n").expect("write note");
+
+        let snapshot = load_snapshot(&file);
+        assert!(snapshot.error.is_none(), "error: {:?}", snapshot.error);
+        assert_eq!(snapshot.repo_root.as_deref(), Some(root.as_path()));
+        assert_eq!(status_kind(&snapshot.status), "untracked");
+
+        git(&root, &["add", "--", "note.md"]).expect("git add");
+        git(&root, &["commit", "-qm", "init"]).expect("git commit");
+        let snapshot = load_snapshot(&file);
+        assert_eq!(status_kind(&snapshot.status), "clean");
+        assert!(
+            snapshot
+                .diff
+                .iter()
+                .all(|line| line.kind == DiffLineKind::Same),
+            "diff: {:?}",
+            snapshot.diff
+        );
+
+        std::fs::write(&file, "# 标题\n\n新增\n").expect("edit note");
+        let snapshot = load_snapshot(&file);
+        assert_eq!(status_kind(&snapshot.status), "modified");
+        assert!(
+            snapshot
+                .diff
+                .iter()
+                .any(|line| line.kind == DiffLineKind::Added)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn porcelain_status_maps_to_kind() {
