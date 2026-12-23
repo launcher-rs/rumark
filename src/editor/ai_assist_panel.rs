@@ -117,7 +117,14 @@ impl AiAssistWindow {
                 panel.busy = false;
                 match result {
                     Ok(reply) => panel.result = Some(reply),
-                    Err(err) => panel.error = Some(err.to_string()),
+                    Err(err) => {
+                        let mut text = err.to_string();
+                        if text.contains("404") {
+                            text.push(' ');
+                            text.push_str(&cx.global::<I18nManager>().t("ai_error_404_hint", &[]));
+                        }
+                        panel.error = Some(text);
+                    }
                 }
                 cx.notify();
             });

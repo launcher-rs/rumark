@@ -40,6 +40,25 @@ impl AiConfig {
 /// 请求超时：模型生成可能较慢，但不该无限等待。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 把用户填写的地址规范成完整的 chat completions URL。
+///
+/// 允许只填服务根地址或 `.../v1` 基础地址（如 `https://api.openai.com/v1`、
+/// `http://localhost:11434/v1`、`https://api.deepseek.com`），自动补
+/// `/v1/chat/completions` 或 `/chat/completions`，避免因地址不完整得到 404。
+pub(crate) fn normalize_endpoint(endpoint: &str) -> String {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    if endpoint.is_empty() {
+        return String::new();
+    }
+    if endpoint.ends_with("/chat/completions") {
+        return endpoint.to_string();
+    }
+    if endpoint.ends_with("/v1") || endpoint.ends_with("/v1beta") {
+        return format!("{endpoint}/chat/completions");
+    }
+    format!("{endpoint}/v1/chat/completions")
+}
+
 /// 构造 chat completions 请求体（纯函数，便于单测）。
 ///
 /// `context` 是可选的全文档上下文：只供模型理解语气与术语，提示中明确要求不要改写它。
@@ -101,8 +120,10 @@ pub(crate) fn complete(
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("failed to create AI client")?;
+    let endpoint = normalize_endpoint(&config.endpoint);
+    anyhow::ensure!(!endpoint.is_empty(), "AI endpoint is empty");
     let mut request = client
-        .post(config.endpoint.trim())
+        .post(&endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(request_body(
             config.model.trim(),
@@ -121,7 +142,7 @@ pub(crate) fn complete(
     let body = response.text().unwrap_or_default();
     anyhow::ensure!(
         status.is_success(),
-        "AI service returned {status}: {}",
+        "AI service returned {status} for {endpoint}: {}",
         body.trim()
     );
     extract_reply(&body).context("no reply text in AI response")
@@ -157,6 +178,30 @@ mod tests {
         assert_eq!(extract_reply(body), Some("改写结果".to_string()));
         assert_eq!(extract_reply(r#"{"choices":[]}"#), None);
         assert_eq!(extract_reply("not json"), None);
+    }
+
+    #[test]
+    fn endpoint_is_normalized_to_chat_completions() {
+        use super::normalize_endpoint;
+
+        assert_eq!(
+            normalize_endpoint("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint("https://api.deepseek.com/"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint("http://localhost:11434/v1/"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        // 已经是完整地址时保持原样。
+        assert_eq!(
+            normalize_endpoint("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(normalize_endpoint("  "), "");
     }
 
     #[test]
