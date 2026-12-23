@@ -332,10 +332,14 @@ fn run_cli_export(request: &ExportRequest) -> i32 {
             feature = "export-docx",
             feature = "export-epub"
         )))]
-        _ => Err(anyhow::anyhow!(
-            "this build does not support {} export",
-            format.extension()
-        )),
+        _ => {
+            // 裁剪构建里没有可用渲染器：显式消费参数避免未使用告警。
+            let _ = (&markdown, &options);
+            Err(anyhow::anyhow!(
+                "this build does not support {} export",
+                format.extension()
+            ))
+        }
     };
     let bytes = match rendered {
         Ok(bytes) => bytes,

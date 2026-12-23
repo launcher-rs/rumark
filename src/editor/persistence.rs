@@ -316,6 +316,10 @@ impl Editor {
                         })
                         .detach();
                 }
+                // 从 WebDAV 打开的文档：保存成功后自动同步回远端。
+                if let Some(remote) = self.sync_target.clone() {
+                    super::sync::upload_after_save(remote, written_markdown.clone(), cx);
+                }
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 let changed_during_write = self.serialized_document_text(cx) != written_markdown;
                 if changed_during_write {

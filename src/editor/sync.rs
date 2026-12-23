@@ -137,6 +137,27 @@ impl Editor {
     }
 }
 
+/// 保存成功后把文档上传回它来自的 WebDAV 远端路径（失败弹窗提示）。
+pub(super) fn upload_after_save(remote: String, text: String, cx: &mut Context<Editor>) {
+    let config = WebDavConfig::from_preferences();
+    if !config.is_configured() {
+        return;
+    }
+    let window_handle = cx.active_window();
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |_this, cx| {
+        let result = executor
+            .spawn(async move { crate::webdav::upload(&config, &remote, &text) })
+            .await;
+        if let Err(err) = result
+            && let Some(window) = window_handle
+        {
+            show_notice_in_window(window, "message_sync_failed", err.to_string(), cx).await;
+        }
+    })
+    .detach();
+}
+
 /// 在窗口上显示一条单按钮提示。
 fn show_notice(
     window: &mut Window,

@@ -45,6 +45,8 @@ const WORKSPACE_SEARCH_PREVIEW_BEFORE: usize = 32;
 const WORKSPACE_SEARCH_PREVIEW_AFTER: usize = 120;
 /// 收集标签时每个文档只读开头这么多字节：Front Matter 一定在文档最前面。
 const WORKSPACE_TAG_SCAN_HEAD_BYTES: usize = 8 * 1024;
+/// WebDAV 远端列表最多渲染的条目数（大目录只显示前一批）。
+const WORKSPACE_REMOTE_MAX_ROWS: usize = 300;
 /// 版本控制 / 依赖 / 构建产物目录：文件树里没有 Markdown 内容价值，直接跳过。
 const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -270,6 +272,16 @@ pub(super) struct WorkspaceState {
 
     /// Git 与 WebDAV 同时可用时，侧栏同步区当前选中的页签。
     pub(super) sync_tab: SyncTab,
+    /// WebDAV 当前浏览的目录（相对同步根目录，空串为根）。
+    pub(super) remote_dir: String,
+    /// 最近一次列出的远端条目（已过滤为目录 + Markdown）。
+    pub(super) remote_entries: Vec<crate::webdav::RemoteEntry>,
+    /// 远端列表是否已加载过（切换页签时按需加载）。
+    pub(super) remote_loaded: bool,
+    /// 远端列表加载中。
+    pub(super) remote_busy: bool,
+    /// 远端列表错误文案。
+    pub(super) remote_error: Option<String>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
@@ -1216,6 +1228,81 @@ impl Editor {
         }
     }
 
+    /// 按需加载 WebDAV 目录列表（打开页签 / 刷新 / 进入目录时调用，不逐帧加载）。
+    pub(super) fn load_remote_listing(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.remote_busy {
+            return;
+        }
+        let config = crate::webdav::WebDavConfig::from_preferences();
+        if !config.is_configured() {
+            return;
+        }
+        let dir = self.workspace.remote_dir.clone();
+        self.workspace.remote_busy = true;
+        self.workspace.remote_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::webdav::list(&config, &dir) })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.workspace.remote_busy = false;
+                editor.workspace.remote_loaded = true;
+                match result {
+                    Ok(entries) => {
+                        editor.workspace.remote_entries = entries;
+                        editor.workspace.remote_error = None;
+                    }
+                    Err(err) => {
+                        editor.workspace.remote_entries.clear();
+                        editor.workspace.remote_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 打开远端文件：下载后作为未保存文档打开，并记住远端路径，保存成功后自动上传。
+    fn open_remote_document(&mut self, remote_path: String, cx: &mut Context<Self>) {
+        let config = crate::webdav::WebDavConfig::from_preferences();
+        if !config.is_configured() {
+            return;
+        }
+        cx.spawn(async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let config = config.clone();
+                    let path = remote_path.clone();
+                    async move { crate::webdav::download(&config, &path) }
+                })
+                .await;
+            let Ok(Some(text)) = result else {
+                return;
+            };
+            cx.update(|cx: &mut App| {
+                let handle = crate::app_menu::open_editor_window(cx, text, None);
+                let _ = handle.update(cx, |editor, _window, cx| {
+                    editor.mark_dirty(cx);
+                    editor.sync_target = Some(remote_path.clone());
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 切换同步页签：首次打开 WebDAV 时按需加载远端列表。
+    pub(super) fn switch_sync_tab(&mut self, tab: SyncTab, cx: &mut Context<Self>) {
+        self.workspace.sync_tab = tab;
+        if tab == SyncTab::WebDav && !self.workspace.remote_loaded {
+            self.load_remote_listing(cx);
+        }
+        cx.notify();
+    }
+
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
     pub(super) fn workspace_effective_panel_width(&self, viewport_width: f32) -> f32 {
         let base = match self.workspace.panel_width {
@@ -1716,8 +1803,7 @@ impl Editor {
                         })
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.workspace.sync_tab = target;
-                            cx.notify();
+                            this.switch_sync_tab(target, cx);
                         }))
                         .into_any_element()
                 };
@@ -1875,6 +1961,138 @@ impl Editor {
                                 false,
                             )),
                     );
+                    // 远端目录浏览：按需加载，大目录只渲染前若干项。
+                    let remote_entries = self.workspace.remote_entries.clone();
+                    let remote_dir = self.workspace.remote_dir.clone();
+                    let remote_busy = self.workspace.remote_busy;
+                    let remote_error = self.workspace.remote_error.clone();
+                    let is_browsable = |entry: &crate::webdav::RemoteEntry| {
+                        entry.is_dir || entry.name.to_lowercase().ends_with(".md")
+                    };
+                    let total = remote_entries
+                        .iter()
+                        .filter(|entry| is_browsable(entry))
+                        .count();
+                    let truncated = total > WORKSPACE_REMOTE_MAX_ROWS;
+                    let visible: Vec<crate::webdav::RemoteEntry> = remote_entries
+                        .into_iter()
+                        .filter(is_browsable)
+                        .take(WORKSPACE_REMOTE_MAX_ROWS)
+                        .collect();
+                    let mut browser = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .pb(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(if remote_dir.is_empty() {
+                                            "/".to_string()
+                                        } else {
+                                            format!("/{remote_dir}")
+                                        })),
+                                )
+                                .when(!remote_dir.is_empty(), |this| {
+                                    this.child(
+                                        Button::new("workspace-remote-up")
+                                            .label("..")
+                                            .secondary()
+                                            .compact()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workspace.remote_dir = this
+                                                    .workspace
+                                                    .remote_dir
+                                                    .rsplit_once('/')
+                                                    .map(|(parent, _)| parent.to_string())
+                                                    .unwrap_or_default();
+                                                this.load_remote_listing(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("workspace-remote-refresh")
+                                        .label(i18n.t("workspace_remote_refresh", &[]))
+                                        .secondary()
+                                        .compact()
+                                        .disabled(remote_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.load_remote_listing(cx)
+                                        })),
+                                ),
+                        );
+                    if let Some(error) = remote_error {
+                        browser = browser.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .truncate()
+                                .child(SharedString::from(error)),
+                        );
+                    }
+                    if remote_busy {
+                        browser = browser.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.t("workspace_remote_loading", &[])),
+                        );
+                    }
+                    for entry in visible {
+                        let is_dir = entry.is_dir;
+                        let path = entry.path.clone();
+                        let label = if is_dir {
+                            format!("{}/", entry.name)
+                        } else {
+                            entry.name.clone()
+                        };
+                        browser = browser.child(
+                            div()
+                                .id(SharedString::from(format!("workspace-remote-{path}")))
+                                .pl(px(if is_dir { 4.0 } else { 14.0 }))
+                                .py(px(2.0))
+                                .pr(px(4.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|this| this.bg(theme.border))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(if is_dir {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(SharedString::from(label))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_dir {
+                                        this.workspace.remote_dir = path.clone();
+                                        this.load_remote_listing(cx);
+                                    } else {
+                                        this.open_remote_document(path.clone(), cx);
+                                    }
+                                })),
+                        );
+                    }
+                    if truncated {
+                        browser = browser.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(i18n.t("workspace_remote_truncated", &[])),
+                        );
+                    }
+                    panel = panel.child(browser);
                 }
             }
         }
