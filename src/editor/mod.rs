@@ -38,6 +38,7 @@ mod editor_context;
 mod events;
 mod file_drop;
 mod find;
+mod git_panel;
 mod history;
 mod image_cache;
 mod image_menu;

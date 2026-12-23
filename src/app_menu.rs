@@ -14,8 +14,8 @@ use crate::components::{
     ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
     NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, PublishToBlog,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout,
-    ShowAttachments, ShowVersionHistory, ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode,
-    ToggleWorkspace, UninstallCliTool,
+    ShowAttachments, ShowGitPanel, ShowVersionHistory, ToggleFocusMode, ToggleTypewriterMode,
+    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -1051,6 +1051,8 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, _window, cx| editor.open_version_history(cx));
     } else if action.as_any().is::<ShowAttachments>() {
         with_active_editor(cx, |editor, window, cx| editor.open_attachments(window, cx));
+    } else if action.as_any().is::<ShowGitPanel>() {
+        with_active_editor(cx, |editor, _window, cx| editor.open_git_panel(cx));
     } else if let Some(action) = action.as_any().downcast_ref::<SelectTheme>() {
         match apply_configured_theme(cx, &action.theme_id) {
             Ok(changed) => {
@@ -1309,6 +1311,8 @@ fn build_menus_with_view_state(
                         i18n_manager.t("menu_file_attachments", &[]),
                         ShowAttachments,
                     ),
+                    #[cfg(not(target_os = "android"))]
+                    MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_export", &[]).into(),
@@ -1395,6 +1399,8 @@ fn build_menus_with_view_state(
                     i18n_manager.t("menu_file_attachments", &[]),
                     ShowAttachments,
                 ),
+                #[cfg(not(target_os = "android"))]
+                MenuItem::action(i18n_manager.t("menu_file_git", &[]), ShowGitPanel),
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_export", &[]).into(),
@@ -1925,6 +1931,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ShowAttachments, cx| {
         dispatch_menu_action(&ShowAttachments, cx);
+    });
+    cx.on_action(|_: &ShowGitPanel, cx| {
+        dispatch_menu_action(&ShowGitPanel, cx);
     });
     cx.on_action(|_: &CopyHtml, cx| {
         dispatch_menu_action(&CopyHtml, cx);

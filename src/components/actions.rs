@@ -100,6 +100,7 @@ actions!(
         ExportDocx,
         PublishToBlog,
         ShowAttachments,
+        ShowGitPanel,
         ShowVersionHistory,
         CopyHtml,
         CopyMarkdown,
