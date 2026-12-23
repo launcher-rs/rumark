@@ -14,10 +14,6 @@ fn remote_command(id: &str, label: &str) -> CommandDescriptor {
         .with_remote_exposure(RemoteExposure::Allowed)
 }
 
-fn show_git_panel() -> CommandDescriptor {
-    remote_command("rumark::ShowGitPanel", "Git 面板")
-}
-
 fn show_version_history() -> CommandDescriptor {
     remote_command("rumark::ShowVersionHistory", "版本历史")
 }
@@ -54,7 +50,6 @@ fn show_about() -> CommandDescriptor {
     remote_command("rumark::ShowAbout", "关于 Rumark")
 }
 
-rgpui::register_command!(show_git_panel);
 rgpui::register_command!(show_version_history);
 rgpui::register_command!(show_attachments);
 rgpui::register_command!(save_document);
@@ -102,11 +97,7 @@ mod tests {
     #[test]
     fn rumark_commands_are_registered_and_remotely_exposed() {
         let registry = CommandRegistry::global();
-        for id in [
-            "rumark::ShowGitPanel",
-            "rumark::ShowVersionHistory",
-            "rumark::SaveDocument",
-        ] {
+        for id in ["rumark::ShowVersionHistory", "rumark::SaveDocument"] {
             let descriptor = registry.get(id).unwrap_or_else(|| panic!("缺少命令 {id}"));
             assert_eq!(descriptor.remote_exposure(), RemoteExposure::Allowed);
             assert_eq!(descriptor.category().map(|c| c.as_ref()), Some("Rumark"));

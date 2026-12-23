@@ -143,20 +143,6 @@ rumark --export pdf notes.md            # 生成 notes.pdf
 rumark -e docx notes.md -o out.docx     # 指定输出路径
 ```
 
-## 同步
-
-两种方式可按自己的存储方式任选其一：
-
-- **Git**（适合开发者 / 静态博客仓库）：打开文档后，工作区侧栏顶部会显示分支与文件状态，可直接「拉取 / 推送 / 同步」，也可从那里打开 Git 面板做提交与差异查看。
-- **WebDAV**（适合普通笔记目录）：在 `config.toml` 里配置后，在工作区侧栏的同步区上传当前文档或下载远端版本；内容不一致时会先确认，不会静默覆盖。两种方式都可用时侧栏用页签切换。
-
-```toml
-[sync]
-url = "https://dav.example.com/notes"
-username = "user"
-password = "secret"
-```
-
 ## 外部控制（可选）
 
 编译 `automation` feature 后，启动时加 `--control-channel` 会开启本机控制通道（TCP JSON-RPC，带密钥校验）：

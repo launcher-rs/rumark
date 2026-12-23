@@ -40,7 +40,6 @@ mod text_stats;
 mod theme;
 mod toc;
 mod update;
-mod webdav;
 mod wiki_link;
 
 use app_menu::{init as init_app_menu, open_editor_window, open_editor_window_loading};

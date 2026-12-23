@@ -38,7 +38,6 @@ mod editor_context;
 mod events;
 mod file_drop;
 mod find;
-mod git_panel;
 mod history;
 mod image_cache;
 mod image_menu;
@@ -57,7 +56,6 @@ mod render;
 mod selection;
 mod source_map;
 mod status_bar;
-mod sync;
 mod table_edit;
 #[cfg(not(target_os = "android"))]
 mod titlebar_menu;
@@ -204,8 +202,6 @@ pub struct Editor {
     workspace: WorkspaceState,
     /// 文件树就地重命名会话（输入框在侧栏行内渲染）。
     workspace_rename: Option<WorkspaceRename>,
-    /// 从 WebDAV 打开的文档对应的远端路径：保存成功后自动上传回远端。
-    sync_target: Option<String>,
     /// 工作区大纲 tab 的框架树状态（标题树渲染与交互由此承载）。
     /// 文件树不用框架树（命中框 id 帧内唯一会导致点击错位），改为自己摊平渲染。
     outline_tree_state: Entity<TreeState>,
@@ -552,7 +548,6 @@ impl Editor {
             drop_replace_restore_focus: None,
             workspace: WorkspaceState::default(),
             workspace_rename: None,
-            sync_target: None,
             outline_tree_state: outline_tree_state.clone(),
             pending_reveal: None,
             context_menu: None,

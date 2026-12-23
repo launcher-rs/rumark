@@ -45,8 +45,6 @@ const WORKSPACE_SEARCH_PREVIEW_BEFORE: usize = 32;
 const WORKSPACE_SEARCH_PREVIEW_AFTER: usize = 120;
 /// 收集标签时每个文档只读开头这么多字节：Front Matter 一定在文档最前面。
 const WORKSPACE_TAG_SCAN_HEAD_BYTES: usize = 8 * 1024;
-/// WebDAV 远端列表最多渲染的条目数（大目录只显示前一批）。
-const WORKSPACE_REMOTE_MAX_ROWS: usize = 300;
 /// 版本控制 / 依赖 / 构建产物目录：文件树里没有 Markdown 内容价值，直接跳过。
 const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -263,25 +261,6 @@ pub(super) struct WorkspaceState {
     selected: Option<WorkspaceSelection>,
     /// 工作区内各文档 Front Matter 的标签及出现次数（随文件树扫描刷新）。
     tags: Vec<(String, usize)>,
-    /// 当前文档的仓库概览（分支 / 状态）；不在 Git 仓库内为 `None`。
-    pub(super) git: Option<super::git_panel::GitRepoStatus>,
-    /// Git 操作进行中（按钮禁用）。
-    pub(super) git_busy: bool,
-    /// 最近一次 Git 操作结果：(是否成功, 文案)。
-    pub(super) git_message: Option<(bool, String)>,
-
-    /// Git 与 WebDAV 同时可用时，侧栏同步区当前选中的页签。
-    pub(super) sync_tab: SyncTab,
-    /// WebDAV 当前浏览的目录（相对同步根目录，空串为根）。
-    pub(super) remote_dir: String,
-    /// 最近一次列出的远端条目（已过滤为目录 + Markdown）。
-    pub(super) remote_entries: Vec<crate::webdav::RemoteEntry>,
-    /// 远端列表是否已加载过（切换页签时按需加载）。
-    pub(super) remote_loaded: bool,
-    /// 远端列表加载中。
-    pub(super) remote_busy: bool,
-    /// 远端列表错误文案。
-    pub(super) remote_error: Option<String>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
@@ -318,29 +297,6 @@ pub(super) struct WorkspaceRename {
     pub(super) input: Entity<InputState>,
     /// 最近一次失败的提示（文件已存在、重命名失败等）。
     pub(super) error: Option<String>,
-}
-
-/// 侧栏同步区页签：两种同步方式都可用时切换显示。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SyncTab {
-    /// 本地文件树。
-    #[default]
-    Files,
-    /// Git 快捷操作。
-    Git,
-    /// WebDAV 同步与远程目录。
-    WebDav,
-}
-
-/// 工作区侧栏的 Git 快捷操作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkspaceGitOp {
-    /// 拉取远端更新（`git pull --no-edit`）。
-    Pull,
-    /// 推送当前分支（无上游时自动建立）。
-    Push,
-    /// 先拉取再推送。
-    Sync,
 }
 
 impl Editor {
@@ -758,61 +714,6 @@ impl Editor {
     fn sync_workspace_models(&mut self, cx: &mut Context<Self>) {
         self.sync_workspace_file_tree(cx);
         self.sync_workspace_outline(cx);
-        self.refresh_workspace_git_status();
-    }
-
-    /// 刷新工作区 Git 概览（分支 / 当前文件状态）与 WebDAV 可用性。
-    pub(super) fn refresh_workspace_git_status(&mut self) {
-        self.workspace.git = self
-            .file_path
-            .as_deref()
-            .and_then(super::git_panel::load_repo_status);
-    }
-
-    /// 在工作区执行 Git 操作（拉取 / 推送 / 同步），完成后刷新概览并给出结果。
-    fn run_workspace_git(&mut self, op: WorkspaceGitOp, cx: &mut Context<Self>) {
-        let Some(git) = self.workspace.git.clone() else {
-            return;
-        };
-        if self.workspace.git_busy {
-            return;
-        }
-        self.workspace.git_busy = true;
-        self.workspace.git_message = None;
-        cx.notify();
-        let repo_root = git.repo_root;
-        let branch = git.branch;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match op {
-                        WorkspaceGitOp::Pull => {
-                            super::git_panel::git(&repo_root, &["pull", "--no-edit"]).map(|_| ())
-                        }
-                        WorkspaceGitOp::Push => super::git_panel::push_branch(&repo_root, &branch),
-                        WorkspaceGitOp::Sync => {
-                            super::git_panel::git(&repo_root, &["pull", "--no-edit"])?;
-                            super::git_panel::push_branch(&repo_root, &branch)
-                        }
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |editor, cx| {
-                editor.workspace.git_busy = false;
-                editor.workspace.git_message = Some(match result {
-                    Ok(()) => (
-                        true,
-                        cx.global::<crate::i18n::I18nManager>()
-                            .t("workspace_git_done", &[]),
-                    ),
-                    Err(err) => (false, err.to_string()),
-                });
-                editor.refresh_workspace_git_status();
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// 获取当前文件所在目录作为工作区根目录。
@@ -1230,94 +1131,6 @@ impl Editor {
         if self.workspace_rename.take().is_some() {
             cx.notify();
         }
-    }
-
-    /// 按需加载 WebDAV 目录列表（打开页签 / 刷新 / 进入目录时调用，不逐帧加载）。
-    pub(super) fn load_remote_listing(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.remote_busy {
-            return;
-        }
-        let config = crate::webdav::WebDavConfig::from_preferences();
-        if !config.is_configured() {
-            return;
-        }
-        let dir = self.workspace.remote_dir.clone();
-        self.workspace.remote_busy = true;
-        self.workspace.remote_error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::webdav::list(&config, &dir) })
-                .await;
-            let _ = this.update(cx, |editor, cx| {
-                editor.workspace.remote_busy = false;
-                editor.workspace.remote_loaded = true;
-                match result {
-                    Ok(entries) => {
-                        editor.workspace.remote_entries = entries;
-                        editor.workspace.remote_error = None;
-                    }
-                    Err(err) => {
-                        editor.workspace.remote_entries.clear();
-                        editor.workspace.remote_error = Some(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 打开远端文件：下载后在当前窗口打开，并记住远端路径，保存成功后自动上传。
-    ///
-    /// 若能在工作区目录下安全地建立本地镜像（目标不存在或内容相同），会同时
-    /// 把文档引用的本地图片从远端补齐，这样图片能正常显示；存在冲突时只打开
-    /// 内存副本，不覆盖本地文件。
-    fn open_remote_document(&mut self, remote_path: String, cx: &mut Context<Self>) {
-        let config = crate::webdav::WebDavConfig::from_preferences();
-        if !config.is_configured() {
-            return;
-        }
-        let Some(base) = self.workspace.root.clone().or_else(|| {
-            self.file_path
-                .as_ref()
-                .and_then(|path| path.parent())
-                .map(Path::to_path_buf)
-        }) else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let config = config.clone();
-                    let path = remote_path.clone();
-                    let base = base.clone();
-                    async move { open_remote_file(&config, &path, &base) }
-                })
-                .await;
-            let Ok((text, local_path)) = result else {
-                return;
-            };
-            let _ = this.update(cx, |editor, cx| {
-                // 直接在当前窗口打开，避免每点一个文件就多出一个窗口。
-                editor.replace_document_from_markdown(text, local_path, cx);
-                editor.mark_dirty(cx);
-                editor.sync_target = Some(remote_path.clone());
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 切换同步页签：首次打开 WebDAV 时按需加载远端列表。
-    pub(super) fn switch_sync_tab(&mut self, tab: SyncTab, cx: &mut Context<Self>) {
-        self.workspace.sync_tab = tab;
-        if tab == SyncTab::WebDav && !self.workspace.remote_loaded {
-            self.load_remote_listing(cx);
-        }
-        cx.notify();
     }
 
     /// 获取侧边栏当前生效宽度（用户拖过用拖拽值，否则跟随视口自动计算）。
@@ -1781,355 +1594,6 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
-        // 是否显示 Git / WebDAV 由偏好决定：Git 需在仓库内且未被关闭，WebDAV 需已配置地址。
-        let settings = cx.try_global::<crate::config::EditorSettings>();
-        let has_git = self.workspace.git.is_some()
-            && settings
-                .map(|settings| settings.git_enabled())
-                .unwrap_or(true);
-        let has_webdav = settings
-            .map(|settings| settings.webdav_configured())
-            .unwrap_or(false);
-        // 文件 / Git / WebDAV 在同一区域用页签切换；无同步入口时只显示文件。
-        let active = match self.workspace.sync_tab {
-            SyncTab::Git if has_git => SyncTab::Git,
-            SyncTab::WebDav if has_webdav => SyncTab::WebDav,
-            _ => SyncTab::Files,
-        };
-        if has_git || has_webdav {
-            let tab_chip =
-                |id: &'static str, label: String, selected: bool, target: SyncTab| -> AnyElement {
-                    // 下划线式页签：与文件列表同一区域，选中项用强调色标出。
-                    div()
-                        .id(id)
-                        .px(px(6.0))
-                        .pb(px(4.0))
-                        .mb(px(-1.0))
-                        .text_size(px(12.0))
-                        .cursor_pointer()
-                        .text_color(if selected {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .hover(|this| this.text_color(theme.foreground))
-                        .border_b(px(2.0))
-                        .border_color(if selected {
-                            theme.accent
-                        } else {
-                            theme.popover.opacity(0.0)
-                        })
-                        .child(SharedString::from(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_sync_tab(target, cx);
-                        }))
-                        .into_any_element()
-                };
-            let mut tabs = vec![tab_chip(
-                "workspace-tab-files",
-                i18n.t("workspace_tab_files", &[]),
-                active == SyncTab::Files,
-                SyncTab::Files,
-            )];
-            if has_git {
-                tabs.push(tab_chip(
-                    "workspace-sync-tab-git",
-                    "Git".to_string(),
-                    active == SyncTab::Git,
-                    SyncTab::Git,
-                ));
-            }
-            if has_webdav {
-                tabs.push(tab_chip(
-                    "workspace-sync-tab-webdav",
-                    "WebDAV".to_string(),
-                    active == SyncTab::WebDav,
-                    SyncTab::WebDav,
-                ));
-            }
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(2.0))
-                    .mb(px(6.0))
-                    .border_b(px(1.0))
-                    .border_color(theme.border)
-                    .children(tabs),
-            );
-        }
-        match active {
-            // 文件页签的内容在下方统一渲染（标签 + 文件树）。
-            SyncTab::Files => {}
-            SyncTab::Git => {
-                if let Some(git) = self.workspace.git.clone() {
-                    // Git 概览行：分支 + 当前文件状态 + 拉取 / 推送 / 同步。
-                    let status_label = match super::git_panel::status_kind(&git.status) {
-                        "clean" => i18n.t("git_status_clean", &[]),
-                        "untracked" => i18n.t("git_status_untracked", &[]),
-                        _ => i18n.t("git_status_modified", &[]),
-                    };
-                    let busy = self.workspace.git_busy;
-                    let op_button = |id: &'static str,
-                                     label: String,
-                                     op: WorkspaceGitOp|
-                     -> AnyElement {
-                        Button::new(id)
-                            .label(label)
-                            .secondary()
-                            .compact()
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.run_workspace_git(op, cx)),
-                            )
-                            .into_any_element()
-                    };
-                    let buttons = vec![
-                        op_button(
-                            "workspace-git-pull",
-                            i18n.t("workspace_git_pull", &[]),
-                            WorkspaceGitOp::Pull,
-                        ),
-                        op_button(
-                            "workspace-git-push",
-                            i18n.t("workspace_git_push", &[]),
-                            WorkspaceGitOp::Push,
-                        ),
-                        op_button(
-                            "workspace-git-sync",
-                            i18n.t("workspace_git_sync", &[]),
-                            WorkspaceGitOp::Sync,
-                        ),
-                    ];
-                    let mut git_row = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.muted_foreground)
-                                        .child(SharedString::from(format!(
-                                            "⎇ {} · {status_label}",
-                                            git.branch
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .id("workspace-git-open")
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.link)
-                                        .cursor_pointer()
-                                        .child(i18n.t("workspace_git_panel", &[]))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.open_git_panel(cx)),
-                                        ),
-                                ),
-                        )
-                        .child(div().flex().flex_wrap().gap(px(4.0)).children(buttons));
-                    if let Some((ok, message)) = self.workspace.git_message.clone() {
-                        git_row = git_row.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(if ok { theme.success } else { theme.danger })
-                                .truncate()
-                                .child(SharedString::from(message)),
-                        );
-                    }
-                    panel = panel.child(git_row);
-                }
-            }
-            SyncTab::WebDav => {
-                let sync_button = |id: &'static str, label: String, upload: bool| -> AnyElement {
-                    Button::new(id)
-                        .label(label)
-                        .secondary()
-                        .compact()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if upload {
-                                this.sync_upload(window, cx);
-                            } else {
-                                this.sync_download(window, cx);
-                            }
-                        }))
-                        .into_any_element()
-                };
-                panel = panel.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.t("workspace_webdav", &[])),
-                        )
-                        .child(sync_button(
-                            "workspace-webdav-upload",
-                            i18n.t("workspace_sync_upload", &[]),
-                            true,
-                        ))
-                        .child(sync_button(
-                            "workspace-webdav-download",
-                            i18n.t("workspace_sync_download", &[]),
-                            false,
-                        )),
-                );
-                // 远端目录浏览：按需加载，大目录只渲染前若干项。
-                let remote_entries = self.workspace.remote_entries.clone();
-                let remote_dir = self.workspace.remote_dir.clone();
-                let remote_busy = self.workspace.remote_busy;
-                let remote_error = self.workspace.remote_error.clone();
-                let is_browsable = |entry: &crate::webdav::RemoteEntry| {
-                    entry.is_dir || entry.name.to_lowercase().ends_with(".md")
-                };
-                let total = remote_entries
-                    .iter()
-                    .filter(|entry| is_browsable(entry))
-                    .count();
-                let truncated = total > WORKSPACE_REMOTE_MAX_ROWS;
-                let visible: Vec<crate::webdav::RemoteEntry> = remote_entries
-                    .into_iter()
-                    .filter(is_browsable)
-                    .take(WORKSPACE_REMOTE_MAX_ROWS)
-                    .collect();
-                let mut browser = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .pb(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.muted_foreground)
-                                    .child(SharedString::from(if remote_dir.is_empty() {
-                                        "/".to_string()
-                                    } else {
-                                        format!("/{remote_dir}")
-                                    })),
-                            )
-                            .when(!remote_dir.is_empty(), |this| {
-                                this.child(
-                                    Button::new("workspace-remote-up")
-                                        .label("..")
-                                        .secondary()
-                                        .compact()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace.remote_dir = this
-                                                .workspace
-                                                .remote_dir
-                                                .rsplit_once('/')
-                                                .map(|(parent, _)| parent.to_string())
-                                                .unwrap_or_default();
-                                            this.load_remote_listing(cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("workspace-remote-refresh")
-                                    .label(i18n.t("workspace_remote_refresh", &[]))
-                                    .secondary()
-                                    .compact()
-                                    .disabled(remote_busy)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.load_remote_listing(cx)),
-                                    ),
-                            ),
-                    );
-                if let Some(error) = remote_error {
-                    browser = browser.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.danger)
-                            .truncate()
-                            .child(SharedString::from(error)),
-                    );
-                }
-                if remote_busy {
-                    browser = browser.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.muted_foreground)
-                            .child(i18n.t("workspace_remote_loading", &[])),
-                    );
-                }
-                for entry in visible {
-                    let is_dir = entry.is_dir;
-                    let path = entry.path.clone();
-                    let label = if is_dir {
-                        format!("{}/", entry.name)
-                    } else {
-                        entry.name.clone()
-                    };
-                    browser = browser.child(
-                        div()
-                            .id(SharedString::from(format!("workspace-remote-{path}")))
-                            .pl(px(if is_dir { 4.0 } else { 14.0 }))
-                            .py(px(2.0))
-                            .pr(px(4.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|this| this.bg(theme.border))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(if is_dir {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(SharedString::from(label))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_dir {
-                                    this.workspace.remote_dir = path.clone();
-                                    this.load_remote_listing(cx);
-                                } else {
-                                    this.open_remote_document(path.clone(), cx);
-                                }
-                            })),
-                    );
-                }
-                if truncated {
-                    browser = browser.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.muted_foreground)
-                            .child(i18n.t("workspace_remote_truncated", &[])),
-                    );
-                }
-                panel = panel.child(browser);
-            }
-        }
         // 工具入口：版本历史与附件管理（从文件菜单移入工作区）。
         if self.file_path.is_some() {
             panel = panel.child(
@@ -2160,73 +1624,71 @@ impl Editor {
                     ),
             );
         }
-        if active == SyncTab::Files {
-            if !self.workspace.tags.is_empty() {
-                // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
-                let chips = self
-                    .workspace
-                    .tags
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (tag, count))| {
-                        let tag_text = tag.clone();
-                        div()
-                            .id(("workspace-tag", index))
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_size(px(11.0))
-                            .bg(theme.muted)
-                            .text_color(theme.foreground)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(theme.border))
-                            .child(SharedString::from(format!("#{tag} {count}")))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_workspace_search_for_tag(tag_text.clone(), window, cx)
-                            }))
-                            .into_any_element()
-                    })
-                    .collect::<Vec<_>>();
-                panel = panel.child(
+        if !self.workspace.tags.is_empty() {
+            // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
+            let chips = self
+                .workspace
+                .tags
+                .iter()
+                .enumerate()
+                .map(|(index, (tag, count))| {
+                    let tag_text = tag.clone();
                     div()
-                        .w_full()
+                        .id(("workspace-tag", index))
                         .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .pb(px(6.0))
-                        .children(chips),
-                );
-            }
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.0))
+                        .bg(theme.muted)
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.border))
+                        .child(SharedString::from(format!("#{tag} {count}")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_workspace_search_for_tag(tag_text.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
             panel = panel.child(
                 div()
-                    .id("workspace-file-list")
                     .w_full()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .children(row_elements),
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .pb(px(6.0))
+                    .children(chips),
             );
+        }
+        panel = panel.child(
+            div()
+                .id("workspace-file-list")
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .children(row_elements),
+        );
 
-            if self.workspace.file_tree_truncated {
-                // 数字走参数，避免常量调整后文案与实际截断值脱节。
-                let limit = WORKSPACE_SCAN_MAX_ENTRIES.to_string();
-                let hint = i18n.t("workspace_files_truncated", &[("limit", limit.as_str())]);
-                panel = panel.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .pt(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.muted_foreground)
-                        .child(SharedString::from(hint)),
-                );
-            }
+        if self.workspace.file_tree_truncated {
+            // 数字走参数，避免常量调整后文案与实际截断值脱节。
+            let limit = WORKSPACE_SCAN_MAX_ENTRIES.to_string();
+            let hint = i18n.t("workspace_files_truncated", &[("limit", limit.as_str())]);
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .pt(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(hint)),
+            );
         }
         panel.into_any_element()
     }
@@ -2974,60 +2436,6 @@ fn is_closing_fence(trimmed: &str, marker: char, len: usize) -> bool {
     count >= len && trimmed[count..].trim().is_empty()
 }
 
-/// 下载远端文档并建立本地镜像（含引用的图片），返回（正文, 本地镜像路径）。
-///
-/// 本地已有不同内容时放弃镜像，只返回内存副本（`None` 路径），避免覆盖用户文件。
-fn open_remote_file(
-    config: &crate::webdav::WebDavConfig,
-    remote_path: &str,
-    base: &Path,
-) -> anyhow::Result<(String, Option<PathBuf>)> {
-    let text = crate::webdav::download(config, remote_path)?
-        .ok_or_else(|| anyhow::anyhow!("remote file not found: {remote_path}"))?;
-    let Some(target) = safe_local_join(base, remote_path) else {
-        return Ok((text, None));
-    };
-    let existing = std::fs::read_to_string(&target).ok();
-    if existing.as_deref().is_some_and(|existing| existing != text) {
-        return Ok((text, None));
-    }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::atomic_file::write_text(&target, &text)?;
-
-    // 补齐文档引用的本地图片（只下载缺失项，失败不影响打开文档）。
-    let remote_dir = remote_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    if let Some(parent) = target.parent() {
-        for entry in super::attachments::collect_attachments(&text, Some(parent)) {
-            if entry.exists || !entry.path.starts_with(parent) {
-                continue;
-            }
-            let remote_image = crate::webdav::join_remote_path(remote_dir, &entry.source);
-            if let Ok(Some(bytes)) = crate::webdav::download_bytes(config, &remote_image) {
-                if let Some(image_dir) = entry.path.parent() {
-                    let _ = std::fs::create_dir_all(image_dir);
-                }
-                let _ = crate::atomic_file::write_bytes(&entry.path, &bytes);
-            }
-        }
-    }
-    Ok((text, Some(target)))
-}
-
-/// 把远端相对路径安全地拼到本地根目录下（拒绝 `..` 越界）。
-fn safe_local_join(base: &Path, remote: &str) -> Option<PathBuf> {
-    let mut path = base.to_path_buf();
-    for part in remote.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return None,
-            other => path.push(other),
-        }
-    }
-    (path != base).then_some(path)
-}
-
 /// 在目标文档中定位块引用片段：优先匹配标题文本，其次匹配首个包含该文本的行。
 ///
 /// 返回（1 基行号, 用于高亮的查询词）。
@@ -3066,8 +2474,8 @@ mod tests {
         WorkspaceTreeKind, WorkspaceTreeNode, build_outline_tree, clamp_side_panel_width_with_both,
         clamp_workspace_panel_resize_width, collect_workspace_tags, find_outline_line,
         flatten_file_tree, load_workspace_directory, locate_source_match, locate_wiki_fragment,
-        outline_tree_item, prune_outline_state, safe_local_join, scan_workspace_dir,
-        scan_workspace_dir_at, search_workspace, workspace_panel_width_for_viewport,
+        outline_tree_item, prune_outline_state, scan_workspace_dir, scan_workspace_dir_at,
+        search_workspace, workspace_panel_width_for_viewport,
     };
     use std::collections::HashSet;
     use std::fs;
@@ -3077,18 +2485,6 @@ mod tests {
 
     use super::super::Editor;
     use crate::components::InlineTextTree;
-
-    #[test]
-    fn safe_local_join_rejects_parent_escapes() {
-        let base = PathBuf::from("C:/docs");
-        assert_eq!(
-            safe_local_join(&base, "sub/a.md"),
-            Some(base.join("sub").join("a.md"))
-        );
-        assert_eq!(safe_local_join(&base, "./a.md"), Some(base.join("a.md")));
-        assert_eq!(safe_local_join(&base, "../a.md"), None);
-        assert_eq!(safe_local_join(&base, ""), None);
-    }
 
     #[test]
     fn wiki_fragment_locates_heading_then_any_line() {

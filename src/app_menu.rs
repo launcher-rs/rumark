@@ -14,8 +14,8 @@ use crate::components::{
     ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
     NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, PublishToBlog,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout,
-    ShowAttachments, ShowGitPanel, ShowVersionHistory, SyncDownload, SyncUpload, ToggleFocusMode,
-    ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
+    ShowAttachments, ShowVersionHistory, ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode,
+    ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -1051,12 +1051,6 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, _window, cx| editor.open_version_history(cx));
     } else if action.as_any().is::<ShowAttachments>() {
         with_active_editor(cx, |editor, window, cx| editor.open_attachments(window, cx));
-    } else if action.as_any().is::<ShowGitPanel>() {
-        with_active_editor(cx, |editor, _window, cx| editor.open_git_panel(cx));
-    } else if action.as_any().is::<SyncUpload>() {
-        with_active_editor(cx, |editor, window, cx| editor.sync_upload(window, cx));
-    } else if action.as_any().is::<SyncDownload>() {
-        with_active_editor(cx, |editor, window, cx| editor.sync_download(window, cx));
     } else if let Some(action) = action.as_any().downcast_ref::<SelectTheme>() {
         match apply_configured_theme(cx, &action.theme_id) {
             Ok(changed) => {
@@ -1913,15 +1907,6 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ShowAttachments, cx| {
         dispatch_menu_action(&ShowAttachments, cx);
-    });
-    cx.on_action(|_: &ShowGitPanel, cx| {
-        dispatch_menu_action(&ShowGitPanel, cx);
-    });
-    cx.on_action(|_: &SyncUpload, cx| {
-        dispatch_menu_action(&SyncUpload, cx);
-    });
-    cx.on_action(|_: &SyncDownload, cx| {
-        dispatch_menu_action(&SyncDownload, cx);
     });
     cx.on_action(|_: &CopyHtml, cx| {
         dispatch_menu_action(&CopyHtml, cx);
