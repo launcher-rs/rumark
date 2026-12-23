@@ -304,14 +304,6 @@ pub(crate) struct AppPreferences {
     pub(crate) image_upload_field: String,
     /// 图床 `Authorization` 头原文（可空）。
     pub(crate) image_upload_token: String,
-    /// 是否启用 AI 写作助手（默认关闭，关闭时不显示入口）。
-    pub(crate) ai_enabled: bool,
-    /// AI 写作助手的 chat completions 地址（空串表示未配置）。
-    pub(crate) ai_endpoint: String,
-    /// AI 服务的 API Key（可空）。
-    pub(crate) ai_api_key: String,
-    /// AI 模型名。
-    pub(crate) ai_model: String,
 }
 
 impl Default for AppPreferences {
@@ -341,10 +333,6 @@ impl Default for AppPreferences {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
-            ai_enabled: false,
-            ai_endpoint: String::new(),
-            ai_api_key: String::new(),
-            ai_model: String::new(),
         }
     }
 }
@@ -529,7 +517,6 @@ struct PreferencesFile {
     keybindings: BTreeMap<String, Vec<String>>,
     update: UpdatePreferencesFile,
     image_upload: ImageUploadPreferencesFile,
-    ai: AiPreferencesFile,
 }
 
 #[derive(Serialize)]
@@ -537,14 +524,6 @@ struct ImageUploadPreferencesFile {
     endpoint: String,
     field: String,
     token: String,
-}
-
-#[derive(Serialize)]
-struct AiPreferencesFile {
-    enabled: bool,
-    endpoint: String,
-    api_key: String,
-    model: String,
 }
 
 #[derive(Serialize, Default)]
@@ -687,12 +666,6 @@ impl From<&AppPreferences> for PreferencesFile {
                 endpoint: value.image_upload_endpoint.clone(),
                 field: value.image_upload_field.clone(),
                 token: value.image_upload_token.clone(),
-            },
-            ai: AiPreferencesFile {
-                enabled: value.ai_enabled,
-                endpoint: value.ai_endpoint.clone(),
-                api_key: value.ai_api_key.clone(),
-                model: value.ai_model.clone(),
             },
         }
     }
@@ -1051,22 +1024,6 @@ fn app_preferences_from_toml_value(
         }
     };
     let image_upload_token = image_upload_text("token");
-    let ai_text = |key: &str| {
-        value
-            .get("ai")
-            .and_then(|ai| ai.get(key))
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let ai_enabled = value
-        .get("ai")
-        .and_then(|ai| ai.get("enabled"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-    let ai_endpoint = ai_text("endpoint");
-    let ai_api_key = ai_text("api_key");
-    let ai_model = ai_text("model");
 
     AppPreferences {
         startup_open,
@@ -1088,13 +1045,9 @@ fn app_preferences_from_toml_value(
         pdf_header,
         pdf_footer,
         publish_dir,
-        ai_enabled,
         image_upload_endpoint,
         image_upload_field,
         image_upload_token,
-        ai_endpoint,
-        ai_api_key,
-        ai_model,
     }
 }
 
@@ -1273,7 +1226,6 @@ pub(crate) fn save_preferences_from_window(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
-    ai: &AiPreferences,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1290,7 +1242,6 @@ pub(crate) fn save_preferences_from_window(
         pdf,
         publish_dir,
         image_upload,
-        ai,
         &dirs,
     )
 }
@@ -1311,7 +1262,6 @@ fn save_preferences_from_window_with_dirs(
     pdf: &PdfPreferences,
     publish_dir: &str,
     image_upload: &ImageUploadPreferences,
-    ai: &AiPreferences,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1347,10 +1297,6 @@ fn save_preferences_from_window_with_dirs(
         }
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
-    preferences.ai_enabled = ai.enabled;
-    preferences.ai_endpoint = ai.endpoint.trim().to_string();
-    preferences.ai_api_key = ai.api_key.trim().to_string();
-    preferences.ai_model = ai.model.trim().to_string();
     save_app_preferences_with_dirs(&preferences, dirs)?;
     Ok(preferences)
 }
@@ -1379,19 +1325,9 @@ enum PreferencesNav {
     Layout,
     Image,
     Export,
-    Ai,
     Shortcuts,
     StatusBar,
     Update,
-}
-
-/// AI 写作助手的配置草稿（偏好窗口暂存与保存共用）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AiPreferences {
-    pub(crate) enabled: bool,
-    pub(crate) endpoint: String,
-    pub(crate) api_key: String,
-    pub(crate) model: String,
 }
 
 /// 独立的偏好设置窗口视图。
@@ -1458,12 +1394,6 @@ pub(crate) struct PreferencesWindow {
     upload_endpoint_input: Entity<InputState>,
     upload_field_input: Entity<InputState>,
     upload_token_input: Entity<InputState>,
-    /// AI 助手配置草稿与保存基线。
-    ai: AiPreferences,
-    saved_ai: AiPreferences,
-    ai_endpoint_input: Entity<InputState>,
-    ai_api_key_input: Entity<InputState>,
-    ai_model_input: Entity<InputState>,
     /// 博客发布目录草稿与保存基线。
     publish_dir: String,
     saved_publish_dir: String,
@@ -1629,36 +1559,6 @@ impl PreferencesWindow {
             },
         )
         .detach();
-        let ai = AiPreferences {
-            enabled: preferences.ai_enabled,
-            endpoint: preferences.ai_endpoint.clone(),
-            api_key: preferences.ai_api_key.clone(),
-            model: preferences.ai_model.clone(),
-        };
-        let ai_endpoint_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(ai.endpoint.as_str()));
-        let ai_api_key_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(ai.api_key.as_str()));
-        let ai_model_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(ai.model.as_str()));
-        cx.subscribe(
-            &ai_endpoint_input,
-            |this, input, _event: &InputEvent, cx| {
-                this.ai.endpoint = input.read(cx).value().to_string();
-                cx.notify();
-            },
-        )
-        .detach();
-        cx.subscribe(&ai_api_key_input, |this, input, _event: &InputEvent, cx| {
-            this.ai.api_key = input.read(cx).value().to_string();
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe(&ai_model_input, |this, input, _event: &InputEvent, cx| {
-            this.ai.model = input.read(cx).value().to_string();
-            cx.notify();
-        })
-        .detach();
         let layout = EditorLayoutPreferences {
             content_width_scale: preferences.content_width_scale,
             line_height: preferences.line_height,
@@ -1768,11 +1668,6 @@ impl PreferencesWindow {
             upload_endpoint_input,
             upload_field_input,
             upload_token_input,
-            saved_ai: ai.clone(),
-            ai,
-            ai_endpoint_input,
-            ai_api_key_input,
-            ai_model_input,
         }
     }
 
@@ -1798,7 +1693,6 @@ impl PreferencesWindow {
             || self.pdf != self.saved_pdf
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
             || self.image_upload != self.saved_image_upload
-            || self.ai != self.saved_ai
     }
 
     /// 滑块拖动时实时预览排版：写入进程级偏好并刷新所有窗口。
@@ -1849,67 +1743,6 @@ impl PreferencesWindow {
         self.nav = PreferencesNav::Export;
         self.stop_all_hotkey_recordings(cx);
         cx.notify();
-    }
-
-    /// 切换到 AI 助手配置页。
-    fn set_nav_ai(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.nav = PreferencesNav::Ai;
-        self.stop_all_hotkey_recordings(cx);
-        cx.notify();
-    }
-
-    /// 渲染 AI 写作助手配置页（开关 + OpenAI 兼容接口）。
-    fn render_ai_page(
-        &self,
-        theme: &Theme,
-        i18n: &crate::i18n::I18nSnapshot,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let entity = cx.entity();
-        let enabled = self.ai.enabled;
-        let toggle = Switch::new(ElementId::Name("preferences-toggle-ai".into()))
-            .checked(enabled)
-            .color(theme.button_primary)
-            .on_change(move |value: bool, _, cx| {
-                entity.update(cx, |this, cx| {
-                    this.ai.enabled = value;
-                    cx.notify();
-                });
-            });
-        Self::settings_page(
-            "preferences-page-ai",
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(Self::setting_row(
-                    &i18n.t("pref_ai_enabled", &[]),
-                    toggle,
-                    theme,
-                ))
-                .child(Self::setting_row(
-                    &i18n.t("pref_ai_endpoint", &[]),
-                    Input::new(&self.ai_endpoint_input),
-                    theme,
-                ))
-                .child(Self::setting_row(
-                    &i18n.t("pref_ai_api_key", &[]),
-                    Input::new(&self.ai_api_key_input),
-                    theme,
-                ))
-                .child(Self::setting_row(
-                    &i18n.t("pref_ai_model", &[]),
-                    Input::new(&self.ai_model_input),
-                    theme,
-                ))
-                .child(
-                    div()
-                        .text_size(px(ThemeTypography::DEFAULT.dialog_body_size))
-                        .text_color(theme.muted_foreground)
-                        .child(i18n.t("pref_ai_hint", &[])),
-                ),
-        )
     }
 
     /// 切换到快捷键偏好页。
@@ -2056,7 +1889,6 @@ impl PreferencesWindow {
             &self.pdf,
             &self.publish_dir,
             &self.image_upload,
-            &self.ai,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -2148,7 +1980,6 @@ impl PreferencesWindow {
         self.saved_pdf = self.pdf.clone();
         self.saved_publish_dir = self.publish_dir.clone();
         self.saved_image_upload = self.image_upload.clone();
-        self.saved_ai = self.ai.clone();
         cx.notify();
     }
 
@@ -3346,14 +3177,6 @@ impl Render for PreferencesWindow {
                         cx,
                     ))
                     .child(self.nav_button(
-                        "preferences-nav-ai",
-                        i18n.t("pref_nav_ai", &[]),
-                        self.nav == PreferencesNav::Ai,
-                        &theme,
-                        Self::set_nav_ai,
-                        cx,
-                    ))
-                    .child(self.nav_button(
                         "preferences-nav-shortcuts",
                         i18n.t("pref_nav_shortcuts", &[]),
                         self.nav == PreferencesNav::Shortcuts,
@@ -3403,9 +3226,6 @@ impl Render for PreferencesWindow {
                         PreferencesNav::Export => self
                             .render_export_page(&theme, &i18n, cx)
                             .into_any_element(),
-                        PreferencesNav::Ai => {
-                            self.render_ai_page(&theme, &i18n, cx).into_any_element()
-                        }
                         PreferencesNav::Shortcuts => self
                             .render_shortcuts_page(&theme, &i18n, cx)
                             .into_any_element(),
@@ -3494,10 +3314,10 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 #[cfg(test)]
 mod tests {
     use super::{
-        AiPreferences, AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode,
-        ImagePasteBehavior, ImageUploadPreferences, PREFERENCES_CACHE_HITS, PdfPreferences,
-        PendingConfigRecovery, PreferencesRecovery, StartupOpenPreference, StatusBarButton,
-        StatusBarPreferences, content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
+        AppPreferences, ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
+        ImageUploadPreferences, PREFERENCES_CACHE_HITS, PdfPreferences, PendingConfigRecovery,
+        PreferencesRecovery, StartupOpenPreference, StatusBarButton, StatusBarPreferences,
+        content_checksum, hotkey_keys_from_values, hotkey_values_from_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
@@ -3813,7 +3633,6 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
-            &AiPreferences::default(),
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -3898,10 +3717,6 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
-            ai_enabled: false,
-            ai_endpoint: String::new(),
-            ai_api_key: String::new(),
-            ai_model: String::new(),
         };
 
         save_app_preferences_with_dirs(&preferences, &dirs)
@@ -4051,10 +3866,6 @@ mod tests {
             image_upload_endpoint: String::new(),
             image_upload_field: "file".to_string(),
             image_upload_token: String::new(),
-            ai_enabled: false,
-            ai_endpoint: String::new(),
-            ai_api_key: String::new(),
-            ai_model: String::new(),
         };
         save_app_preferences_with_dirs(&preferences, &dirs)
             .expect("preferences should save to config.toml");
@@ -4082,22 +3893,10 @@ mod tests {
             },
             "",
             &ImageUploadPreferences::default(),
-            &AiPreferences {
-                enabled: true,
-                endpoint: "https://api.example.com/v1/chat/completions".into(),
-                api_key: " secret-key ".into(),
-                model: "demo-model".into(),
-            },
             &dirs,
         )
         .expect("window preferences should save");
-        assert!(saved.ai_enabled);
-        assert_eq!(
-            saved.ai_endpoint,
-            "https://api.example.com/v1/chat/completions"
-        );
-        assert_eq!(saved.ai_api_key, "secret-key");
-        assert_eq!(saved.ai_model, "demo-model");
+
         assert_eq!(saved.default_language_id, "zh-CN");
         assert_eq!(saved.content_width_scale, 1.25);
         assert_eq!(saved.line_height, 2.0);
@@ -4163,7 +3962,6 @@ mod tests {
             &PdfPreferences::default(),
             "",
             &ImageUploadPreferences::default(),
-            &AiPreferences::default(),
             &dirs,
         )
         .expect("window preferences should save");

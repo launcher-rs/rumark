@@ -99,7 +99,6 @@ actions!(
         ExportEpub,
         ExportDocx,
         PublishToBlog,
-        ShowAiAssist,
         ShowAttachments,
         ShowGitPanel,
         ShowVersionHistory,

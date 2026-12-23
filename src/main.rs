@@ -30,8 +30,6 @@ use rgpui::*;
 mod web_editor;
 
 #[cfg(not(target_family = "wasm"))]
-mod ai_assist;
-#[cfg(not(target_family = "wasm"))]
 mod app_identity;
 #[cfg(not(target_family = "wasm"))]
 mod app_menu;
@@ -39,6 +37,9 @@ mod app_menu;
 mod atomic_file;
 /// 成对符号自动补全：桌面与 Web 共用配对规则。
 mod auto_pair;
+/// 外部自动化（控制通道 + 命令注册），仅 `automation` feature 启用时编译。
+#[cfg(all(not(target_family = "wasm"), feature = "automation"))]
+mod automation;
 #[cfg(not(target_family = "wasm"))]
 mod components;
 #[cfg(not(target_family = "wasm"))]
@@ -186,8 +187,12 @@ enum CliInvocation {
     UnknownOption(String),
     /// 参数组合无效：提示后以失败码退出。
     Error(String),
-    /// 正常启动：待打开的文件与是否后台运行。
-    Launch { paths: Vec<PathBuf>, detach: bool },
+    /// 正常启动：待打开的文件、是否后台运行与是否开启控制通道。
+    Launch {
+        paths: Vec<PathBuf>,
+        detach: bool,
+        control_channel: bool,
+    },
     /// 无界面导出：渲染后写盘退出。
     Export(ExportRequest),
 }
@@ -196,6 +201,7 @@ enum CliInvocation {
 #[cfg(not(target_family = "wasm"))]
 fn parse_cli_args(args: &[String]) -> CliInvocation {
     let mut detach = false;
+    let mut control_channel = false;
     let mut input_paths = Vec::new();
     let mut export: Option<CliExportFormat> = None;
     let mut output: Option<PathBuf> = None;
@@ -219,6 +225,7 @@ OPTIONS:
     -v, --version        Print version information
     -h, --help           Print this help message
     -d, --detach         Launch in background (non-blocking)
+        --control-channel    Expose a local control channel (needs automation feature)
     -e, --export FORMAT  Render INPUT to FORMAT and exit (no window)
     -o, --output PATH    Output path for --export (default: INPUT with new extension)
 
@@ -231,6 +238,9 @@ FILES:
             }
             "--detach" | "-d" => {
                 detach = true;
+            }
+            "--control-channel" => {
+                control_channel = true;
             }
             "--export" | "-e" => {
                 let Some(value) = iter.next() else {
@@ -277,6 +287,7 @@ FILES:
     CliInvocation::Launch {
         paths: input_paths,
         detach,
+        control_channel,
     }
 }
 
@@ -379,7 +390,7 @@ fn main() {
     #[cfg(not(target_family = "wasm"))]
     init_logging();
 
-    let (input_paths, detach) = {
+    let (input_paths, detach, control_channel) = {
         let args: Vec<String> = std::env::args().collect();
         match parse_cli_args(&args) {
             CliInvocation::Print(text) => {
@@ -397,12 +408,18 @@ fn main() {
             CliInvocation::Export(request) => {
                 std::process::exit(run_cli_export(&request));
             }
-            CliInvocation::Launch { paths, detach } => (paths, detach),
+            CliInvocation::Launch {
+                paths,
+                detach,
+                control_channel,
+            } => (paths, detach, control_channel),
         }
     };
 
     #[cfg(not(target_os = "macos"))]
     let _ = detach;
+    #[cfg(not(feature = "automation"))]
+    let _ = control_channel;
 
     // macOS 下按需脱离终端后台运行
     // 待办：其他平台可能也需要适配
@@ -465,6 +482,11 @@ fn main() {
         // 工作区文件树的键盘导航（上/下/左/右）绑定。
         rgpui::tree::init(cx);
         init_app_menu(cx);
+        // 外部自动化：仅显式 `--control-channel` 且编译了 automation feature 时监听。
+        #[cfg(feature = "automation")]
+        if control_channel {
+            automation::start_control_channel(cx);
+        }
         // 启动会话标记：若上次未正常退出则保留草稿，供恢复提示使用。
         #[cfg(feature = "gui")]
         if let Ok(dirs) = config::RumarkConfigDirs::from_system()
@@ -569,7 +591,7 @@ mod tests {
     /// 取启动分支的文件与后台标记（测试辅助）。
     fn launch(items: &[&str]) -> (Vec<PathBuf>, bool) {
         match parse_cli_args(&args(items)) {
-            CliInvocation::Launch { paths, detach } => (paths, detach),
+            CliInvocation::Launch { paths, detach, .. } => (paths, detach),
             other => panic!("expected a launch invocation, got {other:?}"),
         }
     }

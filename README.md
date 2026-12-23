@@ -143,18 +143,19 @@ rumark --export pdf notes.md            # 生成 notes.pdf
 rumark -e docx notes.md -o out.docx     # 指定输出路径
 ```
 
-## AI 写作助手（可选）
+## 外部控制（可选）
 
-AI 功能默认关闭，未配置时不会发送任何内容。需要时在应用配置目录的 `config.toml` 里填写 OpenAI 兼容的 chat completions 配置：
+编译 `automation` feature 后，启动时加 `--control-channel` 会开启本机控制通道（TCP JSON-RPC，带密钥校验）：
 
-```toml
-[ai]
-endpoint = "https://api.openai.com/v1/chat/completions"
-api_key = "sk-..."
-model = "gpt-4o-mini"
+```sh
+cargo run -p rumark --features automation -- --control-channel
 ```
 
-也可以直接在「偏好设置 → AI」页填写接口地址、API Key 与模型名（保存后写入 `[ai]` 段）。配置后从「文件 → AI 写作助手」打开：窗口带上当前块选中的文字（无选区时为整块），输入指令（如「润色为更简洁的书面语」）后点「生成」，结果可一键替换回原文。接口也可以指向本地兼容服务（如 Ollama 的 `/v1/chat/completions`），此时 `api_key` 可留空。
+监听地址与密钥会写入应用配置目录的 `control-channel.json`，外部脚本或 AI 客户端可据此连接，并调用已注册的命令（如 `rumark::SaveDocument`、`rumark::ShowGitPanel`）。默认构建不包含该功能。
+
+## 为什么没有内置 AI 助手
+
+Markdown 就是纯文本，外部 AI 工具（WorkBuddy、Codex、OpenCode 等）可以直接读写文件，不需要编辑器内再嵌一层 AI 助手。Rumark 因此不内置 AI 功能，保持轻量；需要 AI 时用它擅长的外部工具配合即可。
 
 ## 校验
 

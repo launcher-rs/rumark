@@ -11,7 +11,6 @@
 
 use rgpui::*;
 
-mod ai_assist;
 mod android_paths;
 mod app_identity;
 mod app_menu;
