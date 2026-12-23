@@ -8,6 +8,8 @@ mod find;
 mod markdown;
 
 use std::cell::RefCell;
+#[cfg(feature = "export-epub")]
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
@@ -1865,9 +1867,13 @@ impl WebApp {
     }
 
     /// 把当前文档导出为 EPUB 电子书并下载（Web 端图片保留原地址）。
+    ///
+    /// Mermaid 是异步渲染的：先重建预览，等渲染结束后从 DOM 收集 SVG，
+    /// 再交给 EPUB 渲染器内嵌（否则图会退化成源码）。
     #[cfg(feature = "export-epub")]
     fn export_epub_file(&mut self) {
         self.commit_tab();
+        self.render_preview();
         let markdown = self.current_markdown();
         let title = self
             .tabs
@@ -1879,18 +1885,30 @@ impl WebApp {
                     .to_string()
             })
             .unwrap_or_else(|| "untitled".to_string());
-        let options = crate::export::ExportOptions {
-            title: title.clone(),
-            include_toc: false,
-            base_dir: None,
-        };
-        match crate::export::epub::render_epub_bytes(&markdown, &options) {
-            Ok(bytes) => {
-                web_download_bytes(&format!("{title}.epub"), &bytes, "application/epub+zip");
-                self.set_status("web_status_exported_epub");
-            }
-            Err(_) => self.set_status("web_status_import_failed"),
-        }
+        let preview = self.preview.clone();
+        let root = self.root.clone();
+        spawn_after_mermaid_settles(root, 8000, move || {
+            let mermaid = collect_preview_mermaid_svgs(&preview);
+            let options = crate::export::ExportOptions {
+                title: title.clone(),
+                include_toc: false,
+                base_dir: None,
+            };
+            let result =
+                crate::export::epub::render_epub_bytes_with_mermaid(&markdown, &options, &mermaid);
+            let status = match result {
+                Ok(bytes) => {
+                    web_download_bytes(&format!("{title}.epub"), &bytes, "application/epub+zip");
+                    "web_status_exported_epub"
+                }
+                Err(_) => "web_status_import_failed",
+            };
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    app.borrow_mut().set_status(status);
+                }
+            });
+        });
     }
 
     /// 未启用 EPUB feature 的构建：提示不支持。
@@ -5308,6 +5326,42 @@ fn web_download_bytes(name: &str, bytes: &[u8], mime: &str) {
 
 #[cfg(all(not(target_family = "wasm"), feature = "export-epub"))]
 fn web_download_bytes(_name: &str, _bytes: &[u8], _mime: &str) {}
+
+/// 从预览 DOM 收集已渲染的 Mermaid SVG（源码去首尾空白 → SVG 文本）。
+#[cfg(feature = "export-epub")]
+fn collect_preview_mermaid_svgs(preview: &HtmlElement) -> HashMap<String, String> {
+    let mut svgs = HashMap::new();
+    let Ok(blocks) = preview.query_selector_all(".md-mermaid-block") else {
+        return svgs;
+    };
+    for index in 0..blocks.length() {
+        let Some(block) = blocks
+            .get(index)
+            .and_then(|node| node.dyn_into::<Element>().ok())
+        else {
+            continue;
+        };
+        let source = block
+            .query_selector(".md-mermaid-source")
+            .ok()
+            .flatten()
+            .and_then(|code| code.text_content())
+            .unwrap_or_default();
+        let key = source.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(svg) = block
+            .query_selector(".md-mermaid-preview svg")
+            .ok()
+            .flatten()
+            .map(|svg| svg.outer_html())
+        {
+            svgs.insert(key, svg);
+        }
+    }
+    svgs
+}
 
 /// 把预览里的 Mermaid SVG 规整为按容器宽度缩放（打印 / 导出前调用）。
 ///

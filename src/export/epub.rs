@@ -15,9 +15,72 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::{Block, ExportOptions, Inline, ListItem, inline_text, parse_blocks};
 
+/// 已渲染的 Mermaid SVG（源码去首尾空白 → SVG 文本）。
+///
+/// 浏览器里 Mermaid 是异步渲染的，Web 端从预览 DOM 收集后传入；
+/// 桌面端由 [`render_epub_bytes`] 同步渲染。
+pub(crate) type MermaidSvgs = HashMap<String, String>;
+
 /// 生成的 EPUB 字节（ZIP 容器，阅读器可直接打开）。
 pub(crate) fn render_epub_bytes(markdown: &str, options: &ExportOptions) -> Result<Vec<u8>> {
     let blocks = parse_blocks(markdown);
+    let mermaid = desktop_mermaid_svgs(&blocks);
+    render_epub_from_blocks(blocks, markdown, options, &mermaid)
+}
+
+/// 用调用方提供的 Mermaid SVG 生成 EPUB（Web 端从预览 DOM 收集）。
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) fn render_epub_bytes_with_mermaid(
+    markdown: &str,
+    options: &ExportOptions,
+    mermaid: &MermaidSvgs,
+) -> Result<Vec<u8>> {
+    render_epub_from_blocks(parse_blocks(markdown), markdown, options, mermaid)
+}
+
+/// 桌面端：递归收集 Mermaid 源码并同步渲染为 SVG（失败保持源码回退）。
+#[cfg(not(target_family = "wasm"))]
+fn desktop_mermaid_svgs(blocks: &[Block]) -> MermaidSvgs {
+    fn walk(blocks: &[Block], out: &mut MermaidSvgs) {
+        for block in blocks {
+            match block {
+                Block::Mermaid(source) => {
+                    let key = source.trim();
+                    if key.is_empty() || out.contains_key(key) {
+                        continue;
+                    }
+                    if let Some(svg) = crate::export::mermaid::render_svg(key) {
+                        out.insert(key.to_string(), svg);
+                    }
+                }
+                Block::Quote(inner) => walk(inner, out),
+                Block::List { items, .. } => {
+                    for item in items {
+                        walk(&item.blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = MermaidSvgs::new();
+    walk(blocks, &mut out);
+    out
+}
+
+/// Web 端没有同步渲染器：SVG 由调用方提供。
+#[cfg(target_family = "wasm")]
+fn desktop_mermaid_svgs(_blocks: &[Block]) -> MermaidSvgs {
+    MermaidSvgs::new()
+}
+
+fn render_epub_from_blocks(
+    blocks: Vec<Block>,
+    markdown: &str,
+    options: &ExportOptions,
+    mermaid: &MermaidSvgs,
+) -> Result<Vec<u8>> {
     let chapters = split_chapters(blocks);
     let language = if markdown.chars().any(crate::text_stats::is_cjk_char) {
         "zh-CN"
@@ -36,6 +99,7 @@ pub(crate) fn render_epub_bytes(markdown: &str, options: &ExportOptions) -> Resu
             chapter_href: href.clone(),
             next_anchor: 0,
             base_dir: options.base_dir.as_deref(),
+            mermaid,
         };
         let mut body = String::new();
         renderer.render_blocks(&chapter.blocks, &mut body);
@@ -215,6 +279,8 @@ struct Renderer<'a> {
     next_anchor: usize,
     /// 图片相对路径的基准目录（文档所在目录）。
     base_dir: Option<&'a Path>,
+    /// 已渲染的 Mermaid SVG（源码 → SVG）。
+    mermaid: &'a MermaidSvgs,
 }
 
 impl Renderer<'_> {
@@ -255,10 +321,16 @@ impl Renderer<'_> {
                 out.push_str("</code></pre>\n");
             }
             Block::Mermaid(code) => {
-                // EPUB 客户端对 SVG 支持不一：与 PDF 失败回退一致，保留等宽源码。
-                out.push_str("<pre><code class=\"language-mermaid\">");
-                out.push_str(&escape_xml(code));
-                out.push_str("</code></pre>\n");
+                // 有已渲染的 SVG 就内嵌（EPUB3 的 XHTML 支持内联 SVG），否则保留等宽源码。
+                if let Some(svg) = self.mermaid.get(code.trim()) {
+                    out.push_str("<div class=\"mermaid\">");
+                    out.push_str(svg);
+                    out.push_str("</div>\n");
+                } else {
+                    out.push_str("<pre><code class=\"language-mermaid\">");
+                    out.push_str(&escape_xml(code));
+                    out.push_str("</code></pre>\n");
+                }
             }
             Block::Math(code) => {
                 out.push_str("<pre class=\"math\"><code>");
@@ -692,6 +764,19 @@ mod tests {
         let second = read_entry(&bytes, "OEBPS/text/chapter-2.xhtml").expect("第二章存在");
         assert!(second.contains("<table>"));
         assert!(second.contains("<th>A</th>"));
+    }
+
+    #[test]
+    fn mermaid_svg_is_inlined_when_provided() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>";
+        let mut mermaid = MermaidSvgs::new();
+        mermaid.insert("flowchart TD\n  A --> B".to_string(), svg.to_string());
+        let markdown = "```mermaid\nflowchart TD\n  A --> B\n```\n";
+        let bytes = render_epub_bytes_with_mermaid(markdown, &sample_options(), &mermaid)
+            .expect("导出成功");
+        let chapter = read_entry(&bytes, "OEBPS/text/chapter-1.xhtml").expect("章节存在");
+        assert!(chapter.contains(svg), "chapter: {chapter}");
+        assert!(!chapter.contains("language-mermaid"), "chapter: {chapter}");
     }
 
     #[test]
