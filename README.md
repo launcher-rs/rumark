@@ -18,7 +18,7 @@
 cargo run -p rumark -- [FILES...]
 ```
 
-- 不带参数打开空文档；传入多个文件时各开一个窗口。
+- 不带参数打开空文档；传入多个文件时首个文件打开窗口，其余文件在同一窗口以标签页打开。
 - 常用参数：`--help/-h`、`--version/-v`。
 - 渲染回归验证：用 `docs/render-sample.md` 打开（覆盖 CommonMark + GFM 扩展、嵌套与边界用例）。
 

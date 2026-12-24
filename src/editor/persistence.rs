@@ -328,7 +328,7 @@ impl Editor {
                     self.pending_window_edited = true;
                     self.schedule_draft_save(cx);
                 }
-                window.set_window_edited(false);
+                self.sync_window_edited_flag(window, false, cx);
                 if new_document_after_save {
                     if changed_during_write {
                         // 写盘期间的修改还没落盘：排期再存一次，完成后再新建。
@@ -344,8 +344,7 @@ impl Editor {
                         // 写盘期间的修改还没落盘：排期再存一次，完成后再关闭。
                         self.pending_save = true;
                     } else {
-                        window.remove_window();
-                        crate::app_menu::resume_pending_application_quit(cx);
+                        self.close_after_confirmation(window, cx);
                     }
                 }
             }
@@ -374,15 +373,14 @@ impl Editor {
         if self.is_saving() || self.save_prompt_pending {
             return;
         }
-        let Some(window_handle) = window.window_handle().downcast::<Self>() else {
-            return;
-        };
+        // 不能用窗口句柄 downcast 到 Editor：多标签窗口根视图是 EditorTabs，子编辑器由弱引用找回。
+        let window_handle = window.window_handle();
         let markdown = self.serialized_document_text(cx);
         let executor = cx.background_executor().clone();
         self.begin_busy(BusyOperation::Saving, cx);
         let save_path = path.clone();
         let written = markdown.clone();
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |weak_self, cx| {
             let write_text = markdown.clone();
             let write_path = save_path.clone();
             let result = executor
@@ -391,8 +389,10 @@ impl Editor {
                         .map_err(anyhow::Error::from)
                 })
                 .await;
-            let _ = window_handle.update(cx, move |this, window, cx| {
-                this.finish_background_save(window, save_path, None, written, result, cx);
+            let _ = window_handle.update(cx, move |_root, window, app| {
+                let _ = weak_self.update(app, move |this, cx| {
+                    this.finish_background_save(window, save_path, None, written, result, cx);
+                });
             });
         })
         .detach();
@@ -561,38 +561,34 @@ impl Editor {
             };
 
             let written = markdown.clone();
-            let _ = weak_editor.update(cx, move |this, cx| {
-                this.save_prompt_pending = false;
-                this.end_busy(BusyOperation::Saving, cx);
-                let new_document_after_save = this.pending_new_document_after_save;
-                this.apply_successful_save(saved.path, saved.uri, cx);
-                // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
-                let changed_during_write = this.serialized_document_text(cx) != written;
-                if changed_during_write {
-                    this.document_dirty = true;
-                    this.pending_window_edited = true;
-                    this.schedule_draft_save(cx);
-                }
-                if new_document_after_save {
+            let _ = window_handle.update(cx, move |_root, window, app| {
+                let _ = weak_editor.update(app, move |this, cx| {
+                    this.save_prompt_pending = false;
+                    this.end_busy(BusyOperation::Saving, cx);
+                    let new_document_after_save = this.pending_new_document_after_save;
+                    this.apply_successful_save(saved.path, saved.uri, cx);
+                    // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
+                    let changed_during_write = this.serialized_document_text(cx) != written;
                     if changed_during_write {
-                        // 写盘期间的修改还没落盘：排期再存一次，完成后再新建。
-                        this.pending_save = true;
-                    } else {
-                        this.reset_to_blank_new_document(cx);
+                        this.document_dirty = true;
+                        this.pending_window_edited = true;
+                        this.schedule_draft_save(cx);
                     }
-                }
-                cx.notify();
-            });
-            let _ = cx.update_window(
-                window_handle,
-                move |_view: AnyView, window: &mut Window, cx: &mut App| {
-                    window.set_window_edited(false);
+                    if new_document_after_save {
+                        if changed_during_write {
+                            // 写盘期间的修改还没落盘：排期再存一次，完成后再新建。
+                            this.pending_save = true;
+                        } else {
+                            this.reset_to_blank_new_document(cx);
+                        }
+                    }
+                    this.sync_window_edited_flag(window, false, cx);
                     if should_close_after_save {
-                        window.remove_window();
-                        crate::app_menu::resume_pending_application_quit_app(cx);
+                        this.close_after_confirmation(window, cx);
                     }
-                },
-            );
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }
@@ -903,22 +899,24 @@ impl Editor {
             multiple: false,
             prompt: Some(prompt_title.into()),
         });
-        let Some(window_handle) = window.window_handle().downcast::<Self>() else {
-            return;
-        };
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let dir = PathBuf::from(path);
-            let _ = crate::config::set_publish_dir(&dir.to_string_lossy());
-            let _ = window_handle.update(cx, |editor, window, cx| {
-                editor.finish_publish(markdown, title, dir, window, cx);
-            });
-        })
+        let window_handle = window.window_handle();
+        cx.spawn(
+            async move |weak_self: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let Ok(Ok(Some(paths))) = prompt.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let dir = PathBuf::from(path);
+                let _ = crate::config::set_publish_dir(&dir.to_string_lossy());
+                let _ = window_handle.update(cx, move |_root, window, app| {
+                    let _ = weak_self.update(app, move |editor, cx| {
+                        editor.finish_publish(markdown, title, dir, window, cx);
+                    });
+                });
+            },
+        )
         .detach();
     }
 

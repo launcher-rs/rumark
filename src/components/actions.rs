@@ -65,6 +65,8 @@ actions!(
         AddThemeConfig,
         QuitApplication,
         CloseWindow,
+        SelectNextTab,
+        SelectPreviousTab,
         ShowAbout,
         CheckForUpdates,
         InstallCliTool,
@@ -1190,6 +1192,23 @@ pub(crate) fn resolved_keybindings(config: &BTreeMap<String, Vec<String>>) -> Ve
             keys.iter()
                 .map(|key| key_binding_for(definition.command, key, definition.context)),
         );
+    }
+    // 标签页切换与新建标签快捷键：桌面专属，不占 ShortcutCommand 设置项，避免与
+    // ctrl-w（工作区）和 ctrl-tab（切换视图）冲突。macOS 额外支持 cmd-t 与 cmd-shift-[/]。
+    #[cfg(not(target_os = "android"))]
+    {
+        bindings.push(KeyBinding::new("ctrl-pagedown", SelectNextTab, None));
+        bindings.push(KeyBinding::new("ctrl-pageup", SelectPreviousTab, None));
+    }
+    #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+    {
+        bindings.push(KeyBinding::new("ctrl-t", NewDocument, None));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-t", NewDocument, None));
+        bindings.push(KeyBinding::new("cmd-shift-]", SelectNextTab, None));
+        bindings.push(KeyBinding::new("cmd-shift-[", SelectPreviousTab, None));
     }
     bindings
 }

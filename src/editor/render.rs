@@ -1418,6 +1418,12 @@ impl Editor {
 impl Render for Editor {
     /// 渲染编辑器窗口（含菜单栏、文档列、对话框与延迟同步）。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 多标签窗口的关闭守卫由 EditorTabs 统一安装，覆盖所有标签的脏检查。
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_none() {
+            self.install_close_guard(cx, window);
+        }
+        #[cfg(target_os = "android")]
         self.install_close_guard(cx, window);
         // 工作区搜索命中打开的文档：载入完成后定位到匹配（大文档要等分批载入结束）。
         self.apply_pending_reveal(cx);
@@ -1928,6 +1934,19 @@ impl Render for Editor {
             base.child(titlebar.child(titlebar_content))
         } else {
             // 专注模式下不绘制标题栏；用右上角「退出专注模式」按钮、Ctrl+Shift+F 或 Esc 退出。
+            base
+        };
+        // 多标签窗口在标题栏下方插入标签条；专注模式下连同标题栏一起隐藏。
+        #[cfg(not(target_os = "android"))]
+        let base = if !self.focus_mode {
+            if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
+                base.child(super::tabs::render_tab_strip(
+                    &host, self, &theme, &i18n, cx,
+                ))
+            } else {
+                base
+            }
+        } else {
             base
         };
         let workspace_width =

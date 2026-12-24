@@ -1,0 +1,1179 @@
+//! 桌面端多标签页容器与标签栏。
+//!
+//! 窗口根视图是 [`EditorTabs`]，每个标签持有一个独立的子 `Entity<Editor>`，
+//! 只把当前激活的子编辑器挂进渲染树（工作区侧栏、大纲、查找栏、状态栏与标题栏
+//! 菜单因此都沿用各自文档的状态）。非激活标签的块树、撤销栈、滚动偏移与
+//! 草稿任务都保留在实体字段里，切回时原样恢复。
+//!
+//! Android 单窗口语义特殊，仍直接使用单个 `Editor` 作为窗口根视图，不走本模块。
+
+use std::path::{Path, PathBuf};
+
+use rgpui::prelude::FluentBuilder as _;
+use rgpui::*;
+
+use super::{Editor, PendingReveal};
+use crate::i18n::I18nSnapshot;
+use crate::theme::ThemeDimensions;
+
+/// 标签栏高度（像素）。
+const TAB_BAR_HEIGHT: f32 = 34.0;
+
+/// 子标签发给宿主 [`EditorTabs`] 的事件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorTabEvent {
+    /// 用户已完成未保存确认（放弃修改或保存成功），宿主直接移除该标签，不再二次询问。
+    CloseTabConfirmed,
+}
+
+impl EventEmitter<EditorTabEvent> for Editor {}
+
+/// 桌面端一个编辑器窗口的多标签根视图。
+pub(crate) struct EditorTabs {
+    tabs: Vec<Entity<Editor>>,
+    /// 与 `tabs` 下标一一对应的观察与事件订阅，移除标签时一起释放。
+    tab_subscriptions: Vec<Vec<Subscription>>,
+    active: usize,
+    close_guard_installed: bool,
+    window_handle: AnyWindowHandle,
+    tab_scroll: ScrollHandle,
+}
+
+impl EditorTabs {
+    /// 以首个标签内容创建多标签窗口根视图。
+    pub(crate) fn new(
+        window_handle: AnyWindowHandle,
+        markdown: String,
+        file_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tabs_state = Self {
+            tabs: Vec::new(),
+            tab_subscriptions: Vec::new(),
+            active: 0,
+            close_guard_installed: false,
+            window_handle,
+            tab_scroll: ScrollHandle::new(),
+        };
+        tabs_state.push_child_editor(cx, |cx| Editor::from_markdown(cx, markdown, file_path));
+        tabs_state
+    }
+
+    /// 当前激活标签的子编辑器实体。
+    pub(crate) fn active_editor_entity(&self) -> Entity<Editor> {
+        self.tabs[self.active].clone()
+    }
+
+    /// 当前激活标签下标（测试与断言用）。
+    #[cfg(test)]
+    pub(crate) fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// 判断给定实体是否为当前激活标签的子编辑器。
+    pub(crate) fn is_active_editor(&self, entity_id: EntityId) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|editor| editor.entity_id() == entity_id)
+    }
+
+    /// 当前标签数（测试用）。
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// 所有标签的子编辑器实体（跨标签查找已打开文件、双向链接根目录汇总用）。
+    pub(crate) fn all_editor_entities(&self) -> Vec<Entity<Editor>> {
+        self.tabs.clone()
+    }
+
+    /// 按下标读取标签实体（测试用）。
+    #[cfg(test)]
+    pub(crate) fn editor_at(&self, index: usize) -> Option<Entity<Editor>> {
+        self.tabs.get(index).cloned()
+    }
+
+    /// 创建并登记一个新的子标签实体（不自动切换过去，由调用方决定激活位置）。
+    fn push_child_editor(
+        &mut self,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Context<Editor>) -> Editor,
+    ) -> Entity<Editor> {
+        let host_weak = cx.weak_entity();
+        let editor = cx.new(|cx| {
+            let mut editor = build(cx);
+            editor.tabs_host = Some(host_weak);
+            // 窗口关闭守卫由 EditorTabs 统一安装，子编辑器不再重复挂守卫，但保持标记为真。
+            editor.close_guard_installed = true;
+            editor
+        });
+        let subscriptions = vec![
+            cx.observe(&editor, |_this, _editor, cx| cx.notify()),
+            cx.subscribe(
+                &editor,
+                |this, emitter, event: &EditorTabEvent, cx| match event {
+                    EditorTabEvent::CloseTabConfirmed => {
+                        this.remove_tab_entity(&emitter, cx);
+                    }
+                },
+            ),
+        ];
+        self.tabs.push(editor.clone());
+        self.tab_subscriptions.push(subscriptions);
+        editor
+    }
+
+    /// 当前是否有标签正在显示未保存/替换/新建确认对话框。
+    ///
+    /// 框架对话框挂在窗口 `Root` 上，确认按钮闭包又捕获具体子实体；在确认完成前
+    /// 切换或批量关闭标签会让「隐藏的确认框」失去对应文档视图，因此一律先挡住切换。
+    fn modal_confirm_open(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|editor| {
+            editor.read_with(cx, |editor, _| {
+                editor.show_unsaved_changes_dialog
+                    || editor.show_drop_replace_dialog
+                    || editor.show_new_document_dialog
+            })
+        })
+    }
+
+    /// 查找 `file_path` 已打开的标签下标。
+    pub(crate) fn find_tab_by_path(&self, path: &Path, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|editor| {
+            editor.read_with(cx, |editor, _| editor.file_path.as_deref() == Some(path))
+        })
+    }
+
+    fn tab_index_of(&self, target: &Entity<Editor>) -> Option<usize> {
+        self.tabs.iter().position(|editor| editor == target)
+    }
+
+    /// 切换到指定下标的标签（带模态确认框守卫、焦点与菜单状态交接）。
+    pub(crate) fn set_active_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.tabs.len() || self.modal_confirm_open(cx) {
+            return;
+        }
+        if self.active == index {
+            window.activate_window();
+            return;
+        }
+        let old_active = self.tabs[self.active].clone();
+        old_active.update(cx, |editor, cx| {
+            editor.prepare_tab_deactivate(cx);
+        });
+        self.active = index;
+        let new_active = self.tabs[self.active].clone();
+        new_active.update(cx, |editor, cx| {
+            editor.prepare_tab_activate(window, cx);
+        });
+        window.activate_window();
+        cx.notify();
+    }
+
+    /// 激活包含指定子编辑器实体的标签；若不在本容器则返回 false。
+    pub(crate) fn activate_entity_tab(
+        &mut self,
+        target: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.tab_index_of(target) else {
+            return false;
+        };
+        self.set_active_tab(index, window, cx);
+        true
+    }
+
+    /// 新建一个空白标签并切换过去。
+    pub(crate) fn add_blank_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_confirm_open(cx) {
+            return;
+        }
+        let new_index = self.tabs.len();
+        self.push_child_editor(cx, |cx| Editor::from_markdown(cx, String::new(), None));
+        self.switch_to_new_tab(new_index, window, cx);
+    }
+
+    /// 在标签列表末尾加入一个已构造好的子编辑器并切换过去（内部用）。
+    fn switch_to_new_tab(&mut self, new_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(new_index, window, cx);
+    }
+
+    /// 在工作区/侧边栏/双击链路等场景打开一个本地文件到标签：
+    /// 已在其它标签打开则切过去；当前是空白未命名标签则就地载入；否则新开一个标签。
+    pub(crate) fn open_path_in_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path_in_tab_with_reveal(path, None, window, cx);
+    }
+
+    /// 同 `open_path_in_tab`，并在载入目标文档后定位到 `reveal` 指定的行/关键词。
+    pub(super) fn open_path_in_tab_with_reveal(
+        &mut self,
+        path: PathBuf,
+        reveal: Option<PendingReveal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_confirm_open(cx) {
+            return;
+        }
+        if let Some(index) = self.find_tab_by_path(&path, cx) {
+            self.set_active_tab(index, window, cx);
+            let target = self.tabs[self.active].clone();
+            target.update(cx, |editor, cx| {
+                if let Some(reveal) = reveal {
+                    editor.pending_reveal = Some(reveal);
+                }
+                editor.apply_pending_reveal(cx);
+            });
+            return;
+        }
+        let reuse_active =
+            self.tabs[self.active].read_with(cx, |editor, cx| editor.is_blank_document(cx));
+        let target = if reuse_active {
+            self.active_editor_entity()
+        } else {
+            let new_index = self.tabs.len();
+            self.push_child_editor(cx, |cx| Editor::from_markdown(cx, String::new(), None));
+            self.switch_to_new_tab(new_index, window, cx);
+            self.tabs[new_index].clone()
+        };
+        let window_handle = window.window_handle();
+        target.update(cx, |editor, cx| {
+            if let Some(reveal) = reveal {
+                editor.pending_reveal = Some(reveal);
+            }
+            editor.load_document_from_path_async(path, window_handle, cx);
+        });
+        window.activate_window();
+        cx.notify();
+    }
+
+    /// 打开导入得到的 Markdown（或外部传入文本）：优先复用当前空白标签，否则新开标签。
+    pub(crate) fn open_imported_markdown(
+        &mut self,
+        markdown: String,
+        mark_dirty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_confirm_open(cx) {
+            return;
+        }
+        let reuse_active =
+            self.tabs[self.active].read_with(cx, |editor, cx| editor.is_blank_document(cx));
+        let target = if reuse_active {
+            self.active_editor_entity()
+        } else {
+            let new_index = self.tabs.len();
+            self.push_child_editor(cx, |cx| Editor::from_markdown(cx, String::new(), None));
+            self.switch_to_new_tab(new_index, window, cx);
+            self.tabs[new_index].clone()
+        };
+        target.update(cx, |editor, cx| {
+            if markdown.len() >= crate::editor::DEFERRED_LOAD_THRESHOLD {
+                editor.defer_large_document_load(markdown, None, cx);
+                if mark_dirty {
+                    editor.mark_dirty(cx);
+                }
+            } else {
+                editor.replace_document_from_markdown(markdown, None, cx);
+                if mark_dirty {
+                    editor.mark_dirty(cx);
+                }
+            }
+        });
+        window.activate_window();
+        cx.notify();
+    }
+
+    /// 关闭指定下标的标签（带未保存检查；最后一个标签关闭时关闭窗口）。
+    pub(crate) fn request_close_tab_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.tabs.len() || self.modal_confirm_open(cx) {
+            return;
+        }
+        let is_dirty = self.tabs[index].read_with(cx, |editor, _| editor.document_dirty);
+        if is_dirty {
+            // 脏标签先切到前台，让用户看清确认框对应的是哪份文档。
+            if self.active != index {
+                self.set_active_tab(index, window, cx);
+            }
+            let target = self.tabs[index].clone();
+            target.update(cx, |editor, cx| {
+                editor.on_window_should_close(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.remove_tab_at(index, cx);
+    }
+
+    /// 关闭当前激活标签（文件菜单「关闭标签页」与快捷键入口）。
+    pub(crate) fn request_close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_tab_index(self.active, window, cx);
+    }
+
+    /// 按子实体引用请求关闭所属标签（由子实体延迟调用，不在子实体借用栈内执行）。
+    pub(crate) fn request_close_tab_entity(
+        &mut self,
+        target: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.tab_index_of(target) {
+            self.request_close_tab_index(index, window, cx);
+        }
+    }
+
+    /// 立即移除指定实体对应的标签（用户已确认放弃或保存成功，不再弹确认框）。
+    fn remove_tab_entity(&mut self, target: &Entity<Editor>, cx: &mut Context<Self>) {
+        if let Some(index) = self.tab_index_of(target) {
+            self.remove_tab_at(index, cx);
+        }
+    }
+
+    fn remove_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(index);
+        self.tab_subscriptions.remove(index);
+
+        // 被移除标签上可能还挂着草稿防抖任务：等当前子实体借用释放后再取消并清理草稿。
+        cx.defer(move |app| {
+            removed.update(app, |editor, cx| {
+                editor.cancel_draft_save();
+                editor.clear_draft(cx);
+            });
+        });
+
+        if self.tabs.is_empty() {
+            let window_handle = self.window_handle;
+            cx.defer(move |app| {
+                let _ = window_handle.update(app, |_root, window, _app| {
+                    window.remove_window();
+                });
+            });
+            cx.notify();
+            return;
+        }
+
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+
+        let active = self.tabs[self.active].clone();
+        let window_handle = self.window_handle;
+        cx.defer(move |app| {
+            let is_dirty = active.read_with(app, |editor, _| editor.document_dirty);
+            active.update(app, |editor, cx| {
+                editor.prepare_tab_activate_focus_only(cx);
+                cx.notify();
+            });
+            let _ = window_handle.update(app, |_root, window, _app| {
+                window.set_window_edited(is_dirty);
+            });
+            if app.has_global::<crate::app_menu::PendingApplicationQuit>() {
+                crate::app_menu::resume_pending_application_quit_app(app);
+            }
+        });
+        cx.notify();
+    }
+
+    /// 下一个标签（循环回绕）。
+    pub(crate) fn select_next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 || self.modal_confirm_open(cx) {
+            return;
+        }
+        let next = (self.active + 1) % self.tabs.len();
+        self.set_active_tab(next, window, cx);
+    }
+
+    /// 上一个标签（循环回绕）。
+    pub(crate) fn select_previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 || self.modal_confirm_open(cx) {
+            return;
+        }
+        let previous = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        self.set_active_tab(previous, window, cx);
+    }
+
+    fn on_select_next_tab_action(
+        &mut self,
+        _: &crate::components::SelectNextTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_next_tab(window, cx);
+    }
+
+    fn on_select_previous_tab_action(
+        &mut self,
+        _: &crate::components::SelectPreviousTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_previous_tab(window, cx);
+    }
+
+    /// 窗口级关闭守卫：依次找出仍有未保存修改的标签，逐个弹确认框。
+    ///
+    /// 干净或已无待确认修改时返回 true 放行关窗；有脏标签时先切到该标签并弹框，返回 false。
+    pub(crate) fn on_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tabs.is_empty() {
+            return true;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|editor| editor.read_with(cx, |editor, _| editor.show_unsaved_changes_dialog))
+        {
+            return false;
+        }
+        let first_dirty = self.tabs.iter().position(|editor| {
+            editor.read_with(cx, |editor, _| {
+                editor.document_dirty && !editor.pending_close_after_save
+            })
+        });
+        let Some(index) = first_dirty else {
+            return true;
+        };
+        if self.active != index {
+            self.set_active_tab(index, window, cx);
+        }
+        let target = self.tabs[index].clone();
+        target.update(cx, |editor, cx| {
+            editor.on_window_should_close(window, cx);
+        });
+        cx.notify();
+        false
+    }
+
+    /// 建窗后立即安装窗口级关闭守卫（不必等首帧 render）。
+    pub(crate) fn force_install_close_guard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.install_window_close_guard(window, cx);
+    }
+
+    fn install_window_close_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_guard_installed {
+            return;
+        }
+        let host = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            host.update(cx, |host, cx| host.on_window_should_close(window, cx))
+                .unwrap_or(true)
+        });
+        self.close_guard_installed = true;
+    }
+}
+
+impl Render for EditorTabs {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.install_window_close_guard(window, cx);
+        if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active = self.tabs.len() - 1;
+        }
+        let theme = rgpui::Theme::global(cx).clone();
+        let content: AnyElement = match self.tabs.get(self.active) {
+            Some(editor) => div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(editor.clone())
+                .into_any_element(),
+            None => div()
+                .w_full()
+                .flex_1()
+                .bg(theme.background)
+                .into_any_element(),
+        };
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(content)
+            .on_action(cx.listener(Self::on_select_next_tab_action))
+            .on_action(cx.listener(Self::on_select_previous_tab_action))
+    }
+}
+
+impl Editor {
+    /// 多标签下请求关闭本标签：延迟出当前子实体借用栈后再交给宿主处理。
+    pub(crate) fn defer_request_close_tab(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
+            return;
+        };
+        let target = cx.entity();
+        let window_handle = window.window_handle();
+        cx.defer(move |app| {
+            let _ = window_handle.update(app, |_root, window, app| {
+                host.update(app, |host, cx| {
+                    host.request_close_tab_entity(&target, window, cx);
+                });
+            });
+        });
+    }
+
+    /// 延迟请求宿主在当前窗口按标签策略打开本地文件（避免在子实体借用栈内重入子实体）。
+    pub(crate) fn defer_host_open_path(
+        &self,
+        path: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.defer_host_open_path_with_reveal(path, None, window, cx);
+    }
+
+    /// 同 `defer_host_open_path`，支持双向链接/搜索跳转携带待定位片段。
+    pub(super) fn defer_host_open_path_with_reveal(
+        &self,
+        path: PathBuf,
+        reveal: Option<PendingReveal>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.defer(move |app| {
+            let _ = window_handle.update(app, |_root, window, app| {
+                host.update(app, |host, cx| {
+                    host.open_path_in_tab_with_reveal(path, reveal, window, cx);
+                });
+            });
+        });
+    }
+
+    /// 切换走时的清理：收起属于旧标签的标题栏菜单和临时弹层，避免悬挂在新标签上。
+    pub(crate) fn prepare_tab_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.titlebar_menu_subscription = None;
+        self.titlebar_menu_popup = None;
+        self.titlebar_menu_open = None;
+        self.dismiss_contextual_overlays(cx);
+    }
+
+    /// 切换过来时恢复窗口标题、脏标记、菜单勾选与块焦点。
+    pub(crate) fn prepare_tab_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_window_title_refresh = true;
+        window.set_window_edited(self.document_dirty);
+        self.prepare_tab_activate_focus_only(cx);
+        self.sync_view_menu(cx);
+        cx.notify();
+    }
+
+    fn prepare_tab_activate_focus_only(&mut self, cx: &mut Context<Self>) {
+        if self.pending_focus.is_none() {
+            self.pending_focus = self
+                .active_entity_id
+                .filter(|id| self.focusable_entity_by_id(*id).is_some())
+                .or_else(|| self.first_focusable_entity_id(cx));
+        }
+        self.pending_scroll_active_block_into_view = true;
+    }
+}
+
+/// 生成标签栏显示文本：未命名用固定占位文案，重名文件追加父目录名以便区分。
+fn tab_labels(paths: &[Option<PathBuf>], untitled: &str) -> Vec<String> {
+    let base_names: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            path.as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| untitled.to_string())
+        })
+        .collect();
+    let mut result = base_names.clone();
+    for (index, path) in paths.iter().enumerate() {
+        let Some(path) = path else { continue };
+        let duplicated = base_names
+            .iter()
+            .enumerate()
+            .any(|(other, name)| other != index && *name == base_names[index]);
+        if !duplicated {
+            continue;
+        }
+        if let Some(folder) = path.parent().and_then(Path::file_name) {
+            let folder = folder.to_string_lossy();
+            if !folder.is_empty() {
+                result[index] = format!("{} ({})", base_names[index], folder);
+            }
+        }
+    }
+    result
+}
+
+/// 构建当前窗口的标签栏（挂载在子编辑器标题栏下方、正文上方）。
+pub(crate) fn render_tab_strip(
+    host: &Entity<EditorTabs>,
+    active_child: &Editor,
+    theme: &rgpui::Theme,
+    i18n: &I18nSnapshot,
+    cx: &App,
+) -> AnyElement {
+    let d = &ThemeDimensions::DEFAULT;
+    let (active, labels, dirty_flags, scroll_handle) = {
+        let tabs = host.read(cx);
+        // 本函数在激活子编辑器的 render 内调用，子实体此刻已被可变借用，绝不能对 active 再 read。
+        let active_index = tabs.active;
+        let paths: Vec<Option<PathBuf>> = tabs
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, editor)| {
+                if index == active_index {
+                    active_child.file_path.clone()
+                } else {
+                    editor.read_with(cx, |editor, _| editor.file_path.clone())
+                }
+            })
+            .collect();
+        let labels = tab_labels(&paths, &i18n.t("mobile_untitled", &[]));
+        let dirty_flags = tabs
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, editor)| {
+                if index == active_index {
+                    active_child.document_dirty
+                } else {
+                    editor.read_with(cx, |editor, _| editor.document_dirty)
+                }
+            })
+            .collect::<Vec<_>>();
+        (active_index, labels, dirty_flags, tabs.tab_scroll.clone())
+    };
+
+    let tab_items: Vec<AnyElement> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let is_active = index == active;
+            let is_dirty = dirty_flags[index];
+            let host_select = host.clone();
+            let host_close = host.clone();
+            let host_middle_close = host.clone();
+            let fg = if is_active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+
+            div()
+                .id(("editor-tab", index))
+                .h_full()
+                .max_w(px(230.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .pl(px(10.0))
+                .pr(px(6.0))
+                .cursor_pointer()
+                .bg(if is_active {
+                    theme.background
+                } else {
+                    theme.title_bar
+                })
+                .text_color(fg)
+                .border_r(px(1.0))
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .rounded(px(2.0))
+                        .bg(if is_active {
+                            theme.accent
+                        } else {
+                            theme.title_bar
+                        }),
+                )
+                .when(is_dirty, |this| {
+                    this.child(div().flex_shrink_0().text_color(theme.accent).child("•"))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(("editor-tab-close", index))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.muted_foreground)
+                        .child("×")
+                        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                            cx.stop_propagation();
+                            host_close.update(cx, |host, cx| {
+                                host.request_close_tab_index(index, window, cx);
+                            });
+                        }),
+                )
+                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    host_select.update(cx, |host, cx| {
+                        host.set_active_tab(index, window, cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Middle, move |_event, window, cx| {
+                    cx.stop_propagation();
+                    host_middle_close.update(cx, |host, cx| {
+                        host.request_close_tab_index(index, window, cx);
+                    });
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    let host_new = host.clone();
+    div()
+        .id("editor-tab-strip")
+        .debug_selector(|| "editor-tab-strip".to_string())
+        .w_full()
+        .h(px(TAB_BAR_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_stretch()
+        .bg(theme.title_bar)
+        .border_b(px(1.0))
+        .border_color(theme.border)
+        .child(
+            div()
+                .id("editor-tab-strip-scroll")
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .items_stretch()
+                .overflow_x_scroll()
+                .track_scroll(&scroll_handle)
+                .children(tab_items),
+        )
+        .child(
+            div()
+                .id("editor-tab-new")
+                .w(px(TAB_BAR_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(d.titlebar_menu_text_size + 3.0))
+                .text_color(theme.muted_foreground)
+                .child("+")
+                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    cx.stop_propagation();
+                    host_new.update(cx, |host, cx| {
+                        host.add_blank_tab(window, cx);
+                    });
+                }),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EditorTabs, tab_labels};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rgpui::{ClickEvent, TestAppContext, WindowExt as _, WindowHandle};
+
+    use crate::app_menu::open_editor_window;
+    use crate::components::{CloseWindow, NewDocument, SelectNextTab, SelectPreviousTab};
+
+    fn init_tabs_test_app(cx: &mut TestAppContext) {
+        super::super::tests::init_editor_test_app(cx);
+    }
+
+    fn active_tabs_handle(cx: &mut TestAppContext) -> WindowHandle<EditorTabs> {
+        cx.update(|cx| {
+            cx.active_window()
+                .expect("window should be active")
+                .downcast::<EditorTabs>()
+                .expect("root view should be EditorTabs")
+        })
+    }
+
+    fn temp_tab_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "rumark-tabs-{name}-{}-{nanos}.md",
+            std::process::id()
+        ))
+    }
+
+    fn write_temp_markdown(path: &Path, content: &str) {
+        fs::write(path, content).expect("write temp markdown");
+    }
+
+    fn cleanup_temp_file(path: &Path) {
+        let _ = crate::config::remove_recent_file(path);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn tab_labels_disambiguate_duplicate_filenames_with_parent_folder() {
+        let paths = vec![
+            Some(PathBuf::from("a/notes.md")),
+            Some(PathBuf::from("b/notes.md")),
+            Some(PathBuf::from("b/other.md")),
+            None,
+        ];
+        let labels = tab_labels(&paths, "未命名");
+        assert_eq!(
+            labels,
+            vec![
+                "notes.md (a)".to_string(),
+                "notes.md (b)".to_string(),
+                "other.md".to_string(),
+                "未命名".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_labels_keep_single_untitled_plain() {
+        let labels = tab_labels(&[None, Some(PathBuf::from("x.md"))], "Untitled");
+        assert_eq!(labels, vec!["Untitled".to_string(), "x.md".to_string()]);
+    }
+
+    #[rgpui::test]
+    async fn multitab_new_and_switch_tabs_preserve_entities_and_content(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first doc".to_string(), None));
+        cx.run_until_parked();
+        let tabs_handle = active_tabs_handle(cx);
+
+        let (first_entity, first_id) = tabs_handle
+            .read_with(cx, |tabs, _| {
+                let entity = tabs.active_editor_entity();
+                let id = entity.entity_id();
+                (entity, id)
+            })
+            .unwrap();
+
+        // 新建标签动作：在当前窗口追加一个空白标签并切过去。
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_index(), 1);
+                assert_ne!(tabs.active_editor_entity(), first_entity);
+            })
+            .unwrap();
+
+        // 上一个标签：切回原标签，实体与文档内容保持不变。
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&SelectPreviousTab, cx));
+        cx.run_until_parked();
+        let active = tabs_handle
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        assert_eq!(active.entity_id(), first_id);
+        active.read_with(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "first doc");
+        });
+
+        // 下一个标签再循环一次回到起点（回绕）。
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&SelectNextTab, cx));
+        cx.run_until_parked();
+        tabs_handle
+            .update(cx, |tabs, window, cx| tabs.select_next_tab(window, cx))
+            .unwrap();
+        tabs_handle
+            .read_with(cx, |tabs, _| assert_eq!(tabs.active_index(), 0))
+            .unwrap();
+    }
+
+    #[rgpui::test]
+    async fn multitab_open_path_deduplicates_and_reuses_blank_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, String::new(), None));
+        cx.run_until_parked();
+        let tabs_handle = active_tabs_handle(cx);
+
+        let path_a = temp_tab_path("dedup-a");
+        let path_b = temp_tab_path("dedup-b");
+        write_temp_markdown(&path_a, "alpha body");
+        write_temp_markdown(&path_b, "beta body");
+
+        // 1) 当前是空白标签：就地复用，标签数不变。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path_a.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tabs_handle
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+
+        // 2) 同路径再次打开：不重复加标签，直接停留在该标签。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path_a.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tabs_handle
+            .update(cx, |tabs, _window, cx| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(
+                    tabs.active_editor_entity()
+                        .read_with(cx, |e, _| e.file_path.clone()),
+                    Some(path_a.clone())
+                );
+            })
+            .unwrap();
+
+        // 3) 新路径：新开一个标签。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path_b.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tabs_handle
+            .update(cx, |tabs, _window, cx| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_index(), 1);
+                let active = tabs.active_editor_entity();
+                assert_eq!(
+                    active.read_with(cx, |e, _| e.file_path.clone()),
+                    Some(path_b.clone())
+                );
+                assert_eq!(
+                    active.read_with(cx, |e, cx| e.current_document_source(cx)),
+                    "beta body"
+                );
+            })
+            .unwrap();
+
+        // 4) 切回已打开的 path_a：active 回到 0，总标签数仍是 2。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path_a.clone(), window, cx);
+            })
+            .unwrap();
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_index(), 0);
+            })
+            .unwrap();
+
+        cleanup_temp_file(&path_a);
+        cleanup_temp_file(&path_b);
+    }
+
+    #[rgpui::test]
+    async fn multitab_close_window_action_closes_tabs_until_last_then_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_tabs_test_app(cx);
+        let editor_handle = cx.update(|cx| open_editor_window(cx, "tab one".to_string(), None));
+        cx.run_until_parked();
+        let window_id = editor_handle.window_id();
+        let tabs_handle = active_tabs_handle(cx);
+
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        tabs_handle
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 2))
+            .unwrap();
+
+        // 第一次关闭：只关掉当前标签，窗口保留。
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&CloseWindow, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(
+            cx.update(|cx| cx.active_window().map(|w| w.window_id())),
+            Some(window_id)
+        );
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(tabs.active_index(), 0);
+            })
+            .unwrap();
+
+        // 第二次关闭最后一标签：窗口关闭。
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&CloseWindow, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[rgpui::test]
+    async fn multitab_dirty_tab_close_prompts_then_discard_removes_only_that_tab(
+        cx: &mut TestAppContext,
+    ) {
+        init_tabs_test_app(cx);
+        let editor_handle = cx.update(|cx| open_editor_window(cx, "keep me".to_string(), None));
+        cx.run_until_parked();
+        let tabs_handle = active_tabs_handle(cx);
+
+        tabs_handle
+            .update(cx, |tabs, window, cx| tabs.add_blank_tab(window, cx))
+            .unwrap();
+        let dirty_entity = tabs_handle
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dirty_entity.update(cx, |editor, cx| editor.mark_dirty(cx));
+
+        // 请求关闭脏标签：不切窗口，弹未保存确认框，标签数不变。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.request_close_active_tab(window, cx)
+            })
+            .unwrap();
+        assert!(dirty_entity.read_with(cx, |e, _| e.show_unsaved_changes_dialog));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        // 取消关闭：保留标签并关掉对话框。
+        editor_handle
+            .update(cx, |editor, window, cx| {
+                editor.on_cancel_close_dialog(&ClickEvent::default(), window, cx);
+            })
+            .unwrap();
+        assert!(!dirty_entity.read_with(cx, |e, _| e.show_unsaved_changes_dialog));
+
+        // 再次请求关闭并放弃：只移除该脏标签，另一个标签和窗口保留，且框架对话框层已关闭。
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.request_close_active_tab(window, cx)
+            })
+            .unwrap();
+        editor_handle
+            .update(cx, |editor, window, cx| {
+                editor.on_discard_and_close(&ClickEvent::default(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        tabs_handle
+            .update(cx, |tabs, _window, cx| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(tabs.active_index(), 0);
+                let remaining = tabs.active_editor_entity();
+                assert_ne!(remaining, dirty_entity);
+                assert_eq!(
+                    remaining.read_with(cx, |e, cx| e.current_document_source(cx)),
+                    "keep me"
+                );
+            })
+            .unwrap();
+        editor_handle
+            .update(cx, |_editor, window, cx| {
+                assert!(!window.has_active_dialog(cx));
+            })
+            .unwrap();
+    }
+
+    #[rgpui::test]
+    async fn multitab_window_close_guard_prompts_each_dirty_tab_in_turn(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let editor_handle = cx.update(|cx| open_editor_window(cx, "first dirty".to_string(), None));
+        cx.run_until_parked();
+        let tabs_handle = active_tabs_handle(cx);
+
+        tabs_handle
+            .update(cx, |tabs, window, cx| tabs.add_blank_tab(window, cx))
+            .unwrap();
+        // 两个标签都标脏：on_window_should_close 切到第一个脏标签（0）并只给 0 弹框。
+        let (first, second) = tabs_handle
+            .read_with(cx, |tabs, _| {
+                (tabs.editor_at(0).unwrap(), tabs.editor_at(1).unwrap())
+            })
+            .unwrap();
+        first.update(cx, |editor, cx| editor.mark_dirty(cx));
+        second.update(cx, |editor, cx| editor.mark_dirty(cx));
+
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                assert!(!tabs.on_window_should_close(window, cx));
+                assert_eq!(tabs.active_index(), 0);
+            })
+            .unwrap();
+        assert!(first.read_with(cx, |e, _| e.show_unsaved_changes_dialog));
+        assert!(!second.read_with(cx, |e, _| e.show_unsaved_changes_dialog));
+
+        // 放弃第一个脏标签后，窗口仍未关（还有第二个脏标签）；再次守卫检查切到第二个标签弹框。
+        editor_handle
+            .update(cx, |editor, window, cx| {
+                editor.on_discard_and_close(&ClickEvent::default(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert!(!tabs.on_window_should_close(window, cx));
+            })
+            .unwrap();
+        assert!(second.read_with(cx, |e, _| e.show_unsaved_changes_dialog));
+
+        // 取消最后一个脏标签的关闭弹框，再直接关掉干净收尾（不弹框）。
+        editor_handle
+            .update(cx, |editor, window, cx| {
+                editor.on_cancel_close_dialog(&ClickEvent::default(), window, cx);
+                // 此时只剩 second 一个标签且处于激活位，editor 即 second 本身，直接改字段避免重入 update。
+                editor.document_dirty = false;
+            })
+            .unwrap();
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                assert!(tabs.on_window_should_close(window, cx));
+                tabs.request_close_active_tab(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+}

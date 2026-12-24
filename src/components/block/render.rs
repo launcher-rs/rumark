@@ -39,6 +39,21 @@ fn wiki_link_presentation(open_target: &str, cx: &App) -> WikiLinkPresentation {
     };
     let mut roots: Vec<PathBuf> = Vec::new();
     for handle in cx.windows() {
+        #[cfg(not(target_os = "android"))]
+        if let Some(tabs) = handle.downcast::<crate::editor::EditorTabs>() {
+            let entities = tabs
+                .read_with(cx, |tabs, _| tabs.all_editor_entities())
+                .unwrap_or_default();
+            for editor in entities {
+                let candidate = editor.read_with(cx, |editor, _| editor.wiki_link_roots());
+                for root in candidate {
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+            }
+            continue;
+        }
         let Some(editor) = handle.downcast::<Editor>() else {
             continue;
         };

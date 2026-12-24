@@ -13,15 +13,17 @@ use crate::components::{
     CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
     ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
     NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, PublishToBlog,
-    QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectTheme, ShowAbout,
-    ShowAttachments, ShowVersionHistory, ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode,
-    ToggleWorkspace, UninstallCliTool,
+    QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectNextTab,
+    SelectPreviousTab, SelectTheme, ShowAbout, ShowAttachments, ShowVersionHistory,
+    ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
     clear_recent_files, import_language_config_and_select, import_theme_config_and_select,
     open_preferences_window, read_recent_files, record_recent_file, remove_recent_file,
 };
+#[cfg(not(target_os = "android"))]
+use crate::editor::EditorTabs;
 use crate::editor::{Editor, read_error_detail, read_markdown_file};
 use crate::i18n::I18nManager;
 #[cfg(any(target_os = "macos", test))]
@@ -109,16 +111,134 @@ pub(crate) fn sync_view_menu_state(cx: &mut App, state: ViewMenuState) {
 
 /// 正在逐窗处理的应用退出请求。
 #[derive(Default)]
-struct PendingApplicationQuit(bool);
+pub(crate) struct PendingApplicationQuit(bool);
 
 impl Global for PendingApplicationQuit {}
 
+/// 编辑器窗口句柄的统一轻量包装。
+///
+/// 桌面端窗口根视图是 `EditorTabs`，Android 与测试中的独立窗口根视图是 `Editor`；
+/// `update` 每次调用时解析窗口当前激活的子编辑器（`Editor` 根则返回根实体），
+/// 让调用方不必关心底层是标签容器还是单视图，也不必在切换标签后重新拿句柄。
+#[derive(Clone, Copy)]
+pub(crate) struct EditorHandle {
+    window: AnyWindowHandle,
+}
+
+impl EditorHandle {
+    fn from_any(window: AnyWindowHandle) -> Self {
+        Self { window }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_id(&self) -> WindowId {
+        self.window.window_id()
+    }
+
+    pub(crate) fn update<C, R>(
+        &self,
+        cx: &mut C,
+        update: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) -> R,
+    ) -> anyhow::Result<R>
+    where
+        C: AppContext,
+    {
+        let window = self.window;
+        window.update(cx, move |root_view, window, app| {
+            let editor_entity = active_editor_entity_from_root(root_view, app)
+                .expect("editor window root view should contain an editor entity");
+            editor_entity.update(app, |editor, cx| update(editor, window, cx))
+        })
+    }
+}
+
+impl From<EditorHandle> for AnyWindowHandle {
+    fn from(handle: EditorHandle) -> Self {
+        handle.window
+    }
+}
+
+/// 从窗口根视图 `AnyView` 解出当前激活的 `Entity<Editor>`（兼容框架 `Root` 包装层）。
+fn active_editor_entity_from_root(root_view: AnyView, cx: &App) -> Option<Entity<Editor>> {
+    let inner = if let Ok(root) = root_view.clone().downcast::<Root>() {
+        root.read(cx).view().clone()
+    } else {
+        root_view
+    };
+    if let Ok(editor) = inner.clone().downcast::<Editor>() {
+        return Some(editor);
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Ok(tabs) = inner.downcast::<EditorTabs>() {
+        return Some(tabs.read(cx).active_editor_entity());
+    }
+    None
+}
+
+/// 取指定窗口当前激活的子编辑器实体。
+pub(crate) fn active_editor_entity_in_window(
+    window: AnyWindowHandle,
+    cx: &App,
+) -> Option<Entity<Editor>> {
+    #[cfg(not(target_os = "android"))]
+    if let Some(tabs) = window.downcast::<EditorTabs>() {
+        return tabs
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .ok();
+    }
+    window
+        .downcast::<Editor>()
+        .and_then(|editor| editor.entity(cx).ok())
+}
+
+/// 枚举全部仍打开的编辑器实体（桌面含每个窗口的所有标签），返回其所属窗口句柄。
+///
+/// 供跨标签/跨窗口查找已打开文件（如双向链接去重、拖入测试断言）使用。
+/// 内部走 `AnyWindowHandle::update` + `Entity::read_with` 而非 `App::read_window`：
+/// 当某个窗口正处于借用栈上时 `update` 返回 Err 跳过该窗口（不 panic），避免调用方在
+/// 窗口更新回调内（如 `follow_wiki_link`）触发 `read_window` 的不变量断言。
+pub(crate) fn all_open_editor_entities(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<Editor>)> {
+    let mut result = Vec::new();
+    for window in cx.windows() {
+        let _ = window.update(cx, |root_view, _window, app| {
+            let inner = if let Ok(root) = root_view.clone().downcast::<Root>() {
+                root.read(app).view().clone()
+            } else {
+                root_view
+            };
+            #[cfg(not(target_os = "android"))]
+            if let Ok(tabs) = inner.clone().downcast::<EditorTabs>() {
+                let entities = tabs.read_with(app, |tabs, _| tabs.all_editor_entities());
+                for entity in entities {
+                    result.push((window, entity));
+                }
+                return;
+            }
+            if let Ok(editor) = inner.downcast::<Editor>() {
+                result.push((window, editor));
+            }
+        });
+    }
+    result
+}
+
+/// 是否为编辑器根窗口（桌面多标签根或独立 `Editor` 根）。
+fn is_editor_root_window(window: AnyWindowHandle) -> bool {
+    #[cfg(not(target_os = "android"))]
+    if window.downcast::<EditorTabs>().is_some() {
+        return true;
+    }
+    window.downcast::<Editor>().is_some()
+}
+
 /// 按给定 Markdown 内容与可选路径打开编辑器窗口。
+///
+/// 桌面端根视图为 `EditorTabs`（首个标签即本文档）；Android 单窗口下原位替换当前编辑器文档。
 pub(crate) fn open_editor_window(
     cx: &mut App,
     markdown: String,
     file_path: Option<PathBuf>,
-) -> WindowHandle<Editor> {
+) -> EditorHandle {
     #[cfg(target_os = "android")]
     {
         // Android 平台只有一个原生窗口：再次 `cx.open_window` 会把同一个原生窗口
@@ -136,7 +256,7 @@ pub(crate) fn open_editor_window(
                     editor.replace_document_from_markdown(markdown, None, cx);
                 }
             });
-            return handle;
+            return EditorHandle::from_any(handle.into());
         }
     }
     let (initial_markdown, deferred_markdown) =
@@ -155,11 +275,37 @@ pub(crate) fn open_editor_window(
     let deferred_path = file_path;
     let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
     let handle = cx
-        .open_window(rumark_window_options(bounds), move |_window, cx| {
-            cx.new(move |cx| Editor::from_markdown(cx, initial_markdown, initial_file_path))
+        .open_window(rumark_window_options(bounds), move |window, cx| {
+            #[cfg(not(target_os = "android"))]
+            {
+                let window_handle = window.window_handle();
+                cx.new(move |cx| {
+                    EditorTabs::new(window_handle, initial_markdown, initial_file_path, cx)
+                })
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = window;
+                cx.new(move |cx| Editor::from_markdown(cx, initial_markdown, initial_file_path))
+            }
         })
         .unwrap();
 
+    #[cfg(not(target_os = "android"))]
+    handle
+        .update(cx, move |tabs, window, cx| {
+            window.activate_window();
+            tabs.force_install_close_guard(window, cx);
+            let editor = tabs.active_editor_entity();
+            editor.update(cx, |editor, cx| {
+                show_pending_config_recovery(cx, window);
+                if let Some(markdown) = deferred_markdown {
+                    editor.defer_large_document_load(markdown, deferred_path, cx);
+                }
+            });
+        })
+        .expect("newly opened editor window should be updateable");
+    #[cfg(target_os = "android")]
     handle
         .update(cx, move |editor, window, cx| {
             window.activate_window();
@@ -171,13 +317,13 @@ pub(crate) fn open_editor_window(
         })
         .expect("newly opened editor window should be updateable");
 
-    handle
+    EditorHandle::from_any(handle.into())
 }
 
 /// 启动路径打开文件：先出窗显示加载态，后台读取完成后再载入文档。
 ///
 /// 读取失败由编辑器侧弹窗说明原因并保持空文档，不关联原路径。
-pub(crate) fn open_editor_window_loading(cx: &mut App, file_path: PathBuf) -> WindowHandle<Editor> {
+pub(crate) fn open_editor_window_loading(cx: &mut App, file_path: PathBuf) -> EditorHandle {
     #[cfg(target_os = "android")]
     {
         // Android 单窗口：已有编辑器时在原窗口异步载入，避免叠出第二个窗口实体。
@@ -187,16 +333,39 @@ pub(crate) fn open_editor_window_loading(cx: &mut App, file_path: PathBuf) -> Wi
                 let window_handle = window.window_handle();
                 editor.load_document_from_path_async(file_path, window_handle, cx);
             });
-            return handle;
+            return EditorHandle::from_any(handle.into());
         }
     }
     let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
     let handle = cx
-        .open_window(rumark_window_options(bounds), move |_window, cx| {
-            cx.new(|cx| Editor::from_markdown(cx, String::new(), None))
+        .open_window(rumark_window_options(bounds), move |window, cx| {
+            #[cfg(not(target_os = "android"))]
+            {
+                let window_handle = window.window_handle();
+                cx.new(move |cx| EditorTabs::new(window_handle, String::new(), None, cx))
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = window;
+                cx.new(|cx| Editor::from_markdown(cx, String::new(), None))
+            }
         })
         .unwrap();
 
+    #[cfg(not(target_os = "android"))]
+    handle
+        .update(cx, move |tabs, window, cx| {
+            window.activate_window();
+            tabs.force_install_close_guard(window, cx);
+            let editor = tabs.active_editor_entity();
+            editor.update(cx, |editor, cx| {
+                show_pending_config_recovery(cx, window);
+                let window_handle = window.window_handle();
+                editor.load_document_from_path_async(file_path, window_handle, cx);
+            });
+        })
+        .expect("newly opened editor window should be updateable");
+    #[cfg(target_os = "android")]
     handle
         .update(cx, move |editor, window, cx| {
             window.activate_window();
@@ -207,7 +376,7 @@ pub(crate) fn open_editor_window_loading(cx: &mut App, file_path: PathBuf) -> Wi
         })
         .expect("newly opened editor window should be updateable");
 
-    handle
+    EditorHandle::from_any(handle.into())
 }
 
 /// 展示启动时的配置恢复提示。
@@ -346,7 +515,7 @@ fn try_load_into_active_blank_window(cx: &mut App, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 打开单个文件：优先把内容载入当前空白窗口，否则新建窗口。
+/// 打开单个文件：桌面多标签窗口优先去重/复用空白标签/新标签打开；独立空窗口就地复用，否则新建窗口。
 ///
 /// 载入经 `spawn` 延后，避免菜单动作分发期间活动窗口被 take 导致同步
 /// `update` 失败（与 `with_active_editor` 同款处理）；错误提示定位到
@@ -358,6 +527,25 @@ pub(crate) fn open_file_preferring_blank_window(
 ) {
     cx.spawn(async move |cx| {
         cx.update(move |cx| {
+            #[cfg(not(target_os = "android"))]
+            {
+                // 活动窗口是多标签窗口时，按标签策略打开（已在其它标签打开则切过去，
+                // 空白标签就地载入，否则在当前窗口新开一个标签）。
+                let target_tabs = cx
+                    .active_window()
+                    .and_then(|window| window.downcast::<EditorTabs>());
+                if let Some(tabs_handle) = target_tabs {
+                    let opened = tabs_handle
+                        .update(cx, |tabs, window, cx| {
+                            tabs.open_path_in_tab(path.clone(), window, cx);
+                        })
+                        .is_ok();
+                    if opened {
+                        record_recent_file_and_refresh(&path, cx);
+                        return;
+                    }
+                }
+            }
             if try_load_into_active_blank_window(cx, &path) {
                 return;
             }
@@ -673,16 +861,17 @@ fn fallback_editor_window(cx: &App) -> Option<AnyWindowHandle> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = cx;
-        None
+        cx.windows()
+            .into_iter()
+            .rev()
+            .find(|window| is_editor_root_window(*window))
     }
 }
 
 /// 对当前活动编辑器执行一次更新操作。
 ///
-/// 调用方处于动作分发中（窗口正被 take），同步 `update` 必失败
-/// （F12 同款教训），故此处只同步解析活动窗口句柄（只读安全），
-/// 再经 `spawn` 延后更新；`let _` 吞掉的是窗口已关闭的紧凑型失败。
+/// 桌面多标签窗口自动定位到当前激活的子标签编辑器；调用方处于动作分发中时经
+/// `spawn` 延后更新（避免窗口正被 take 导致同步 `update` 失败）。
 fn with_active_editor(
     cx: &mut App,
     update: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
@@ -690,14 +879,15 @@ fn with_active_editor(
     // Android 平台 `active_window()` 恒为 None（单窗语义由应用上下文跟踪），
     // 必须回退到已打开的编辑器窗口，否则另存为/导出/关于等菜单动作全部静默失效。
     let window = cx.active_window().or_else(|| fallback_editor_window(cx));
-    let Some(window) = window else {
+    let Some(window) = window
+        .filter(|window| is_editor_root_window(*window))
+        .or_else(|| fallback_editor_window(cx))
+    else {
         return;
     };
-    let Some(window) = window.downcast::<Editor>() else {
-        return;
-    };
+    let handle = EditorHandle::from_any(window);
     cx.spawn(async move |cx| {
-        let _ = window.update(cx, |editor, window, cx| update(editor, window, cx));
+        let _ = handle.update(cx, |editor, window, cx| update(editor, window, cx));
     })
     .detach();
 }
@@ -817,17 +1007,14 @@ pub(crate) fn editor_update_restart_context(
     {
         candidates.push(current_window);
     }
-    let editors: Vec<_> = candidates
+    let editors: Vec<AnyWindowHandle> = candidates
         .into_iter()
-        .filter_map(|window| window.downcast::<Editor>())
+        .filter(|window| is_editor_root_window(*window))
         .collect();
     let count = editors.len();
     let file_path = if count == 1 {
-        editors.into_iter().next().and_then(|window| {
-            window
-                .read(cx)
-                .ok()
-                .and_then(Editor::update_restart_document_path)
+        active_editor_entity_in_window(editors[0], cx).and_then(|editor| {
+            editor.read_with(cx, |editor, _| editor.update_restart_document_path())
         })
     } else {
         None
@@ -835,11 +1022,19 @@ pub(crate) fn editor_update_restart_context(
     (count, file_path)
 }
 
-/// 请求关闭指定编辑器窗口（含未保存确认）。
+/// 请求关闭指定编辑器窗口（多标签下为关闭当前标签，含未保存确认；最后一标签关闭才关窗）。
 ///
 /// 泛化到任意 `AppContext`，以便既能在同步路径调用，也能在 `spawn` 出
 /// 的异步任务（`AsyncApp`）中调用。
 fn request_close_editor_window(window: AnyWindowHandle, cx: &mut impl AppContext) -> bool {
+    #[cfg(not(target_os = "android"))]
+    if let Some(tabs) = window.downcast::<EditorTabs>() {
+        return tabs
+            .update(cx, |tabs, window, cx| {
+                tabs.request_close_active_tab(window, cx);
+            })
+            .is_ok();
+    }
     let Some(window) = window.downcast::<Editor>() else {
         return false;
     };
@@ -915,13 +1110,25 @@ pub(crate) fn request_quit_application(cx: &mut App) {
     .detach();
 }
 
-/// 继续关闭其余窗口；保存或放弃一个未保存窗口后会再次调用。
+/// 继续关闭其余窗口（多标签下逐个确认各窗口的脏标签）；保存或放弃后会再次调用。
 fn continue_pending_application_quit(cx: &mut App) {
-    if !cx.global::<PendingApplicationQuit>().0 {
+    if !cx.has_global::<PendingApplicationQuit>() || !cx.global::<PendingApplicationQuit>().0 {
         return;
     }
 
     for window in current_window_candidates(cx) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(tabs) = window.downcast::<EditorTabs>() {
+            let should_close = tabs
+                .update(cx, |tabs, window, cx| {
+                    tabs.on_window_should_close(window, cx)
+                })
+                .unwrap_or(false);
+            if !should_close {
+                return;
+            }
+            continue;
+        }
         let Some(window) = window.downcast::<Editor>() else {
             continue;
         };
@@ -948,7 +1155,8 @@ pub(crate) fn resume_pending_application_quit(cx: &mut Context<Editor>) {
     .detach();
 }
 
-/// 从应用级保存回调恢复退出请求。
+/// 从应用级保存回调恢复退出请求（桌面多标签移除标签时调用）。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn resume_pending_application_quit_app(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.update(continue_pending_application_quit);
@@ -958,7 +1166,9 @@ pub(crate) fn resume_pending_application_quit_app(cx: &mut App) {
 
 /// 用户取消未保存对话框时中止整应用退出请求。
 pub(crate) fn cancel_pending_application_quit(cx: &mut Context<Editor>) {
-    cx.update_global::<PendingApplicationQuit, _>(|pending, _cx| pending.0 = false);
+    if cx.has_global::<PendingApplicationQuit>() {
+        cx.update_global::<PendingApplicationQuit, _>(|pending, _cx| pending.0 = false);
+    }
 }
 
 /// 仅供测试初始化退出请求 global：生产路径由 `init` 注册，但测试只需这一个 global，
@@ -971,14 +1181,21 @@ pub(crate) fn init_pending_application_quit_for_test(cx: &mut App) {
 /// 按当前应用状态执行应用菜单动作。
 pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
     if action.as_any().is::<NewDocument>() {
-        // 桌面端新建独立空白文档窗口；Android 单窗口，改成在当前窗口清空重建。
+        // 桌面端在当前编辑器窗口新建空白标签（无编辑器窗口时开新窗）；Android 单窗口清空重建。
         if cfg!(target_os = "android") {
             with_active_editor(cx, |editor, window, cx| {
                 editor.request_new_document(window, cx)
             });
         } else {
-            open_editor_window(cx, String::new(), None);
+            #[cfg(not(target_os = "android"))]
+            request_new_blank_tab(cx);
         }
+    } else if action.as_any().is::<SelectNextTab>() {
+        #[cfg(not(target_os = "android"))]
+        request_select_adjacent_tab(cx, true);
+    } else if action.as_any().is::<SelectPreviousTab>() {
+        #[cfg(not(target_os = "android"))]
+        request_select_adjacent_tab(cx, false);
     } else if action.as_any().is::<NewWindow>() {
         open_editor_window(cx, String::new(), None);
     } else if action.as_any().is::<OpenFile>() {
@@ -1285,9 +1502,29 @@ fn build_menus_with_view_state(
                 disabled: false,
                 name: i18n_manager.t("menu_file", &[]).into(),
                 items: vec![
-                    MenuItem::action(i18n_manager.t("menu_file_new_document", &[]), NewDocument),
+                    MenuItem::action(
+                        i18n_manager.t(
+                            if cfg!(target_os = "android") {
+                                "menu_file_new_document"
+                            } else {
+                                "menu_file_new_tab"
+                            },
+                            &[],
+                        ),
+                        NewDocument,
+                    ),
                     MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
-                    MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
+                    MenuItem::action(
+                        i18n_manager.t(
+                            if cfg!(target_os = "android") {
+                                "menu_file_close_window"
+                            } else {
+                                "menu_file_close_tab"
+                            },
+                            &[],
+                        ),
+                        CloseWindow,
+                    ),
                     MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
                     MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
                     MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
@@ -1347,6 +1584,15 @@ fn build_menus_with_view_state(
                             }),
                         ],
                     }),
+                    #[cfg(not(target_os = "android"))]
+                    MenuItem::separator(),
+                    #[cfg(not(target_os = "android"))]
+                    MenuItem::action(i18n_manager.t("menu_file_next_tab", &[]), SelectNextTab),
+                    #[cfg(not(target_os = "android"))]
+                    MenuItem::action(
+                        i18n_manager.t("menu_file_previous_tab", &[]),
+                        SelectPreviousTab,
+                    ),
                 ],
             },
         ]
@@ -1358,9 +1604,29 @@ fn build_menus_with_view_state(
             disabled: false,
             name: i18n_manager.t("menu_file", &[]).into(),
             items: vec![
-                MenuItem::action(i18n_manager.t("menu_file_new_document", &[]), NewDocument),
+                MenuItem::action(
+                    i18n_manager.t(
+                        if cfg!(target_os = "android") {
+                            "menu_file_new_document"
+                        } else {
+                            "menu_file_new_tab"
+                        },
+                        &[],
+                    ),
+                    NewDocument,
+                ),
                 MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
-                MenuItem::action(i18n_manager.t("menu_file_close_window", &[]), CloseWindow),
+                MenuItem::action(
+                    i18n_manager.t(
+                        if cfg!(target_os = "android") {
+                            "menu_file_close_window"
+                        } else {
+                            "menu_file_close_tab"
+                        },
+                        &[],
+                    ),
+                    CloseWindow,
+                ),
                 MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
                 MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
                 MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
@@ -1421,6 +1687,15 @@ fn build_menus_with_view_state(
                         }),
                     ],
                 }),
+                #[cfg(not(target_os = "android"))]
+                MenuItem::separator(),
+                #[cfg(not(target_os = "android"))]
+                MenuItem::action(i18n_manager.t("menu_file_next_tab", &[]), SelectNextTab),
+                #[cfg(not(target_os = "android"))]
+                MenuItem::action(
+                    i18n_manager.t("menu_file_previous_tab", &[]),
+                    SelectPreviousTab,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(i18n_manager.t("menu_file_quit", &[]), QuitApplication),
             ],
@@ -1687,8 +1962,72 @@ fn prompt_and_import_docx(cx: &mut App) {
     .detach();
 }
 
-/// 打开导入得到的 Markdown：优先复用当前空白窗口，否则新建窗口，并标记为未保存。
+/// 桌面端在当前活动多标签窗口（若无则取最近的多标签窗口）新增一个空白标签。
+#[cfg(not(target_os = "android"))]
+fn request_new_blank_tab(cx: &mut App) {
+    let target = cx
+        .active_window()
+        .and_then(|window| window.downcast::<EditorTabs>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .rev()
+                .find_map(|window| window.downcast::<EditorTabs>())
+        });
+    let Some(tabs_handle) = target else {
+        open_editor_window(cx, String::new(), None);
+        return;
+    };
+    // 菜单动作分发期间窗口正被 take，延后到下一轮循环再改标签列表。
+    cx.spawn(async move |cx| {
+        let _ = tabs_handle.update(cx, |tabs, window, cx| {
+            tabs.add_blank_tab(window, cx);
+        });
+    })
+    .detach();
+}
+
+/// 桌面端切换当前多标签窗口的上一个/下一个标签。
+#[cfg(not(target_os = "android"))]
+fn request_select_adjacent_tab(cx: &mut App, next: bool) {
+    let target = cx
+        .active_window()
+        .and_then(|window| window.downcast::<EditorTabs>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .rev()
+                .find_map(|window| window.downcast::<EditorTabs>())
+        });
+    let Some(tabs_handle) = target else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let _ = tabs_handle.update(cx, move |tabs, window, cx| {
+            if next {
+                tabs.select_next_tab(window, cx);
+            } else {
+                tabs.select_previous_tab(window, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// 打开导入得到的 Markdown：多标签下优先复用空白标签或新开标签，否则复用空白窗口/新建窗口。
 pub(crate) fn open_imported_markdown(cx: &mut App, markdown: String) {
+    #[cfg(not(target_os = "android"))]
+    if let Some(tabs_handle) = cx
+        .active_window()
+        .and_then(|window| window.downcast::<EditorTabs>())
+        && tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.open_imported_markdown(markdown.clone(), true, window, cx);
+            })
+            .is_ok()
+    {
+        return;
+    }
     if let Some(window) = cx
         .active_window()
         .and_then(|window| window.downcast::<Editor>())
@@ -1853,6 +2192,14 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &NewWindow, cx| {
         dispatch_menu_action(&NewWindow, cx);
+    });
+    #[cfg(not(target_os = "android"))]
+    cx.on_action(|_: &SelectNextTab, cx| {
+        dispatch_menu_action(&SelectNextTab, cx);
+    });
+    #[cfg(not(target_os = "android"))]
+    cx.on_action(|_: &SelectPreviousTab, cx| {
+        dispatch_menu_action(&SelectPreviousTab, cx);
     });
     cx.on_action(|_: &OpenFile, cx| {
         dispatch_menu_action(&OpenFile, cx);
@@ -2122,10 +2469,12 @@ mod tests {
             vec!["File", "View", "Language", "Theme", "Help"]
         );
 
-        // 新建文档居文件菜单首项，新建窗口紧随其后（macOS 归属文件操作）。
-        #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[0]), "New Markdown Document");
-        #[cfg(not(target_os = "macos"))]
+        // 桌面端新建标签居文件菜单首项（Android 为新建文档），新建窗口紧随其后。
+        #[cfg(all(target_os = "macos", not(target_os = "android")))]
+        assert_eq!(action_name(&menus[1].items[0]), "New Tab");
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        assert_eq!(action_name(&menus[0].items[0]), "New Tab");
+        #[cfg(target_os = "android")]
         assert_eq!(action_name(&menus[0].items[0]), "New Markdown Document");
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[1].items[1]), "New Window");
@@ -2152,10 +2501,12 @@ mod tests {
             "Open Recent File"
         );
 
-        // 关闭窗口与新建窗口同在文件菜单中。
+        // 桌面端关闭标签与新建窗口同在文件菜单中（Android 为关闭窗口）。
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[2]), "Close Window");
-        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[1].items[2]), "Close Tab");
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        assert_eq!(action_name(&menus[0].items[2]), "Close Tab");
+        #[cfg(target_os = "android")]
         assert_eq!(action_name(&menus[0].items[2]), "Close Window");
 
         // 偏好设置位置因平台而异。
@@ -2209,8 +2560,10 @@ mod tests {
         assert_eq!(menu_names, vec!["文件", "视图", "语言", "主题", "帮助"]);
 
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[0]), "新建 Markdown 文档");
-        #[cfg(not(target_os = "macos"))]
+        assert_eq!(action_name(&menus[1].items[0]), "新建标签页");
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        assert_eq!(action_name(&menus[0].items[0]), "新建标签页");
+        #[cfg(target_os = "android")]
         assert_eq!(action_name(&menus[0].items[0]), "新建 Markdown 文档");
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[1].items[1]), "新建窗口");

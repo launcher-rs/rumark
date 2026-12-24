@@ -16,6 +16,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 多标签窗口里关闭动作只关当前标签（最后一标签才关窗），交给宿主处理。
+        if self.is_tab_child() {
+            #[cfg(not(target_os = "android"))]
+            self.defer_request_close_tab(window, cx);
+            return;
+        }
         // 确认框已开时保持现状（与旧自研守卫同语义；此时挂起状态必为空）。
         if self.show_unsaved_changes_dialog {
             return;
@@ -27,6 +33,58 @@ impl Editor {
         if self.on_window_should_close(window, cx) {
             self.close_dialog_restore_focus = None;
             window.remove_window();
+        }
+    }
+
+    /// 当前是否为多标签窗口中的标签子视图（Android 恒为 false）。
+    pub(crate) fn is_tab_child(&self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.tabs_host.is_some()
+        }
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+    }
+
+    /// 后台任务完成后是否允许直接改窗口编辑标记：非激活标签保存完成不能覆盖当前标签的标记。
+    pub(crate) fn is_active_tab_or_standalone(&self, cx: &Context<Self>) -> bool {
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
+                return true;
+            };
+            let this_id = cx.entity_id();
+            host.read_with(cx, |host, _| host.is_active_editor(this_id))
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            true
+        }
+    }
+
+    /// 完成「放弃/保存后关闭」：多标签下移除所属标签，独立视图或 Android 下关闭窗口。
+    pub(crate) fn close_after_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some() {
+            cx.emit(super::tabs::EditorTabEvent::CloseTabConfirmed);
+            return;
+        }
+        window.remove_window();
+        crate::app_menu::resume_pending_application_quit(cx);
+    }
+
+    /// 同步窗口的编辑标记，仅在独立视图或当前激活标签时生效。
+    pub(crate) fn sync_window_edited_flag(
+        &self,
+        window: &mut Window,
+        edited: bool,
+        cx: &Context<Self>,
+    ) {
+        if self.is_active_tab_or_standalone(cx) {
+            window.set_window_edited(edited);
         }
     }
 
@@ -115,8 +173,9 @@ impl Editor {
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
         self.hide_unsaved_changes_dialog(cx);
-        window.remove_window();
-        crate::app_menu::resume_pending_application_quit(cx);
+        // 窗口可能还会继续存在（只关一个标签），先显式关掉框架对话框层。
+        window.close_dialog(cx);
+        self.close_after_confirmation(window, cx);
     }
 
     /// 点击保存并关闭：标记挂起保存等待保存完成后关闭。

@@ -940,6 +940,12 @@ impl Editor {
 
     /// 打开工作区中的文件（脏文档先弹窗确认）。
     fn open_workspace_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some() {
+            // 多标签窗口：已在其它标签打开则切过去，否则新开标签，绝不覆盖手头未保存的文档。
+            self.defer_host_open_path(path, window, cx);
+            return;
+        }
         self.workspace.selected = Some(WorkspaceSelection::File(path.clone()));
         // 选中文件即清掉大纲高亮（两块面板可能同屏）。
         self.sync_outline_tree_selection(cx);
@@ -990,22 +996,33 @@ impl Editor {
         // 片段定位复用搜索命中的待定位机制：等文档就绪后选中标题行。
         let reveal = fragment.and_then(|fragment| locate_wiki_fragment(&path, fragment));
 
-        // 跳过正在更新的当前窗口：窗口在更新栈上时不允许再次读取。
-        let current_window_id = window.window_handle().window_id();
-        let matching_window = cx
-            .windows()
-            .into_iter()
-            .filter(|handle| handle.window_id() != current_window_id)
-            .filter_map(|handle| handle.downcast::<Editor>())
-            .find(|other| {
-                other
-                    .read_with(cx, |editor, _| {
-                        editor.file_path.as_deref() == Some(path.as_path())
-                    })
-                    .unwrap_or(false)
-            });
-        if let Some(other) = matching_window {
-            let _ = other.update(cx, |other_editor, window, _cx| {
+        // 跳过正在更新的当前编辑器实体：实体在更新栈上时不允许再次可变借用。
+        // 多标签下同一窗口的其它标签若已打开目标文档也应命中并切过去。
+        let current_editor_id = cx.entity_id();
+        let current_window_handle = window.window_handle();
+        #[allow(unused_mut)]
+        let mut candidates: Vec<(AnyWindowHandle, Entity<Editor>)> = Vec::new();
+        #[cfg(not(target_os = "android"))]
+        if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
+            // 同窗口标签直接经宿主实体读取，不走 `App::read_window`（窗口在栈上时也能安全查）。
+            let siblings = host.read_with(cx, |tabs, _| tabs.all_editor_entities());
+            for entity in siblings {
+                candidates.push((current_window_handle, entity));
+            }
+        }
+        for (handle, entity) in crate::app_menu::all_open_editor_entities(cx) {
+            if handle.window_id() != current_window_handle.window_id() {
+                candidates.push((handle, entity));
+            }
+        }
+        let matching_editor = candidates.into_iter().find(|(_, editor)| {
+            editor.entity_id() != current_editor_id
+                && editor.read_with(cx, |editor, _| {
+                    editor.file_path.as_deref() == Some(path.as_path())
+                })
+        });
+        if let Some((other_window_handle, other_entity)) = matching_editor {
+            other_entity.update(cx, |other_editor, _cx| {
                 if let Some((line, query)) = reveal.clone() {
                     other_editor.pending_reveal = Some(PendingReveal {
                         path: path.clone(),
@@ -1015,7 +1032,26 @@ impl Editor {
                         whole_word: false,
                     });
                 }
+            });
+            #[cfg(not(target_os = "android"))]
+            if other_window_handle.window_id() == current_window_handle.window_id()
+                && let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade())
+            {
+                host.update(cx, |tabs, cx| {
+                    tabs.activate_entity_tab(&other_entity, window, cx);
+                });
                 window.activate_window();
+                return;
+            }
+            #[cfg(not(target_os = "android"))]
+            if let Some(tabs_handle) = other_window_handle.downcast::<crate::editor::EditorTabs>() {
+                let _ = tabs_handle.update(cx, |tabs, other_window, cx| {
+                    tabs.activate_entity_tab(&other_entity, other_window, cx);
+                });
+                return;
+            }
+            let _ = other_window_handle.update(cx, |_root, other_window, _app| {
+                other_window.activate_window();
             });
             return;
         }
@@ -1030,6 +1066,12 @@ impl Editor {
         }
         if self.file_path.as_deref() == Some(path.as_path()) {
             self.apply_pending_reveal(cx);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some() {
+            let reveal = self.pending_reveal.take();
+            self.defer_host_open_path_with_reveal(path, reveal, window, cx);
             return;
         }
         self.open_workspace_file(path, window, cx);

@@ -56,6 +56,10 @@ mod render;
 mod selection;
 mod source_map;
 mod status_bar;
+#[cfg(not(target_os = "android"))]
+mod tabs;
+#[cfg(not(target_os = "android"))]
+pub(crate) use tabs::EditorTabs;
 mod table_edit;
 #[cfg(not(target_os = "android"))]
 mod titlebar_menu;
@@ -178,6 +182,9 @@ pub struct Editor {
     /// 上一帧挂载区间在滚动容器子节点中的位置。
     prev_mounted_run: Option<MountedRow>,
     close_guard_installed: bool,
+    /// 桌面多标签窗口的宿主弱引用；`None` 表示独立窗口根视图（或 Android 单窗编辑器）。
+    #[cfg(not(target_os = "android"))]
+    pub(crate) tabs_host: Option<WeakEntity<tabs::EditorTabs>>,
     /// 检查/下载更新的状态，同时驱动状态栏进度显示与重复点击门控。
     #[cfg(not(target_family = "wasm"))]
     update_status: rgpui_extra::updater::ui::UpdateStatus,
@@ -532,6 +539,8 @@ impl Editor {
             row_stride_width: None,
             prev_mounted_run: None,
             close_guard_installed: false,
+            #[cfg(not(target_os = "android"))]
+            tabs_host: None,
             #[cfg(not(target_family = "wasm"))]
             update_status: rgpui_extra::updater::ui::UpdateStatus::default(),
             #[cfg(not(target_family = "wasm"))]

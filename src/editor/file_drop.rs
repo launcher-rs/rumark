@@ -104,9 +104,15 @@ impl Editor {
         if let Some(path) = Self::first_dropped_markdown_path(paths.paths()) {
             if self.is_blank_document(cx) {
                 self.request_dropped_markdown_replace(path, window, cx);
-            } else {
-                self.open_dropped_markdown_in_new_window(path, window, cx);
+                return;
             }
+            #[cfg(not(target_os = "android"))]
+            if self.is_tab_child() {
+                // 多标签窗口：拖入的文件在当前窗口新开一个标签，保留手头的文档。
+                self.defer_host_open_path(path, window, cx);
+                return;
+            }
+            self.open_dropped_markdown_in_new_window(path, window, cx);
             return;
         }
 
@@ -159,52 +165,59 @@ impl Editor {
     ///
     /// 读取 ZIP、解析 XML 与内嵌图片编码在后台完成，回到主线程再替换或新建窗口。
     fn open_dropped_docx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(window_handle) = window.window_handle().downcast::<Editor>() else {
-            return;
-        };
+        let window_handle = window.window_handle();
         let executor = cx.background_executor().clone();
         let read_path = path.clone();
-        cx.spawn(async move |_: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = executor
-                .spawn(async move {
-                    match std::fs::read(&read_path) {
-                        Ok(bytes) => match crate::import::docx::docx_to_markdown(&bytes) {
-                            Some(markdown) if !markdown.trim().is_empty() => {
-                                DroppedDocx::Markdown(markdown)
-                            }
-                            _ => DroppedDocx::Empty,
-                        },
-                        Err(err) => DroppedDocx::ReadFailed(anyhow::Error::from(err)),
-                    }
-                })
-                .await;
-            let pending_markdown = window_handle.update(cx, |editor, window, cx| match result {
-                DroppedDocx::Markdown(markdown) if editor.is_blank_document(cx) => {
-                    editor.replace_document_from_markdown(markdown, None, cx);
-                    editor.mark_dirty(cx);
-                    window.activate_window();
-                    None
+        cx.spawn(
+            async move |weak_self: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = executor
+                    .spawn(async move {
+                        match std::fs::read(&read_path) {
+                            Ok(bytes) => match crate::import::docx::docx_to_markdown(&bytes) {
+                                Some(markdown) if !markdown.trim().is_empty() => {
+                                    DroppedDocx::Markdown(markdown)
+                                }
+                                _ => DroppedDocx::Empty,
+                            },
+                            Err(err) => DroppedDocx::ReadFailed(anyhow::Error::from(err)),
+                        }
+                    })
+                    .await;
+                let pending_markdown = window_handle
+                    .update(cx, move |_root, window, app| {
+                        weak_self
+                            .update(app, move |editor, cx| match result {
+                                DroppedDocx::Markdown(markdown) if editor.is_blank_document(cx) => {
+                                    editor.replace_document_from_markdown(markdown, None, cx);
+                                    editor.mark_dirty(cx);
+                                    window.activate_window();
+                                    None
+                                }
+                                DroppedDocx::Markdown(markdown) => Some(markdown),
+                                DroppedDocx::Empty => {
+                                    let detail = cx
+                                        .global::<I18nManager>()
+                                        .t("message_import_docx_empty", &[]);
+                                    editor.show_drop_open_failed_prompt(detail, window, cx);
+                                    None
+                                }
+                                DroppedDocx::ReadFailed(err) => {
+                                    let detail = Self::open_error_detail(&err, &path, cx);
+                                    editor.show_drop_open_failed_prompt(detail, window, cx);
+                                    None
+                                }
+                            })
+                            .unwrap_or(None)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(markdown) = pending_markdown {
+                    cx.update(|cx: &mut App| {
+                        crate::app_menu::open_imported_markdown(cx, markdown);
+                    });
                 }
-                DroppedDocx::Markdown(markdown) => Some(markdown),
-                DroppedDocx::Empty => {
-                    let detail = cx
-                        .global::<I18nManager>()
-                        .t("message_import_docx_empty", &[]);
-                    editor.show_drop_open_failed_prompt(detail, window, cx);
-                    None
-                }
-                DroppedDocx::ReadFailed(err) => {
-                    let detail = Self::open_error_detail(&err, &path, cx);
-                    editor.show_drop_open_failed_prompt(detail, window, cx);
-                    None
-                }
-            });
-            if let Ok(Some(markdown)) = pending_markdown {
-                cx.update(|cx: &mut App| {
-                    crate::app_menu::open_imported_markdown(cx, markdown);
-                });
-            }
-        })
+            },
+        )
         .detach();
     }
 
@@ -253,9 +266,7 @@ impl Editor {
         if images.is_empty() {
             return;
         }
-        let Some(window_handle) = window.window_handle().downcast::<Editor>() else {
-            return;
-        };
+        let window_handle = window.window_handle();
         let images = images.to_vec();
         let executor = cx.background_executor().clone();
         let editor = cx.entity().downgrade();
@@ -282,15 +293,24 @@ impl Editor {
                         )
                     })
                     .await;
-                let inserted = window_handle.update(cx, |editor, window, cx| {
-                    let Some(block) = editor.drop_image_target_block(window, cx) else {
-                        return false;
-                    };
-                    let (leading, trailing) = block.read(cx).paste_image_split();
-                    editor.finish_paste_image_request(block, &leading, computed, &trailing, cx);
-                    true
-                });
-                if !matches!(inserted, Ok(true)) {
+                let editor_for_insert = editor.clone();
+                let inserted = window_handle
+                    .update(cx, move |_root, window, app| {
+                        editor_for_insert
+                            .update(app, |editor, cx| {
+                                let Some(block) = editor.drop_image_target_block(window, cx) else {
+                                    return false;
+                                };
+                                let (leading, trailing) = block.read(cx).paste_image_split();
+                                editor.finish_paste_image_request(
+                                    block, &leading, computed, &trailing, cx,
+                                );
+                                true
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !inserted {
                     return;
                 }
             }
@@ -383,7 +403,7 @@ impl Editor {
         }
 
         match self.replace_document_from_path(&path, cx) {
-            Ok(()) => window.set_window_edited(false),
+            Ok(()) => self.sync_window_edited_flag(window, false, cx),
             Err(err) => self.show_drop_open_failed_prompt(
                 Self::open_error_detail(&err, &path, cx),
                 window,
@@ -549,7 +569,7 @@ impl Editor {
 
         self.clear_pending_drop_replace_state(cx);
         match self.replace_document_from_path(&path, cx) {
-            Ok(()) => window.set_window_edited(false),
+            Ok(()) => self.sync_window_edited_flag(window, false, cx),
             Err(err) => self.show_drop_open_failed_prompt(
                 Self::open_error_detail(&err, &path, cx),
                 window,
@@ -1038,26 +1058,23 @@ mod tests {
             assert!(editor.file_path.is_none());
         });
 
-        // 新窗口承载拖入的文件，原窗口内容保持不变。
+        // 新窗口承载拖入的文件（根视图是 EditorTabs，子编辑器在标签列表里），原窗口内容保持不变。
         let new_editor = cx
             .cx
             .update(|cx| {
-                cx.windows().into_iter().find_map(|window| {
-                    let editor = window.downcast::<Editor>()?;
-                    let is_dropped = editor
-                        .read_with(cx, |editor, _cx| {
+                crate::app_menu::all_open_editor_entities(cx)
+                    .into_iter()
+                    .map(|(_, entity)| entity)
+                    .find(|entity| {
+                        entity.read_with(cx, |editor, _cx| {
                             editor.file_path.as_deref() == Some(dropped.as_path())
                         })
-                        .unwrap_or(false);
-                    is_dropped.then_some(editor)
-                })
+                    })
             })
             .expect("dropped file window should exist");
-        new_editor
-            .update(cx, |editor, _window, cx| {
-                assert_eq!(editor.current_document_source(cx), "dropped body");
-            })
-            .expect("dropped file window should be updateable");
+        new_editor.update(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "dropped body");
+        });
 
         let _ = crate::config::remove_recent_file(&dropped);
         let _ = std::fs::remove_dir_all(dropped.parent().expect("temp dir"));

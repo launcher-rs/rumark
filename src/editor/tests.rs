@@ -18,7 +18,7 @@ use crate::components::{
 };
 use crate::i18n::I18nManager;
 use crate::theme::ThemeDimensions;
-fn init_editor_test_app(cx: &mut TestAppContext) {
+pub(super) fn init_editor_test_app(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::i18n::init_with_language_id(cx, "en-US");
         rgpui::theme::init(cx);
@@ -1513,12 +1513,12 @@ async fn follow_wiki_link_opens_matching_document_in_same_directory(cx: &mut Tes
 }
 
 #[rgpui::test]
-async fn open_file_opens_new_window_when_active_window_has_content(cx: &mut TestAppContext) {
+async fn open_file_opens_new_tab_when_active_window_has_content(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
-    let opened_path = temp_markdown_path("open-file-new-window-with-content");
+    let opened_path = temp_markdown_path("open-file-new-tab-with-content");
     fs::write(&opened_path, "opened content").expect("write markdown");
 
-    // 活动窗口已有内容：打开文件应新建窗口，而不是覆盖当前窗口。
+    // 活动窗口已有内容：桌面多标签下应新开标签而不是另开窗口或覆盖当前标签。
     let first =
         cx.update(|cx| crate::app_menu::open_editor_window(cx, "已有内容".to_string(), None));
     cx.run_until_parked();
@@ -1532,13 +1532,27 @@ async fn open_file_opens_new_window_when_active_window_has_content(cx: &mut Test
     });
     cx.run_until_parked();
 
-    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
-    first
-        .update(cx, |editor, _window, cx| {
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    let active_window = cx.update(|cx| cx.active_window().expect("active window"));
+    let tabs = active_window
+        .downcast::<crate::editor::EditorTabs>()
+        .expect("root view should be EditorTabs");
+    tabs.update(cx, |tabs, _window, cx| {
+        assert_eq!(tabs.tab_count(), 2);
+        assert_eq!(tabs.active_index(), 1);
+        let first_tab = tabs.editor_at(0).expect("tab 0 exists");
+        first_tab.read_with(cx, |editor, cx| {
             assert_eq!(editor.current_document_source(cx), "已有内容");
             assert!(editor.file_path.is_none());
-        })
-        .expect("first window should stay open");
+        });
+        let second_tab = tabs.active_editor_entity();
+        second_tab.read_with(cx, |editor, cx| {
+            assert_eq!(editor.file_path.as_deref(), Some(opened_path.as_path()));
+            assert_eq!(editor.current_document_source(cx), "opened content");
+        });
+    })
+    .expect("tabs window should stay open");
+    let _ = first;
 
     let _ = crate::config::remove_recent_file(&opened_path);
     let _ = fs::remove_file(opened_path);

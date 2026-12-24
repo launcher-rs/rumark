@@ -1,6 +1,6 @@
 //! Rumark：基于 rgpui 的块式 Markdown 编辑器。
 //!
-//! 从命令行参数读取文件路径，每个文件打开一个窗口；无参数时创建单个空窗口。
+//! 从命令行参数读取文件路径，首文件打开一个多标签窗口、其余文件在该窗口开标签；无参数时创建单个空窗口。
 
 // 桌面端 release 走 Windows 图形子系统（无控制台）；启用 `tui` feature 时
 // 保持 console 子系统，终端才能继承标准输入输出。
@@ -550,10 +550,8 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Some(path) = open_file_rx.next().await {
                 let _ = cx.update(move |cx| {
-                    if let Err(err) = app_menu::open_file_in_new_window(cx, &path) {
-                        let window = cx.active_window();
-                        app_menu::show_read_failure_prompt(window, &path, &err, cx);
-                    }
+                    // macOS Finder 打开文件：优先在当前多标签窗口按标签打开（去重/复用空白标签）。
+                    app_menu::open_file_preferring_blank_window(cx, path, cx.active_window());
                 });
             }
         })
@@ -589,7 +587,7 @@ fn main() {
             return;
         }
 
-        for path in &input_paths {
+        for (index, path) in input_paths.iter().enumerate() {
             let absolute_path = if path.is_absolute() {
                 path.clone()
             } else {
@@ -598,8 +596,13 @@ fn main() {
                     Err(_) => path.clone(),
                 }
             };
-            // 先为每个文件出窗，读取与建块在后台并行进行；读取失败由编辑器侧提示。
-            open_editor_window_loading(cx, absolute_path);
+            if index == 0 || cfg!(target_os = "android") {
+                // 首个文件先出窗（异步后台读取），其余文件作为标签页加入当前窗口。
+                open_editor_window_loading(cx, absolute_path);
+            } else {
+                let error_window = cx.active_window();
+                app_menu::open_file_preferring_blank_window(cx, absolute_path, error_window);
+            }
         }
         app_menu::install_menus(cx);
         cx.refresh_windows();
