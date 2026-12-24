@@ -75,6 +75,8 @@ actions!(
         DismissTransientUi,
         ToggleViewMode,
         ToggleWorkspace,
+        ToggleMultiTabMode,
+        ToggleSnapshotRecording,
         ToggleFocusMode,
         ToggleTypewriterMode,
         QuickOpen,

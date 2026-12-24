@@ -72,7 +72,7 @@ fn request_snapshot_cleanup(
         if prompt.await.ok() != Some(1) {
             return;
         }
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() {
                 match scope {
                     SnapshotCleanupScope::Document(path) => {
@@ -84,7 +84,7 @@ fn request_snapshot_cleanup(
                 }
             }
             if let Some(editor) = editor.upgrade() {
-                let _ = editor.update(cx, |editor, cx| {
+                editor.update(cx, |editor, cx| {
                     editor.invalidate_workspace_snapshots(cx);
                     editor.sync_workspace_snapshots();
                 });
@@ -326,6 +326,8 @@ pub(super) struct WorkspaceState {
     tags: Vec<(String, usize)>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
+    /// 新建文件 / 文件夹时显示在文件树顶部的输入框。
+    create: Option<WorkspaceCreate>,
     /// 无文件夹工作区时侧栏显示的当前文档快照缓存（按 `snapshots_key` 失效，避免每帧读盘）。
     snapshots: Vec<SnapshotEntry>,
     snapshots_key: Option<PathBuf>,
@@ -373,7 +375,141 @@ pub(super) struct WorkspaceRename {
     pub(super) error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceCreateKind {
+    File,
+    Directory,
+}
+
+struct WorkspaceCreate {
+    parent: PathBuf,
+    kind: WorkspaceCreateKind,
+    input: Entity<InputState>,
+    error: Option<String>,
+}
+
 impl Editor {
+    fn start_workspace_create(
+        &mut self,
+        parent: PathBuf,
+        kind: WorkspaceCreateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, Self::on_workspace_create_input)
+            .detach();
+        self.workspace.create = Some(WorkspaceCreate {
+            parent,
+            kind,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn on_workspace_create_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => self.commit_workspace_create(cx),
+            InputEvent::Blur if self.workspace.create.take().is_some() => cx.notify(),
+            InputEvent::Blur => {}
+            _ => {}
+        }
+    }
+
+    fn commit_workspace_create(&mut self, cx: &mut Context<Self>) {
+        let Some(create) = self.workspace.create.take() else {
+            return;
+        };
+        let mut name = create.input.read(cx).value().trim().to_string();
+        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+            self.workspace.create = Some(WorkspaceCreate {
+                error: Some(cx.global::<I18nManager>().t("workspace_invalid_name", &[])),
+                ..create
+            });
+            cx.notify();
+            return;
+        }
+        if matches!(create.kind, WorkspaceCreateKind::File)
+            && Path::new(&name).extension().is_none()
+        {
+            name.push_str(".md");
+        }
+        let target = create.parent.join(name);
+        let result = match create.kind {
+            WorkspaceCreateKind::File => fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map(|_| ()),
+            WorkspaceCreateKind::Directory => fs::create_dir(&target),
+        };
+        if let Err(error) = result {
+            self.workspace.create = Some(WorkspaceCreate {
+                error: Some(error.to_string()),
+                ..create
+            });
+            cx.notify();
+            return;
+        }
+        self.workspace.expanded.insert(file_node_id(&create.parent));
+        self.workspace.expanded.insert(file_node_id(&target));
+        self.workspace.file_tree = None;
+        self.sync_workspace_models(cx);
+        cx.notify();
+    }
+
+    fn request_workspace_file_delete(
+        editor: WeakEntity<Editor>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let i18n = cx.global::<I18nManager>().snapshot();
+        let title = i18n.t("workspace_delete_file", &[]);
+        let detail = i18n.t("workspace_delete_file_confirm", &[]);
+        let cancel = i18n.t("pref_cancel", &[]);
+        let confirm = i18n.t("version_history_confirm_delete", &[]);
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&format!("{detail}\n{}", path.display())),
+            &[cancel.as_str(), confirm.as_str()],
+            cx,
+        );
+        cx.spawn(async move |cx| {
+            if prompt.await.ok() != Some(1) {
+                return;
+            }
+            cx.update(|cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |editor, cx| {
+                        if let Err(error) = fs::remove_file(&path) {
+                            editor.workspace.file_error = Some(error.to_string());
+                            cx.notify();
+                            return;
+                        }
+                        if editor.file_path.as_deref() == Some(path.as_path()) {
+                            editor.file_path = None;
+                            editor.pending_window_title_refresh = true;
+                            editor.mark_dirty(cx);
+                        }
+                        editor.workspace.file_tree = None;
+                        editor.sync_workspace_models(cx);
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 打开侧栏搜索视图：输入即搜，命中点击在当前窗口打开并定位。
     pub(super) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.search.is_some() {
@@ -1086,7 +1222,7 @@ impl Editor {
     /// 打开工作区中的文件（脏文档先弹窗确认）。
     fn open_workspace_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(not(target_os = "android"))]
-        if self.tabs_host.is_some() {
+        if self.tabs_host.is_some() && crate::config::EditorSettings::multi_tab_enabled(cx) {
             // 多标签窗口：已在其它标签打开则切过去，否则新开标签，绝不覆盖手头未保存的文档。
             self.defer_host_open_path(path, window, cx);
             return;
@@ -1434,9 +1570,7 @@ impl Editor {
         }
 
         let d = &ThemeDimensions::DEFAULT;
-        let snapshots_mode = self.workspace.panel_section == WorkspacePanelSection::Snapshots
-            || (!crate::config::EditorSettings::multi_tab_enabled(cx)
-                && self.workspace.root.is_none());
+        let snapshots_mode = self.workspace.panel_section == WorkspacePanelSection::Snapshots;
         let attachments_mode = self.workspace.panel_section == WorkspacePanelSection::Attachments;
         if snapshots_mode {
             self.sync_workspace_snapshots();
@@ -1518,12 +1652,64 @@ impl Editor {
                     .into_any_element(),
             )
         } else {
+            let root = self.workspace.root.clone();
+            let editor = cx.entity().downgrade();
+            let new_file_label = i18n.t("workspace_new_file", &[]);
+            let new_folder_label = i18n.t("workspace_new_folder", &[]);
+            let search_label = i18n.t("workspace_search_open", &[]);
             Some(
-                Button::new("workspace-search-open")
-                    .label(i18n.t("workspace_search_open", &[]))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_workspace_search(window, cx)),
-                    )
+                Button::new("workspace-files-manage")
+                    .label(i18n.t("workspace_manage", &[]))
+                    .secondary()
+                    .compact()
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        if let Some(root) = root.clone() {
+                            let editor_for_file = editor.clone();
+                            let parent_for_file = root.clone();
+                            menu = menu.item(PopupMenuItem::new(new_file_label.clone()).on_click(
+                                move |_, window, cx| {
+                                    let parent = parent_for_file.clone();
+                                    if let Some(editor) = editor_for_file.upgrade() {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.start_workspace_create(
+                                                parent,
+                                                WorkspaceCreateKind::File,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            ));
+                            let editor_for_folder = editor.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(new_folder_label.clone()).on_click(
+                                    move |_, window, cx| {
+                                        if let Some(editor) = editor_for_folder.upgrade() {
+                                            editor.update(cx, |editor, cx| {
+                                                editor.start_workspace_create(
+                                                    root.clone(),
+                                                    WorkspaceCreateKind::Directory,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ));
+                        }
+                        let search_editor = editor.clone();
+                        menu.item(PopupMenuItem::new(search_label.clone()).on_click(
+                            move |_, window, cx| {
+                                if let Some(editor) = search_editor.upgrade() {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.open_workspace_search(window, cx)
+                                    });
+                                }
+                            },
+                        ))
+                    })
                     .into_any_element(),
             )
         };
@@ -1996,7 +2182,7 @@ impl Editor {
                     }
                     return container.into_any_element();
                 }
-                render_workspace_file_row(ix, row, selected_path, theme, cx)
+                render_workspace_file_row(ix, row, selected_path, theme, cx.entity().downgrade(), cx)
             })
             .collect::<Vec<_>>();
 
@@ -2008,6 +2194,25 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
+        if let Some(create) = self.workspace.create.as_ref() {
+            let mut input_row = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .pb(px(6.0))
+                .child(Input::new(&create.input));
+            if let Some(error) = create.error.as_ref() {
+                input_row = input_row.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.danger)
+                        .child(SharedString::from(error.clone())),
+                );
+            }
+            panel = panel.child(input_row);
+        }
         if !self.workspace.tags.is_empty() {
             // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
             let chips = self
@@ -2259,6 +2464,7 @@ fn render_workspace_file_row(
     row: &FileTreeRow<'_>,
     selected_path: Option<&Path>,
     theme: &Theme,
+    editor: WeakEntity<Editor>,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
     let t = &crate::theme::active_typography();
@@ -2353,33 +2559,91 @@ fn render_workspace_file_row(
                         .child(label),
                 ),
         );
-    // 文件行支持右键菜单：定位文件与就地重命名。
-    let menu_path = match &row.node.kind {
-        WorkspaceTreeKind::MarkdownFile(path) => Some(path.clone()),
-        WorkspaceTreeKind::Directory(_) | WorkspaceTreeKind::Heading { .. } => None,
-    };
-    match menu_path {
-        Some(path) => row_element
-            .context_menu(move |menu, _window, cx| {
-                let i18n = cx.global::<I18nManager>().snapshot();
-                let reveal_path = path.clone();
-                let rename_path = path.clone();
-                menu.item(
-                    PopupMenuItem::new(i18n.t("workspace_reveal_file", &[]))
-                        .on_click(move |_, _, _cx| reveal_in_file_manager(&reveal_path)),
-                )
-                .item(
-                    PopupMenuItem::new(i18n.t("workspace_rename_file", &[])).on_click(
-                        move |_, _, cx| {
-                            cx.dispatch_action(&crate::components::StartWorkspaceRename {
-                                path: rename_path.to_string_lossy().to_string(),
-                            });
-                        },
-                    ),
-                )
-            })
-            .into_any_element(),
-        None => row_element.into_any_element(),
+    match &row.node.kind {
+        WorkspaceTreeKind::MarkdownFile(path) => {
+            let path = path.clone();
+            let menu_editor = editor.clone();
+            row_element
+                .context_menu(move |menu, _window, cx| {
+                    let i18n = cx.global::<I18nManager>().snapshot();
+                    let reveal_path = path.clone();
+                    let rename_path = path.clone();
+                    let delete_path = path.clone();
+                    let delete_editor = menu_editor.clone();
+                    menu.item(
+                        PopupMenuItem::new(i18n.t("workspace_reveal_file", &[]))
+                            .on_click(move |_, _, _cx| reveal_in_file_manager(&reveal_path)),
+                    )
+                    .item(
+                        PopupMenuItem::new(i18n.t("workspace_rename_file", &[])).on_click(
+                            move |_, _, cx| {
+                                cx.dispatch_action(&crate::components::StartWorkspaceRename {
+                                    path: rename_path.to_string_lossy().to_string(),
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(i18n.t("workspace_delete_file", &[])).on_click(
+                            move |_, window, cx| {
+                                Editor::request_workspace_file_delete(
+                                    delete_editor.clone(),
+                                    delete_path.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
+        WorkspaceTreeKind::Directory(path) => {
+            let path = path.clone();
+            let menu_editor = editor.clone();
+            row_element
+                .context_menu(move |menu, _, cx| {
+                    let i18n = cx.global::<I18nManager>().snapshot();
+                    let file_editor = menu_editor.clone();
+                    let file_parent = path.clone();
+                    let folder_editor = menu_editor.clone();
+                    let folder_parent = path.clone();
+                    menu.item(
+                        PopupMenuItem::new(i18n.t("workspace_new_file", &[])).on_click(
+                            move |_, window, cx| {
+                                if let Some(editor) = file_editor.upgrade() {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.start_workspace_create(
+                                            file_parent.clone(),
+                                            WorkspaceCreateKind::File,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(i18n.t("workspace_new_folder", &[])).on_click(
+                            move |_, window, cx| {
+                                if let Some(editor) = folder_editor.upgrade() {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.start_workspace_create(
+                                            folder_parent.clone(),
+                                            WorkspaceCreateKind::Directory,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
+        WorkspaceTreeKind::Heading { .. } => row_element.into_any_element(),
     }
 }
 

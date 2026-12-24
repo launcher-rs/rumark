@@ -409,6 +409,7 @@ pub(crate) struct VersionHistoryWindow {
 }
 
 impl VersionHistoryWindow {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         editor: WeakEntity<Editor>,
         document_path: PathBuf,
@@ -562,7 +563,7 @@ impl VersionHistoryWindow {
             document.latest_millis = self.snapshots.first().map_or(0, |entry| entry.millis);
         }
         if let Some(editor) = self.editor.upgrade() {
-            let _ = editor.update(cx, |editor, cx| editor.invalidate_workspace_snapshots(cx));
+            editor.update(cx, |editor, cx| editor.invalidate_workspace_snapshots(cx));
         }
         cx.notify();
     }

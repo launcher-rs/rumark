@@ -15,7 +15,8 @@ use crate::components::{
     NewWindow, NoRecentFiles, OpenFile, OpenFolder, OpenPreferences, OpenRecentFile, PublishToBlog,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectNextTab,
     SelectPreviousTab, SelectTheme, ShowAbout, ShowAttachments, ShowVersionHistory,
-    ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
+    ToggleFocusMode, ToggleMultiTabMode, ToggleSnapshotRecording, ToggleTypewriterMode,
+    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -92,6 +93,8 @@ pub(crate) struct ViewMenuState {
     pub(crate) typewriter_mode: bool,
     pub(crate) source_view: bool,
     pub(crate) workspace_open: bool,
+    pub(crate) multi_tab_enabled: bool,
+    pub(crate) snapshot_enabled: bool,
 }
 
 impl Global for ViewMenuState {}
@@ -107,6 +110,19 @@ pub(crate) fn sync_view_menu_state(cx: &mut App, state: ViewMenuState) {
     if cx.has_global::<I18nManager>() && cx.has_global::<Theme>() {
         install_menus(cx);
     }
+}
+
+fn sync_global_settings_menu_state(cx: &mut App) {
+    let mut state = if cx.has_global::<ViewMenuState>() {
+        *cx.global::<ViewMenuState>()
+    } else {
+        ViewMenuState::default()
+    };
+    state.multi_tab_enabled = crate::config::EditorSettings::multi_tab_enabled(cx);
+    state.snapshot_enabled = crate::config::EditorSettings::snapshot_recording_enabled(cx);
+    sync_view_menu_state(cx, state);
+    install_menus(cx);
+    cx.refresh_windows();
 }
 
 /// 正在逐窗处理的应用退出请求。
@@ -1336,6 +1352,14 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.toggle_workspace_drawer(window, cx);
         });
+    } else if action.as_any().is::<ToggleMultiTabMode>() {
+        let enabled = !crate::config::EditorSettings::multi_tab_enabled(cx);
+        crate::config::EditorSettings::set_multi_tab_enabled(cx, enabled);
+        sync_global_settings_menu_state(cx);
+    } else if action.as_any().is::<ToggleSnapshotRecording>() {
+        let enabled = !crate::config::EditorSettings::snapshot_recording_enabled(cx);
+        crate::config::EditorSettings::set_snapshot_enabled(cx, enabled);
+        sync_global_settings_menu_state(cx);
     } else if action.as_any().is::<ToggleViewMode>() {
         with_active_editor(cx, |editor, window, cx| {
             editor.on_toggle_view_mode_action(&ToggleViewMode, window, cx);
@@ -1372,6 +1396,8 @@ const COMMON_THEME_IDS: &[&str] = &[
 pub(crate) fn build_view_items(
     i18n: &crate::i18n::I18nSnapshot,
     state: ViewMenuState,
+    multi_tab_enabled: bool,
+    snapshot_enabled: bool,
 ) -> Vec<MenuItem> {
     let focus_label = if state.focus_mode {
         i18n.t("menu_exit_focus_mode", &[])
@@ -1388,6 +1414,10 @@ pub(crate) fn build_view_items(
             .checked(state.source_view),
         MenuItem::action(i18n.t("keys_toggle_workspace", &[]), ToggleWorkspace)
             .checked(state.workspace_open),
+        MenuItem::action(i18n.t("menu_view_multi_tab", &[]), ToggleMultiTabMode)
+            .checked(multi_tab_enabled),
+        MenuItem::action(i18n.t("menu_view_snapshots", &[]), ToggleSnapshotRecording)
+            .checked(snapshot_enabled),
         MenuItem::separator(),
         MenuItem::action(focus_label, ToggleFocusMode).checked(state.focus_mode),
         MenuItem::action(typewriter_label, ToggleTypewriterMode).checked(state.typewriter_mode),
@@ -1435,9 +1465,11 @@ fn build_menus_with_tab_setting(
     theme_entries: &[crate::theme::ThemeCatalogEntry],
     i18n_manager: &I18nManager,
     recent_files: &[PathBuf],
-    view_state: ViewMenuState,
+    mut view_state: ViewMenuState,
     multi_tab_enabled: bool,
 ) -> Vec<Menu> {
+    // 菜单状态以运行中的应用设置为准，避免窗口视图状态副本覆盖全局开关。
+    view_state.multi_tab_enabled = multi_tab_enabled;
     let theme_action = |entry: &crate::theme::ThemeCatalogEntry| -> MenuItem {
         let label = if entry.id.as_str() == active_theme_id {
             format!("\u{2713} {}", entry.name)
@@ -1802,7 +1834,12 @@ fn build_menus_with_tab_setting(
         MenuItem::action(i18n_manager.t("menu_help_about", &[]), ShowAbout),
     ];
 
-    let view_items = build_view_items(&i18n_manager.snapshot(), view_state);
+    let view_items = build_view_items(
+        &i18n_manager.snapshot(),
+        view_state,
+        multi_tab_enabled,
+        view_state.snapshot_enabled,
+    );
 
     let mut menus = initial_menus;
     if !multi_tab_enabled {
@@ -1811,8 +1848,7 @@ fn build_menus_with_tab_setting(
                 menu.items.retain(|item| {
                     !matches!(item, MenuItem::Action { action, .. }
                         if action.as_any().is::<SelectNextTab>()
-                            || action.as_any().is::<SelectPreviousTab>()
-                            || action.as_any().is::<OpenFolder>())
+                            || action.as_any().is::<SelectPreviousTab>())
                 });
             }
         }
@@ -1846,11 +1882,13 @@ fn build_menus_with_tab_setting(
 pub(crate) fn install_menus(cx: &mut App) {
     let recent_files = recent_files_for_menu();
     let theme_entries = crate::theme::available_theme_catalog(cx);
-    let view_state = if cx.has_global::<ViewMenuState>() {
+    let mut view_state = if cx.has_global::<ViewMenuState>() {
         *cx.global::<ViewMenuState>()
     } else {
         ViewMenuState::default()
     };
+    view_state.multi_tab_enabled = crate::config::EditorSettings::multi_tab_enabled(cx);
+    view_state.snapshot_enabled = crate::config::EditorSettings::snapshot_recording_enabled(cx);
     let menus = build_menus_with_tab_setting(
         &crate::theme::active_theme_id(cx),
         &theme_entries,
@@ -1959,6 +1997,25 @@ pub(crate) fn open_workspace_window(cx: &mut App, folder: PathBuf) -> EditorHand
         let detail = format!("{}", folder.display());
         show_window_prompt(cx.active_window(), &title, &detail, cx);
         return open_editor_window(cx, String::new(), None);
+    }
+    // 打开文件夹时复用当前未使用的空白窗口，避免新窗口压在空白页上。
+    // 非空白窗口仍保留原文档，工作区在新窗口打开。
+    if let Some(window) = cx
+        .active_window()
+        .and_then(|window| window.downcast::<EditorTabs>())
+    {
+        let reusable = window.read_with(cx, |tabs, cx| {
+            (tabs.all_editor_entities().len() == 1)
+                .then(|| tabs.active_editor_entity())
+                .filter(|editor| editor.read_with(cx, |editor, cx| editor.is_blank_document(cx)))
+        });
+        if let Ok(Some(_)) = reusable {
+            let window_handle = AnyWindowHandle::from(window);
+            let _ = window.update(cx, move |tabs, window, cx| {
+                tabs.set_workspace_root(folder, window, cx);
+            });
+            return EditorHandle::from_any(window_handle);
+        }
     }
     let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
     let handle = cx
@@ -2449,6 +2506,12 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &ToggleWorkspace, cx| {
         dispatch_menu_action(&ToggleWorkspace, cx);
+    });
+    cx.on_action(|_: &ToggleMultiTabMode, cx| {
+        dispatch_menu_action(&ToggleMultiTabMode, cx);
+    });
+    cx.on_action(|_: &ToggleSnapshotRecording, cx| {
+        dispatch_menu_action(&ToggleSnapshotRecording, cx);
     });
     cx.on_action(|_: &ToggleViewMode, cx| {
         dispatch_menu_action(&ToggleViewMode, cx);
@@ -3101,18 +3164,22 @@ mod tests {
             typewriter_mode: true,
             source_view: true,
             workspace_open: true,
+            multi_tab_enabled: true,
+            snapshot_enabled: true,
         };
         let menus =
             super::build_menus_with_view_state(THEME_ID_DARK, &entries, &i18n_manager, &[], active);
         let view_items = &menus[VIEW_MENU_INDEX].items;
-        assert_eq!(view_items.len(), 5);
+        assert_eq!(view_items.len(), 7);
         assert!(view_items[0].is_checked());
         assert!(view_items[1].is_checked());
-        assert!(matches!(view_items[2], MenuItem::Separator));
-        assert_eq!(action_name(&view_items[3]), "Exit Focus Mode");
+        assert!(view_items[2].is_checked());
         assert!(view_items[3].is_checked());
-        assert_eq!(action_name(&view_items[4]), "Exit Typewriter Mode");
-        assert!(view_items[4].is_checked());
+        assert!(matches!(view_items[4], MenuItem::Separator));
+        assert_eq!(action_name(&view_items[5]), "Exit Focus Mode");
+        assert!(view_items[5].is_checked());
+        assert_eq!(action_name(&view_items[6]), "Exit Typewriter Mode");
+        assert!(view_items[6].is_checked());
 
         // 关闭后回到「切换…」文案且不勾选。
         let inactive = super::build_menus_with_view_state(
@@ -3124,8 +3191,8 @@ mod tests {
         );
         let view_items = &inactive[VIEW_MENU_INDEX].items;
         assert!(!view_items[0].is_checked());
-        assert_eq!(action_name(&view_items[3]), "Toggle Focus Mode");
-        assert!(!view_items[3].is_checked());
-        assert_eq!(action_name(&view_items[4]), "Toggle Typewriter Mode");
+        assert_eq!(action_name(&view_items[5]), "Toggle Focus Mode");
+        assert!(!view_items[5].is_checked());
+        assert_eq!(action_name(&view_items[6]), "Toggle Typewriter Mode");
     }
 }

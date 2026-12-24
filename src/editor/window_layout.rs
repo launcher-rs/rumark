@@ -406,12 +406,17 @@ impl Editor {
             typewriter_mode: self.typewriter_mode,
             source_view: matches!(self.view_mode, ViewMode::Source),
             workspace_open: self.workspace.is_open,
+            multi_tab_enabled: false,
+            snapshot_enabled: false,
         }
     }
 
     /// 把当前视图开关同步到全局菜单（勾选与「退出…」文案随之更新）。
     pub(super) fn sync_view_menu(&self, cx: &mut Context<Self>) {
-        crate::app_menu::sync_view_menu_state(cx, self.view_menu_state());
+        let mut state = self.view_menu_state();
+        state.multi_tab_enabled = crate::config::EditorSettings::multi_tab_enabled(cx);
+        state.snapshot_enabled = crate::config::EditorSettings::snapshot_recording_enabled(cx);
+        crate::app_menu::sync_view_menu_state(cx, state);
     }
 
     /// 切换专注模式（隐藏标题栏 / 工作区 / 大纲 / 状态栏，只留正文）。

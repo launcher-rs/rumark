@@ -1938,7 +1938,14 @@ impl Render for Editor {
         };
         // 多标签窗口在标题栏下方插入标签条；专注模式下连同标题栏一起隐藏。
         #[cfg(not(target_os = "android"))]
-        let base = if !self.focus_mode && crate::config::EditorSettings::multi_tab_enabled(cx) {
+        let existing_multiple_tabs = self
+            .tabs_host
+            .as_ref()
+            .and_then(|host| host.upgrade())
+            .is_some_and(|host| host.read(cx).has_multiple_tabs());
+        let base = if !self.focus_mode
+            && (crate::config::EditorSettings::multi_tab_enabled(cx) || existing_multiple_tabs)
+        {
             if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
                 base.child(super::tabs::render_tab_strip(
                     &host, self, &theme, &i18n, cx,
@@ -1971,10 +1978,7 @@ impl Render for Editor {
                 cx.listener(Self::on_workspace_panel_resize_up),
             );
         #[cfg(not(target_os = "android"))]
-        if self.tabs_host.is_some()
-            && crate::config::EditorSettings::multi_tab_enabled(cx)
-            && self.workspace.is_open
-        {
+        if self.tabs_host.is_some() && self.workspace.is_open {
             let rail = div()
                 .id("tab-navigation-rail")
                 .w(px(38.0))

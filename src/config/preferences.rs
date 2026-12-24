@@ -482,6 +482,28 @@ impl EditorSettings {
             .unwrap_or(false)
     }
 
+    pub(crate) fn snapshot_recording_enabled(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .map(|settings| settings.snapshot_enabled)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_multi_tab_enabled(cx: &mut App, enabled: bool) {
+        if let Ok(mut preferences) = read_app_preferences() {
+            preferences.multi_tab_enabled = enabled;
+            let _ = save_app_preferences(&preferences);
+        }
+        cx.update_global::<Self, _>(|settings, _| settings.multi_tab_enabled = enabled);
+    }
+
+    pub(crate) fn set_snapshot_enabled(cx: &mut App, enabled: bool) {
+        if let Ok(mut preferences) = read_app_preferences() {
+            preferences.snapshot_enabled = enabled;
+            let _ = save_app_preferences(&preferences);
+        }
+        cx.update_global::<Self, _>(|settings, _| settings.snapshot_enabled = enabled);
+    }
+
     /// 测试用：切换多标签开关并保留其它全局设置。
     #[cfg(test)]
     pub(crate) fn set_multi_tab_enabled_for_test(cx: &mut App, enabled: bool) {

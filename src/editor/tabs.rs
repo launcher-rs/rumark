@@ -73,7 +73,7 @@ impl EditorTabs {
         tabs_state
     }
 
-    /// 以「打开文件夹」建立工作区窗口：首个标签为空白文档，工作区根锁定为 `folder`，侧栏默认收起。
+    /// 以「打开文件夹」建立工作区窗口：首个标签为空白文档，工作区根锁定为 `folder`，并显示文件树。
     pub(crate) fn new_with_workspace(
         window_handle: AnyWindowHandle,
         folder: PathBuf,
@@ -81,13 +81,33 @@ impl EditorTabs {
     ) -> Self {
         let mut tabs_state = Self::new(window_handle, String::new(), None, cx);
         tabs_state.workspace_root = Some(folder.clone());
-        tabs_state.workspace_is_open = false;
+        tabs_state.workspace_is_open = true;
         let child = tabs_state.active_editor_entity();
         child.update(cx, |editor, cx| {
-            editor.apply_window_workspace(Some(folder), false, cx);
+            editor.apply_window_workspace(Some(folder), true, cx);
             editor.workspace.panel_section = tabs_state.workspace_panel_section;
         });
         tabs_state
+    }
+
+    /// 在当前空白窗口中建立工作区并立即显示文件树。
+    pub(crate) fn set_workspace_root(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_root = Some(folder.clone());
+        self.workspace_is_open = true;
+        self.workspace_panel_section = WorkspacePanelSection::Files;
+        let child = self.active_editor_entity();
+        child.update(cx, |editor, cx| {
+            editor.workspace.panel_section = WorkspacePanelSection::Files;
+            editor.apply_window_workspace(Some(folder), true, cx);
+            editor.sync_view_menu(cx);
+        });
+        window.activate_window();
+        cx.notify();
     }
 
     /// 窗口级工作区根目录（仅「打开文件夹」建立，锁定后不变）。
@@ -105,8 +125,15 @@ impl EditorTabs {
     /// 切换侧栏开关：有文件夹工作区时显示文件树，无文件夹时显示当前文档的快照版本。
     pub(crate) fn toggle_workspace_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_is_open = !self.workspace_is_open;
+        if self.workspace_is_open
+            && !crate::config::EditorSettings::multi_tab_enabled(cx)
+            && self.workspace_root.is_none()
+        {
+            self.workspace_panel_section = WorkspacePanelSection::Snapshots;
+        }
         let child = self.active_editor_entity();
         child.update(cx, |editor, cx| {
+            editor.workspace.panel_section = self.workspace_panel_section;
             editor.apply_window_workspace(self.workspace_root.clone(), self.workspace_is_open, cx);
             editor.sync_view_menu(cx);
         });
@@ -154,6 +181,10 @@ impl EditorTabs {
     #[cfg(test)]
     pub(crate) fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    pub(crate) fn has_multiple_tabs(&self) -> bool {
+        self.tabs.len() > 1
     }
 
     /// 所有标签的子编辑器实体（跨标签查找已打开文件、双向链接根目录汇总用）。
@@ -513,6 +544,32 @@ impl EditorTabs {
         });
 
         if self.tabs.is_empty() {
+            if let Some(root) = self.workspace_root.clone() {
+                // 工作区窗口即使关闭了最后一个文档标签，也保留文件树和窗口；
+                // 空白标签承接后续的新建/打开操作。
+                self.active = 0;
+                let editor =
+                    self.push_child_editor(cx, |cx| Editor::from_markdown(cx, String::new(), None));
+                let is_open = self.workspace_is_open;
+                let panel_section = self.workspace_panel_section;
+                editor.update(cx, |editor, cx| {
+                    editor.workspace.panel_section = panel_section;
+                    editor.apply_window_workspace(Some(root), is_open, cx);
+                });
+                let window_handle = self.window_handle;
+                cx.defer(move |app| {
+                    editor.update(app, |editor, cx| {
+                        editor.prepare_tab_activate_focus_only(cx);
+                        cx.notify();
+                    });
+                    let _ = window_handle.update(app, |_root, window, _app| {
+                        window.set_window_edited(false);
+                        window.activate_window();
+                    });
+                });
+                cx.notify();
+                return;
+            }
             let window_handle = self.window_handle;
             cx.defer(move |app| {
                 let _ = window_handle.update(app, |_root, window, _app| {
@@ -977,24 +1034,29 @@ pub(crate) fn render_tab_strip(
                 .track_scroll(&scroll_handle)
                 .children(tab_items),
         )
-        .child(
-            div()
-                .id("editor-tab-new")
-                .w(px(TAB_BAR_HEIGHT))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(d.titlebar_menu_text_size + 3.0))
-                .text_color(theme.muted_foreground)
-                .child("+")
-                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                    cx.stop_propagation();
-                    host_new.update(cx, |host, cx| {
-                        host.add_blank_tab(window, cx);
-                    });
-                }),
+        .when(
+            crate::config::EditorSettings::multi_tab_enabled(cx),
+            |this| {
+                this.child(
+                    div()
+                        .id("editor-tab-new")
+                        .w(px(TAB_BAR_HEIGHT))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(d.titlebar_menu_text_size + 3.0))
+                        .text_color(theme.muted_foreground)
+                        .child("+")
+                        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                            cx.stop_propagation();
+                            host_new.update(cx, |host, cx| {
+                                host.add_blank_tab(window, cx);
+                            });
+                        }),
+                )
+            },
         )
         .into_any_element()
 }

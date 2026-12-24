@@ -98,10 +98,15 @@ impl Editor {
         let i18n = cx.global::<I18nManager>().snapshot();
         let view_menu_name = i18n.t("menu_view", &[]);
         if menu.name.as_ref() == view_menu_name.as_str() {
-            menu.items = crate::app_menu::build_view_items(&i18n, self.view_menu_state())
-                .into_iter()
-                .map(MenuItem::owned)
-                .collect();
+            menu.items = crate::app_menu::build_view_items(
+                &i18n,
+                self.view_menu_state(),
+                crate::config::EditorSettings::multi_tab_enabled(cx),
+                crate::config::EditorSettings::snapshot_recording_enabled(cx),
+            )
+            .into_iter()
+            .map(MenuItem::owned)
+            .collect();
         }
 
         // 从文档切到菜单时记下焦点，整组菜单收起后归还。

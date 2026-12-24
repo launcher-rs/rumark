@@ -1,7 +1,7 @@
 # Rumark（茹墨）：单 crate 桌面 + Web 双平台；[profile.*] 只能定义在 workspace 根。
 [package]
 name = "rumark"
-version = "0.2.11"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Rumark（茹墨）：基于 rgpui 的块式 Markdown 编辑器"
