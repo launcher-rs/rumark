@@ -6,6 +6,8 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Rumark（茹墨）：基于 rgpui 的块式 Markdown 编辑器"
 repository = "https://github.com/launcher-rs/rumark"
+# crate 含 rumark 与 mermaid_wasm 两个 bin；直接 `cargo run` 默认启动编辑器主程序。
+default-run = "rumark"
 
 # 单一 crate 隐式构成 workspace；显式声明以固定 resolver 版本。
 [workspace]
