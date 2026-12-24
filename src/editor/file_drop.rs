@@ -41,6 +41,11 @@ impl Editor {
             .cloned()
     }
 
+    /// 从拖放路径列表中取出第一个文件夹路径（拖入文件夹即建立工作区）。
+    pub(super) fn first_dropped_directory_path(paths: &[PathBuf]) -> Option<PathBuf> {
+        paths.iter().find(|path| path.is_dir()).cloned()
+    }
+
     /// 判断路径是否为可导入的 HTML 文件（`html`/`htm` 后缀）。
     pub(super) fn is_html_file_path(path: &Path) -> bool {
         path.is_file()
@@ -92,6 +97,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 拖入文件夹 = IDE 式「打开文件夹」：新开一个窗口并以其为工作区根。
+        // 延迟到当前窗口事件处理结束后建窗，避免在拖放回调栈内重入窗口创建。
+        if let Some(folder) = Self::first_dropped_directory_path(paths.paths()) {
+            cx.defer(move |app| {
+                crate::app_menu::open_workspace_window(app, folder);
+            });
+            return;
+        }
         if let Some(path) = Self::first_dropped_html_path(paths.paths()) {
             self.open_dropped_html(path, window, cx);
             return;

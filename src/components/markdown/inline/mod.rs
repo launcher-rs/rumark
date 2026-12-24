@@ -800,9 +800,11 @@ impl InlineTextTree {
 
     /// 是否含混合行内视觉。
     pub(crate) fn has_mixed_inline_visuals(&self) -> bool {
-        self.fragments
-            .iter()
-            .any(|fragment| fragment.math.is_some() || fragment.style.has_script())
+        self.fragments.iter().any(|fragment| {
+            fragment.math.is_some()
+                || fragment.style.has_script()
+                || (!fragment.style.code && fragment.text.contains("!["))
+        })
     }
 
     /// 是否含脚注引用。

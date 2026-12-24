@@ -320,6 +320,19 @@ impl Editor {
                             );
                         })
                         .detach();
+                    // 快照在后台落盘，稍后失效侧栏缓存让新保存点及时出现。
+                    let editor_weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        if let Some(editor) = editor_weak.upgrade() {
+                            editor.update(cx, |editor, cx| {
+                                editor.invalidate_workspace_snapshots(cx);
+                            });
+                        }
+                    })
+                    .detach();
                 }
                 // 写盘期间若又发生编辑，保留脏标记，让下一次保存覆盖新内容。
                 let changed_during_write = self.serialized_document_text(cx) != written_markdown;

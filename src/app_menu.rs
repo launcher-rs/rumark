@@ -12,7 +12,7 @@ use crate::components::{
     AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
     CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
     ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
-    NewWindow, NoRecentFiles, OpenFile, OpenPreferences, OpenRecentFile, PublishToBlog,
+    NewWindow, NoRecentFiles, OpenFile, OpenFolder, OpenPreferences, OpenRecentFile, PublishToBlog,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectNextTab,
     SelectPreviousTab, SelectTheme, ShowAbout, ShowAttachments, ShowVersionHistory,
     ToggleFocusMode, ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
@@ -488,6 +488,28 @@ pub(crate) fn show_read_failure_prompt(
 /// 返回是否已复用当前窗口（`false` 表示调用方应改为新建窗口）。
 /// 读取失败时不会改动窗口状态，交由调用方按新建窗口路径统一报错。
 fn try_load_into_active_blank_window(cx: &mut App, path: &Path) -> bool {
+    #[cfg(not(target_os = "android"))]
+    if let Some(window) = cx
+        .active_window()
+        .and_then(|window| window.downcast::<EditorTabs>())
+    {
+        // 关闭多标签时，尚未编辑的空白窗口应就地载入文件，而不是额外留一个空窗。
+        let target = window.read_with(cx, |tabs, cx| {
+            (tabs.all_editor_entities().len() == 1)
+                .then(|| tabs.active_editor_entity())
+                .filter(|editor| editor.read_with(cx, |editor, cx| editor.is_blank_document(cx)))
+        });
+        let Ok(Some(editor_entity)) = target else {
+            return false;
+        };
+        let path = path.to_path_buf();
+        let window_handle: AnyWindowHandle = window.into();
+        editor_entity.update(cx, |editor, cx| {
+            editor.load_document_from_path_async(path, window_handle, cx);
+        });
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+        return true;
+    }
     let Some(window) = cx
         .active_window()
         .and_then(|window| window.downcast::<Editor>())
@@ -528,8 +550,8 @@ pub(crate) fn open_file_preferring_blank_window(
     cx.spawn(async move |cx| {
         cx.update(move |cx| {
             #[cfg(not(target_os = "android"))]
-            {
-                // 活动窗口是多标签窗口时，按标签策略打开（已在其它标签打开则切过去，
+            if crate::config::EditorSettings::multi_tab_enabled(cx) {
+                // 启用多标签时，活动窗口是多标签窗口则按标签策略打开（已在其它标签打开则切过去，
                 // 空白标签就地载入，否则在当前窗口新开一个标签）。
                 let target_tabs = cx
                     .active_window()
@@ -561,7 +583,7 @@ pub(crate) fn open_file_preferring_blank_window(
 }
 
 /// 记录最近文件并刷新菜单与窗口。
-fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
+pub(crate) fn record_recent_file_and_refresh(path: &Path, cx: &mut App) {
     if record_recent_file(path).is_err() {
         return;
     }
@@ -1200,6 +1222,8 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         open_editor_window(cx, String::new(), None);
     } else if action.as_any().is::<OpenFile>() {
         prompt_and_open_files(cx);
+    } else if action.as_any().is::<OpenFolder>() {
+        prompt_and_open_folder(cx);
     } else if action.as_any().is::<ImportHtml>() {
         prompt_and_import_html(cx);
     } else if action.as_any().is::<ImportDocx>() {
@@ -1388,12 +1412,31 @@ fn build_menus(
 }
 
 /// 按主题、语言、最近文件与当前视图状态构造全部菜单。
+#[cfg(test)]
 fn build_menus_with_view_state(
     active_theme_id: &str,
     theme_entries: &[crate::theme::ThemeCatalogEntry],
     i18n_manager: &I18nManager,
     recent_files: &[PathBuf],
     view_state: ViewMenuState,
+) -> Vec<Menu> {
+    build_menus_with_tab_setting(
+        active_theme_id,
+        theme_entries,
+        i18n_manager,
+        recent_files,
+        view_state,
+        true,
+    )
+}
+
+fn build_menus_with_tab_setting(
+    active_theme_id: &str,
+    theme_entries: &[crate::theme::ThemeCatalogEntry],
+    i18n_manager: &I18nManager,
+    recent_files: &[PathBuf],
+    view_state: ViewMenuState,
+    multi_tab_enabled: bool,
 ) -> Vec<Menu> {
     let theme_action = |entry: &crate::theme::ThemeCatalogEntry| -> MenuItem {
         let label = if entry.id.as_str() == active_theme_id {
@@ -1504,7 +1547,7 @@ fn build_menus_with_view_state(
                 items: vec![
                     MenuItem::action(
                         i18n_manager.t(
-                            if cfg!(target_os = "android") {
+                            if cfg!(target_os = "android") || !multi_tab_enabled {
                                 "menu_file_new_document"
                             } else {
                                 "menu_file_new_tab"
@@ -1516,7 +1559,7 @@ fn build_menus_with_view_state(
                     MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
                     MenuItem::action(
                         i18n_manager.t(
-                            if cfg!(target_os = "android") {
+                            if cfg!(target_os = "android") || !multi_tab_enabled {
                                 "menu_file_close_window"
                             } else {
                                 "menu_file_close_tab"
@@ -1526,8 +1569,21 @@ fn build_menus_with_view_state(
                         CloseWindow,
                     ),
                     MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
-                    MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
-                    MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
+                    MenuItem::action(i18n_manager.t("menu_file_open_folder", &[]), OpenFolder),
+                    MenuItem::submenu(Menu {
+                        disabled: false,
+                        name: i18n_manager.t("menu_file_import", &[]).into(),
+                        items: vec![
+                            MenuItem::action(
+                                i18n_manager.t("menu_file_import_html", &[]),
+                                ImportHtml,
+                            ),
+                            MenuItem::action(
+                                i18n_manager.t("menu_file_import_docx", &[]),
+                                ImportDocx,
+                            ),
+                        ],
+                    }),
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_file_recent", &[]).into(),
@@ -1606,7 +1662,7 @@ fn build_menus_with_view_state(
             items: vec![
                 MenuItem::action(
                     i18n_manager.t(
-                        if cfg!(target_os = "android") {
+                        if cfg!(target_os = "android") || !multi_tab_enabled {
                             "menu_file_new_document"
                         } else {
                             "menu_file_new_tab"
@@ -1618,7 +1674,7 @@ fn build_menus_with_view_state(
                 MenuItem::action(i18n_manager.t("menu_file_new_window", &[]), NewWindow),
                 MenuItem::action(
                     i18n_manager.t(
-                        if cfg!(target_os = "android") {
+                        if cfg!(target_os = "android") || !multi_tab_enabled {
                             "menu_file_close_window"
                         } else {
                             "menu_file_close_tab"
@@ -1628,8 +1684,15 @@ fn build_menus_with_view_state(
                     CloseWindow,
                 ),
                 MenuItem::action(i18n_manager.t("menu_file_open", &[]), OpenFile),
-                MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
-                MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
+                MenuItem::action(i18n_manager.t("menu_file_open_folder", &[]), OpenFolder),
+                MenuItem::submenu(Menu {
+                    disabled: false,
+                    name: i18n_manager.t("menu_file_import", &[]).into(),
+                    items: vec![
+                        MenuItem::action(i18n_manager.t("menu_file_import_html", &[]), ImportHtml),
+                        MenuItem::action(i18n_manager.t("menu_file_import_docx", &[]), ImportDocx),
+                    ],
+                }),
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_file_recent", &[]).into(),
@@ -1742,6 +1805,18 @@ fn build_menus_with_view_state(
     let view_items = build_view_items(&i18n_manager.snapshot(), view_state);
 
     let mut menus = initial_menus;
+    if !multi_tab_enabled {
+        for menu in &mut menus {
+            if menu.name.as_ref() == i18n_manager.t("menu_file", &[]) {
+                menu.items.retain(|item| {
+                    !matches!(item, MenuItem::Action { action, .. }
+                        if action.as_any().is::<SelectNextTab>()
+                            || action.as_any().is::<SelectPreviousTab>()
+                            || action.as_any().is::<OpenFolder>())
+                });
+            }
+        }
+    }
     menus.extend([
         Menu {
             disabled: false,
@@ -1776,12 +1851,13 @@ pub(crate) fn install_menus(cx: &mut App) {
     } else {
         ViewMenuState::default()
     };
-    let menus = build_menus_with_view_state(
+    let menus = build_menus_with_tab_setting(
         &crate::theme::active_theme_id(cx),
         &theme_entries,
         cx.global::<I18nManager>(),
         &recent_files,
         view_state,
+        crate::config::EditorSettings::multi_tab_enabled(cx),
     );
     #[cfg(target_os = "android")]
     {
@@ -1832,6 +1908,84 @@ fn prompt_and_open_files_with_error_window(cx: &mut App, error_window: Option<An
         Ok(Ok(None)) | Err(_) => {}
     })
     .detach();
+}
+
+/// 弹出文件夹选择框，以所选文件夹为新窗口建立工作区。
+///
+/// 工作区遵循 IDE 语义：单个文件只是普通标签，只有显式「打开文件夹」才建立工作区。
+pub(crate) fn prompt_and_open_folder(cx: &mut App) {
+    let prompt_title = cx
+        .global::<I18nManager>()
+        .t("dialog_open_folder_prompt", &[]);
+    let prompt = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(prompt_title.into()),
+    });
+
+    cx.spawn(async move |cx| match prompt.await {
+        Ok(Ok(Some(mut paths))) => {
+            if let Some(folder) = paths.drain(..).next() {
+                cx.update(move |cx| {
+                    open_workspace_window(cx, folder.into());
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            let detail = err.to_string();
+            cx.update(move |cx| {
+                let title = cx
+                    .global::<I18nManager>()
+                    .snapshot()
+                    .t("message_open_failed", &[]);
+                show_window_prompt(cx.active_window(), &title, &detail, cx);
+            });
+        }
+        Ok(Ok(None)) | Err(_) => {}
+    })
+    .detach();
+}
+
+/// 以指定文件夹为工作区根打开一个新窗口（仅桌面多标签形态建立工作区；
+/// Android 单窗口沿用普通打开流程）。
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_workspace_window(cx: &mut App, folder: PathBuf) -> EditorHandle {
+    if !folder.is_dir() {
+        let title = cx
+            .global::<I18nManager>()
+            .snapshot()
+            .t("message_open_failed", &[]);
+        let detail = format!("{}", folder.display());
+        show_window_prompt(cx.active_window(), &title, &detail, cx);
+        return open_editor_window(cx, String::new(), None);
+    }
+    let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
+    let handle = cx
+        .open_window(rumark_window_options(bounds), move |window, cx| {
+            let window_handle = window.window_handle();
+            cx.new(move |cx| EditorTabs::new_with_workspace(window_handle, folder, cx))
+        })
+        .expect("newly opened workspace window should be created");
+    handle
+        .update(cx, |tabs, window, cx| {
+            window.activate_window();
+            tabs.force_install_close_guard(window, cx);
+            let editor = tabs.active_editor_entity();
+            editor.update(cx, |editor, cx| {
+                show_pending_config_recovery(cx, window);
+                crate::app_menu::sync_view_menu_state(cx, editor.view_menu_state());
+                cx.notify();
+            });
+        })
+        .expect("newly opened workspace window should be updateable");
+    EditorHandle::from_any(handle.into())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn open_workspace_window(cx: &mut App, folder: PathBuf) -> EditorHandle {
+    let _ = folder;
+    open_editor_window(cx, String::new(), None)
 }
 
 /// 弹出文件选择框并导入所选 HTML 文件为 Markdown 文档。
@@ -1965,6 +2119,11 @@ fn prompt_and_import_docx(cx: &mut App) {
 /// 桌面端在当前活动多标签窗口（若无则取最近的多标签窗口）新增一个空白标签。
 #[cfg(not(target_os = "android"))]
 fn request_new_blank_tab(cx: &mut App) {
+    // 关闭多标签时「新建」等同开一个独立空白窗口。
+    if !crate::config::EditorSettings::multi_tab_enabled(cx) {
+        open_editor_window(cx, String::new(), None);
+        return;
+    }
     let target = cx
         .active_window()
         .and_then(|window| window.downcast::<EditorTabs>())
@@ -2203,6 +2362,9 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.on_action(|_: &OpenFile, cx| {
         dispatch_menu_action(&OpenFile, cx);
+    });
+    cx.on_action(|_: &OpenFolder, cx| {
+        dispatch_menu_action(&OpenFolder, cx);
     });
     cx.on_action(|_: &ImportHtml, cx| {
         dispatch_menu_action(&ImportHtml, cx);
@@ -2570,13 +2732,15 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(action_name(&menus[0].items[1]), "新建窗口");
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[4]), "导入 HTML 为 Markdown");
+        let import_item = &menus[1].items[5];
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[4]), "导入 HTML 为 Markdown");
-        #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[5]), "导入 Word 为 Markdown");
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[5]), "导入 Word 为 Markdown");
+        let import_item = &menus[0].items[5];
+        let MenuItem::Submenu(import_menu) = import_item else {
+            panic!("导入菜单应为二级菜单");
+        };
+        assert_eq!(import_menu.name.as_ref(), "导入");
+        assert_eq!(action_name(&import_menu.items[0]), "导入 HTML 为 Markdown");
+        assert_eq!(action_name(&import_menu.items[1]), "导入 Word 为 Markdown");
         assert_eq!(
             action_name(&menus[LANGUAGE_MENU_INDEX].items[0]),
             "✓ 简体中文"

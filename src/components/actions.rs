@@ -58,6 +58,7 @@ actions!(
         ImportHtml,
         ImportDocx,
         OpenPreferences,
+        OpenFolder,
         NoRecentFiles,
         ClearRecentFiles,
         SaveDocumentAs,

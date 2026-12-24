@@ -296,7 +296,7 @@ impl AttachmentsWindow {
 }
 
 /// 把字节数格式化成易读大小。
-fn format_file_size(bytes: u64) -> String {
+pub(super) fn format_file_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     let value = bytes as f64;
     if value < KB {
@@ -498,20 +498,35 @@ impl Render for AttachmentsWindow {
 impl Editor {
     /// 打开附件管理窗口（列出当前文档引用的本地图片并可重命名）。
     pub(crate) fn open_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some() {
+            self.defer_host_select_sidebar_panel(
+                super::workspace::WorkspacePanelSection::Attachments,
+                window,
+                cx,
+            );
+            return;
+        }
         let markdown = self.serialized_document_text(cx);
         let base_dir = self.image_base_dir();
         let editor = cx.entity().downgrade();
-        let bounds = Bounds::centered(None, size(px(760.0), px(520.0)), cx);
-        let handle = cx.open_window(
-            crate::app_menu::rumark_window_options(bounds),
-            move |window, cx| {
-                cx.new(|cx| AttachmentsWindow::new(editor, base_dir, &markdown, window, cx))
-            },
-        );
-        if let Ok(handle) = handle {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-        }
         let _ = window;
+        // 与版本历史一致：侧栏按钮点击仍在事件分发栈中，Windows 上同步建窗会卡住 UI 线程。
+        cx.spawn(async move |_this, cx| {
+            cx.update(move |cx| {
+                let bounds = Bounds::centered(None, size(px(760.0), px(520.0)), cx);
+                let handle = cx.open_window(
+                    crate::app_menu::rumark_window_options(bounds),
+                    move |window, cx| {
+                        cx.new(|cx| AttachmentsWindow::new(editor, base_dir, &markdown, window, cx))
+                    },
+                );
+                if let Ok(handle) = handle {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+            });
+        })
+        .detach();
     }
 }
 

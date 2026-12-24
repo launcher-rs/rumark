@@ -9,11 +9,12 @@ use anyhow::Result;
 use futures::StreamExt as _;
 use rgpui::input_ui::{Input, InputEvent, InputState};
 use rgpui::list::ListItem;
-use rgpui::menu::{ContextMenuExt, PopupMenuItem};
+use rgpui::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use rgpui::*;
 
+use super::version_history::{SnapshotEntry, list_snapshots, now_millis, snapshot_age_label};
 use super::{BlockKind, Editor, PendingReveal, SelectionUndoSnapshot};
 use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::ThemeDimensions;
@@ -32,6 +33,66 @@ const CONTENT_MIN_WIDTH_WITH_BOTH_PANELS: f32 = 360.0;
 const SIDE_PANEL_MIN_WIDTH_WITH_BOTH: f32 = 140.0;
 const WORKSPACE_ROW_HEIGHT: f32 = 28.0;
 const WORKSPACE_ROW_INDENT: f32 = 18.0;
+
+#[derive(Clone)]
+enum SnapshotCleanupScope {
+    Document(PathBuf),
+    All,
+}
+
+fn request_snapshot_cleanup(
+    editor: WeakEntity<Editor>,
+    scope: SnapshotCleanupScope,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let i18n = cx.global::<I18nManager>().snapshot();
+    let (title_key, detail_key) = match &scope {
+        SnapshotCleanupScope::Document(_) => (
+            "version_history_delete_document",
+            "version_history_delete_document_detail",
+        ),
+        SnapshotCleanupScope::All => (
+            "version_history_delete_all",
+            "version_history_delete_all_detail",
+        ),
+    };
+    let title = i18n.t(title_key, &[]);
+    let detail = i18n.t(detail_key, &[]);
+    let cancel = i18n.t("pref_cancel", &[]);
+    let confirm = i18n.t("version_history_confirm_delete", &[]);
+    let prompt = window.prompt(
+        PromptLevel::Warning,
+        &title,
+        Some(&detail),
+        &[cancel.as_str(), confirm.as_str()],
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if prompt.await.ok() != Some(1) {
+            return;
+        }
+        let _ = cx.update(|cx| {
+            if let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() {
+                match scope {
+                    SnapshotCleanupScope::Document(path) => {
+                        let _ = super::version_history::delete_document_snapshots(&dirs, &path);
+                    }
+                    SnapshotCleanupScope::All => {
+                        let _ = super::version_history::delete_all_snapshots(&dirs);
+                    }
+                }
+            }
+            if let Some(editor) = editor.upgrade() {
+                let _ = editor.update(cx, |editor, cx| {
+                    editor.invalidate_workspace_snapshots(cx);
+                    editor.sync_workspace_snapshots();
+                });
+            }
+        });
+    })
+    .detach();
+}
 /// 工作区扫描的最大递归深度：深层目录不再展开，避免卡住 UI。
 const WORKSPACE_SCAN_MAX_DEPTH: usize = 12;
 /// 单个目录最多读取的条目数，超大目录只取前一批。
@@ -246,7 +307,9 @@ enum WorkspaceSelection {
 pub(super) struct WorkspaceState {
     pub(super) is_open: bool,
     pub(super) outline_panel_open: bool,
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
+    /// 当前工作区侧栏显示的页面。
+    pub(super) panel_section: WorkspacePanelSection,
     file_tree: Option<WorkspaceTreeNode>,
     file_error: Option<String>,
     /// 文件树是否因条目过多被截断（仅显示前 `WORKSPACE_SCAN_MAX_ENTRIES` 项）。
@@ -263,12 +326,23 @@ pub(super) struct WorkspaceState {
     tags: Vec<(String, usize)>,
     /// 侧栏内的跨文件搜索视图；`None` 时面板显示文件树。
     pub(super) search: Option<WorkspaceSearchView>,
+    /// 无文件夹工作区时侧栏显示的当前文档快照缓存（按 `snapshots_key` 失效，避免每帧读盘）。
+    snapshots: Vec<SnapshotEntry>,
+    snapshots_key: Option<PathBuf>,
     /// 上次搜索用的查询词：重开搜索视图时回填并立即重搜。
     search_query_memory: String,
     /// 用户拖拽后的侧边栏宽度（`None` 表示跟随视口自动计算）。
     pub(super) panel_width: Option<f32>,
     /// 侧边栏拖拽会话（按下时的指针横坐标与起始宽度）。
     pub(super) resize_drag: Option<WorkspacePanelResizeDrag>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WorkspacePanelSection {
+    #[default]
+    Files,
+    Snapshots,
+    Attachments,
 }
 
 #[cfg(test)]
@@ -654,6 +728,12 @@ impl Editor {
 
     /// 开关工作区抽屉（打开时同步文件树与大纲）。
     pub(crate) fn toggle_workspace_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some() {
+            // 多标签窗口：侧栏属于窗口级，交给宿主统一切换（无文件夹工作区时显示快照）。
+            self.defer_host_toggle_workspace(window, cx);
+            return;
+        }
         let outline_open = self.workspace.outline_panel_open;
         if self.workspace.is_open {
             self.set_side_panels(false, outline_open);
@@ -701,6 +781,7 @@ impl Editor {
     /// 同一目录内切换文档时走“仅更新选中项”的快速路径，避免同步全量重扫目录卡 UI。
     pub(super) fn sync_workspace_after_document_path_change(&mut self, cx: &mut Context<Self>) {
         self.workspace.outline_key = None;
+        self.workspace.snapshots_key = None;
         if self.workspace.is_open {
             self.sync_workspace_models(cx);
             // 保存后 Front Matter 可能变化：文件树根目录不变时也要刷新标签。
@@ -710,13 +791,77 @@ impl Editor {
         }
     }
 
+    /// 按当前文档路径刷新侧栏快照列表（路径未变时直接命中缓存）。
+    pub(super) fn sync_workspace_snapshots(&mut self) {
+        let key = self.file_path.clone();
+        if self.workspace.snapshots_key == key {
+            return;
+        }
+        self.workspace.snapshots_key = key.clone();
+        self.workspace.snapshots = key
+            .and_then(|path| {
+                crate::config::RumarkConfigDirs::from_system()
+                    .ok()
+                    .map(|dirs| list_snapshots(&dirs, &path))
+            })
+            .unwrap_or_default();
+    }
+
+    /// 使侧栏快照缓存失效（后台保存点写入完成后调用，下次渲染重读）。
+    pub(super) fn invalidate_workspace_snapshots(&mut self, cx: &mut Context<Self>) {
+        self.workspace.snapshots_key = None;
+        cx.notify();
+    }
+
     /// 同步工作区文件树与大纲模型。
     fn sync_workspace_models(&mut self, cx: &mut Context<Self>) {
         self.sync_workspace_file_tree(cx);
         self.sync_workspace_outline(cx);
+        self.sync_workspace_snapshots();
+    }
+
+    /// 应用窗口级工作区状态（由 `EditorTabs` 下发，仅桌面多标签窗口调用）。
+    ///
+    /// 工作区根由「打开文件夹」显式建立并锁定，绝不随当前标签文档路径变化；
+    /// 侧栏开关同样窗口级共享。大纲状态保留在子编辑器自身，跟随当前标签文档。
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn apply_window_workspace(
+        &mut self,
+        root: Option<PathBuf>,
+        is_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let root_changed = self.workspace.root != root;
+        self.workspace.root = root;
+        self.workspace.is_open = is_open;
+        if is_open && (root_changed || self.workspace.file_tree.is_none()) {
+            self.workspace.file_tree = None;
+            self.workspace.file_error = None;
+            self.workspace.file_tree_truncated = false;
+            self.sync_workspace_after_document_path_change(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// 获取当前文件所在目录作为工作区根目录。
+    #[cfg(not(target_os = "android"))]
+    fn workspace_root_for_current_file(&self) -> Option<PathBuf> {
+        if self.tabs_host.is_some() {
+            // 多标签窗口：工作区根由窗口级「打开文件夹」锁定，绝不随文档路径推导。
+            return self.workspace.root.clone();
+        }
+        let file_path = self.file_path.as_ref()?;
+        if self.workspace.is_open
+            && let Some(root) = self.workspace.root.as_ref()
+            && file_path.starts_with(root)
+        {
+            return Some(root.clone());
+        }
+        file_path.parent().map(Path::to_path_buf)
+    }
+
+    #[cfg(target_os = "android")]
     fn workspace_root_for_current_file(&self) -> Option<PathBuf> {
         let file_path = self.file_path.as_ref()?;
         if self.workspace.is_open
@@ -1289,27 +1434,98 @@ impl Editor {
         }
 
         let d = &ThemeDimensions::DEFAULT;
+        let snapshots_mode = self.workspace.panel_section == WorkspacePanelSection::Snapshots
+            || (!crate::config::EditorSettings::multi_tab_enabled(cx)
+                && self.workspace.root.is_none());
+        let attachments_mode = self.workspace.panel_section == WorkspacePanelSection::Attachments;
+        if snapshots_mode {
+            self.sync_workspace_snapshots();
+        }
         let search_open = self.workspace.search.is_some();
-        let title = if search_open {
+        let title = if snapshots_mode {
+            i18n.t("workspace_tab_snapshots", &[])
+        } else if attachments_mode {
+            i18n.t("menu_file_attachments", &[])
+        } else if search_open {
             i18n.t("workspace_search_open", &[])
         } else {
             i18n.t("workspace_tab_files", &[])
         };
-        let body = if search_open {
+        let body = if snapshots_mode {
+            self.render_workspace_snapshots_view(theme, i18n, cx)
+        } else if attachments_mode {
+            self.render_workspace_attachments_view(theme, i18n, cx)
+        } else if search_open {
             self.render_workspace_search_view(theme, i18n, cx)
         } else {
             self.render_workspace_files_tree(theme, i18n, cx)
         };
         // 搜索视图打开时按钮变成「关闭搜索」：侧栏内视图没有窗口标题栏，
-        // 必须给出显式的退出方式。
-        let action_button = if search_open {
-            Button::new("workspace-search-close")
-                .label(i18n.t("workspace_search_close", &[]))
-                .on_click(cx.listener(|this, _, _, cx| this.close_workspace_search(cx)))
+        // 必须给出显式的退出方式。快照行本身会打开版本历史，不再重复放一个入口。
+        let action_button = if snapshots_mode {
+            let document_path = self.file_path.clone();
+            let editor = cx.entity().downgrade();
+            let manage_label = i18n.t("workspace_snapshots_manage", &[]);
+            let delete_document_label = i18n.t("version_history_delete_document", &[]);
+            let delete_all_label = i18n.t("version_history_delete_all", &[]);
+            let open_folder_label = i18n.t("version_history_open_folder", &[]);
+            Some(
+                Button::new("workspace-snapshots-manage")
+                    .label(manage_label)
+                    .secondary()
+                    .compact()
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        if let Some(path) = document_path.clone() {
+                            let editor = editor.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(delete_document_label.clone()).on_click(
+                                    move |_, window, cx| {
+                                        request_snapshot_cleanup(
+                                            editor.clone(),
+                                            SnapshotCleanupScope::Document(path.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            );
+                        }
+                        let editor_for_all = editor.clone();
+                        menu = menu.item(PopupMenuItem::new(delete_all_label.clone()).on_click(
+                            move |_, window, cx| {
+                                request_snapshot_cleanup(
+                                    editor_for_all.clone(),
+                                    SnapshotCleanupScope::All,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ));
+                        menu.item(PopupMenuItem::new(open_folder_label.clone()).on_click(
+                            |_, _, _| super::version_history::open_snapshot_folder_from_system(),
+                        ))
+                    })
+                    .into_any_element(),
+            )
+        } else if attachments_mode {
+            None
+        } else if search_open {
+            Some(
+                Button::new("workspace-search-close")
+                    .label(i18n.t("workspace_search_close", &[]))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_workspace_search(cx)))
+                    .into_any_element(),
+            )
         } else {
-            Button::new("workspace-search-open")
-                .label(i18n.t("workspace_search_open", &[]))
-                .on_click(cx.listener(|this, _, window, cx| this.open_workspace_search(window, cx)))
+            Some(
+                Button::new("workspace-search-open")
+                    .label(i18n.t("workspace_search_open", &[]))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_workspace_search(window, cx)),
+                    )
+                    .into_any_element(),
+            )
         };
 
         Some(
@@ -1337,12 +1553,168 @@ impl Editor {
                                 .items_center()
                                 .justify_between()
                                 .child(div().text_color(theme.foreground).child(title))
-                                .child(action_button),
+                                .when_some(action_button, |this, button| this.child(button)),
                         ),
                 )
                 .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// 无文件夹工作区时的侧栏内容：当前文档的保存点快照列表（点击打开版本历史并定位到该保存点）。
+    fn render_workspace_snapshots_view(
+        &mut self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let snapshot_enabled = cx
+            .try_global::<crate::config::EditorSettings>()
+            .map(|settings| settings.snapshot_enabled())
+            .unwrap_or(false);
+        if !snapshot_enabled {
+            let message = i18n.t("workspace_snapshots_disabled", &[]);
+            return self.render_workspace_empty_state("", message.as_str(), theme);
+        }
+        if self.file_path.is_none() {
+            let message = i18n.t("workspace_snapshots_no_file", &[]);
+            return self.render_workspace_empty_state("", message.as_str(), theme);
+        }
+        self.sync_workspace_snapshots();
+        if self.workspace.snapshots.is_empty() {
+            let message = i18n.t("version_history_empty", &[]);
+            return self.render_workspace_empty_state("", message.as_str(), theme);
+        }
+        let now = now_millis();
+        let rows = self
+            .workspace
+            .snapshots
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let age = snapshot_age_label(i18n, entry.millis, now);
+                div()
+                    .id(("workspace-snapshot", index))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.foreground)
+                            .child(SharedString::from(age)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(SharedString::from(entry.preview.clone())),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_version_history_with_selection(cx, index, false);
+                    }))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        div()
+            .id("workspace-snapshot-list")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .px(px(8.0))
+            .py(px(10.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// 将当前文档引用的本地图片直接列在侧栏中。
+    fn render_workspace_attachments_view(
+        &self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let markdown = self.serialized_document_text(cx);
+        let base_dir = self.image_base_dir();
+        let entries = super::attachments::collect_attachments(&markdown, base_dir.as_deref());
+        if entries.is_empty() {
+            let message = i18n.t("attachments_empty", &[]);
+            return self.render_workspace_empty_state("", message.as_str(), theme);
+        }
+        let rows = entries.into_iter().enumerate().map(|(index, entry)| {
+            let name = entry
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| entry.source.clone());
+            let status = if entry.exists {
+                entry
+                    .size
+                    .map(super::attachments::format_file_size)
+                    .unwrap_or_else(|| i18n.t("attachments_missing", &[]))
+            } else {
+                i18n.t("attachments_missing", &[])
+            };
+            div()
+                .id(("workspace-attachment", index))
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .hover(|this| this.bg(theme.border))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(SharedString::from(name)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(SharedString::from(entry.source)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(if entry.exists {
+                            theme.muted_foreground
+                        } else {
+                            theme.danger
+                        })
+                        .child(SharedString::from(status)),
+                )
+                .into_any_element()
+        });
+        div()
+            .id("workspace-attachments-list")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(8.0))
+            .py(px(10.0))
+            .children(rows)
+            .into_any_element()
     }
 
     /// 渲染侧栏搜索视图：查询框 + 选项 + 状态 + 结果列表。
@@ -1636,45 +2008,6 @@ impl Editor {
             .flex_col()
             .px(px(8.0))
             .py(px(10.0));
-        // 工具入口：版本历史与附件管理（各自开独立窗口，Android 单窗口下不提供）。
-        if cfg!(not(target_os = "android")) && self.file_path.is_some() {
-            panel =
-                panel.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(10.0))
-                        .pb(px(6.0))
-                        // 关闭快照后隐藏版本历史入口（重新开启即可管理旧快照）。
-                        .when(
-                            cx.try_global::<crate::config::EditorSettings>()
-                                .map(|settings| settings.snapshot_enabled())
-                                .unwrap_or(true),
-                            |this| {
-                                this.child(
-                                    Button::new("workspace-tool-history")
-                                        .label(i18n.t("menu_file_version_history", &[]))
-                                        .ghost()
-                                        .compact()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_version_history(cx)
-                                        })),
-                                )
-                            },
-                        )
-                        .child(
-                            Button::new("workspace-tool-attachments")
-                                .label(i18n.t("menu_file_attachments", &[]))
-                                .ghost()
-                                .compact()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_attachments(window, cx)
-                                })),
-                        ),
-                );
-        }
         if !self.workspace.tags.is_empty() {
             // 标签行：点击即按标签内容搜索，与侧栏搜索联动。
             let chips = self
@@ -2105,28 +2438,33 @@ fn read_file_head(path: &Path, limit: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buffer).into_owned())
 }
 
-/// 汇总工作区文档 Front Matter 里的标签及出现次数（按次数降序、名称升序）。
+/// 汇总当前文件夹下 Markdown 文档 Front Matter 里的标签及出现次数（按次数降序、名称升序）。
+///
+/// 只读取 `root` 的直接子文件，不递归遍历子目录：打开工作区时在主线程同步执行，
+/// 若按目录树深度递归，桌面等含大量文件的目录会长时间阻塞 UI（用户反馈「点击工作区就卡死」）。
+/// 同时以 `WORKSPACE_SCAN_MAX_ENTRIES` 限制实际遍历的条目总数，避免大文件夹卡顿。
 fn collect_workspace_tags(root: &Path) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return counts;
+    };
     let mut visited = 0usize;
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .max_depth(Some(WORKSPACE_SCAN_MAX_DEPTH))
-        .build();
-    for entry in walker {
+    for entry in entries {
         if visited >= WORKSPACE_SCAN_MAX_ENTRIES {
             break;
         }
         let Ok(entry) = entry else {
             continue;
         };
+        visited += 1;
         let path = entry.path();
-        if !path.is_file() || !is_markdown_file(path) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() || !is_markdown_file(&path) {
             continue;
         }
-        visited += 1;
-        let Some(head) = read_file_head(path, WORKSPACE_TAG_SCAN_HEAD_BYTES) else {
+        let Some(head) = read_file_head(&path, WORKSPACE_TAG_SCAN_HEAD_BYTES) else {
             continue;
         };
         for tag in crate::front_matter::document_tags(&head) {
@@ -2559,6 +2897,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rumark-tags-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("nested")).expect("create dirs");
         fs::write(root.join("a.md"), "---\ntags: [rust, 写作]\n---\n# A\n").expect("write a");
+        // 子目录里的文档不参与统计：只扫描当前文件夹直接文件，避免大目录递归卡死 UI。
         fs::write(
             root.join("nested").join("b.md"),
             "---\ntags:\n  - rust\n---\n",
@@ -2568,7 +2907,26 @@ mod tests {
         fs::write(root.join("d.txt"), "---\ntags: [rust]\n---").expect("write d");
 
         let tags = collect_workspace_tags(&root);
-        assert_eq!(tags, vec![("rust".to_string(), 2), ("写作".to_string(), 1)]);
+        assert_eq!(tags, vec![("rust".to_string(), 1), ("写作".to_string(), 1)]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_tag_collection_bounds_total_entries() {
+        // 每个文件都带唯一标签，验证遍历有硬上限，不随目录规模线性增长
+        // （回归：点击工作区时递归扫描大目录导致未响应）。
+        let root = std::env::temp_dir().join(format!("rumark-tags-bound-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create root");
+        for index in 0..WORKSPACE_SCAN_MAX_ENTRIES + 50 {
+            fs::write(
+                root.join(format!("f{index}.md")),
+                format!("---\ntags: [tag{index}]\n---\n"),
+            )
+            .expect("write md");
+        }
+
+        let tags = collect_workspace_tags(&root);
+        assert_eq!(tags.len(), WORKSPACE_SCAN_MAX_ENTRIES);
         let _ = fs::remove_dir_all(root);
     }
 

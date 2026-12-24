@@ -1938,7 +1938,7 @@ impl Render for Editor {
         };
         // 多标签窗口在标题栏下方插入标签条；专注模式下连同标题栏一起隐藏。
         #[cfg(not(target_os = "android"))]
-        let base = if !self.focus_mode {
+        let base = if !self.focus_mode && crate::config::EditorSettings::multi_tab_enabled(cx) {
             if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
                 base.child(super::tabs::render_tab_strip(
                     &host, self, &theme, &i18n, cx,
@@ -1970,6 +1970,151 @@ impl Render for Editor {
                 MouseButton::Left,
                 cx.listener(Self::on_workspace_panel_resize_up),
             );
+        #[cfg(not(target_os = "android"))]
+        if self.tabs_host.is_some()
+            && crate::config::EditorSettings::multi_tab_enabled(cx)
+            && self.workspace.is_open
+        {
+            let rail = div()
+                .id("tab-navigation-rail")
+                .w(px(38.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .py(px(8.0))
+                .bg(theme.title_bar)
+                .border_r(px(1.0))
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .id("tab-rail-workspace")
+                        .w(px(32.0))
+                        .h(px(42.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(
+                            if self.workspace.panel_section
+                                == super::workspace::WorkspacePanelSection::Files
+                            {
+                                theme.muted
+                            } else {
+                                theme.title_bar
+                            },
+                        )
+                        .text_color(theme.button_secondary_foreground)
+                        .hover(|this| this.bg(theme.button_secondary_hover))
+                        .child(Icon::new(IconName::FolderOpen).size(px(17.0)))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .child(i18n.t("workspace_nav_files", &[])),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|editor, _, window, cx| {
+                                editor.defer_host_select_sidebar_panel(
+                                    super::workspace::WorkspacePanelSection::Files,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("tab-rail-history")
+                        .w(px(32.0))
+                        .h(px(42.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(
+                            if self.workspace.panel_section
+                                == super::workspace::WorkspacePanelSection::Snapshots
+                            {
+                                theme.muted
+                            } else {
+                                theme.title_bar
+                            },
+                        )
+                        .text_color(theme.button_secondary_foreground)
+                        .hover(|this| this.bg(theme.button_secondary_hover))
+                        .child(Icon::new(IconName::Calendar).size(px(17.0)))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .child(i18n.t("workspace_nav_snapshots", &[])),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|editor, _, window, cx| {
+                                editor.defer_host_select_sidebar_panel(
+                                    super::workspace::WorkspacePanelSection::Snapshots,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("tab-rail-attachments")
+                        .w(px(32.0))
+                        .h(px(42.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(
+                            if self.workspace.panel_section
+                                == super::workspace::WorkspacePanelSection::Attachments
+                            {
+                                theme.muted
+                            } else {
+                                theme.title_bar
+                            },
+                        )
+                        .text_color(theme.button_secondary_foreground)
+                        .hover(|this| this.bg(theme.button_secondary_hover))
+                        .child(
+                            svg()
+                                .data(include_bytes!("../../assets/paperclip.svg"))
+                                .size(px(17.0))
+                                .text_color(theme.button_secondary_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .child(i18n.t("workspace_nav_attachments", &[])),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|editor, _, window, cx| {
+                                editor.defer_host_select_sidebar_panel(
+                                    super::workspace::WorkspacePanelSection::Attachments,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
+                );
+            main_content = main_content.child(rail);
+        }
         if !compact_layout
             && let Some(workspace_panel) =
                 self.render_workspace_panel(&theme, &i18n, workspace_width, window, cx)

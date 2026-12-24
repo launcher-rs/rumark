@@ -317,7 +317,9 @@ pub(crate) struct AppPreferences {
     pub(crate) font_size: f32,
     /// 界面与导出的字体族（空串表示跟随系统默认）。
     pub(crate) font_family: String,
-    /// 是否记录版本快照（默认开启）。
+    /// 是否启用桌面多标签页（关闭时一个文件一个窗口）。
+    pub(crate) multi_tab_enabled: bool,
+    /// 是否记录版本快照（默认关闭）。
     pub(crate) snapshot_enabled: bool,
     /// 每个文档最多保留的快照数。
     pub(crate) snapshot_max_count: u32,
@@ -361,7 +363,8 @@ impl Default for AppPreferences {
             line_height: LINE_HEIGHT_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
             font_family: String::new(),
-            snapshot_enabled: true,
+            multi_tab_enabled: false,
+            snapshot_enabled: false,
             snapshot_max_count: SNAPSHOT_COUNT_DEFAULT,
             snapshot_max_age_days: SNAPSHOT_AGE_DEFAULT,
             pdf_margin_mm: PDF_MARGIN_DEFAULT,
@@ -393,6 +396,8 @@ pub struct EditorSettings {
     custom_mirrors: Vec<String>,
     use_mirrors: bool,
     layout: EditorLayoutPreferences,
+    /// 是否启用桌面多标签页（关闭时一个文件一个窗口）。
+    multi_tab_enabled: bool,
     /// 是否记录版本快照（关闭时工作区隐藏版本历史入口）。
     snapshot_enabled: bool,
 }
@@ -403,7 +408,7 @@ impl EditorSettings {
     /// 初始化全局编辑器设置。
     pub fn init(cx: &mut App, table_headers_visible: bool) {
         let fallback = AppPreferences::default();
-        let (status_bar, custom_mirrors, use_mirrors, layout, snapshot_enabled) =
+        let (status_bar, custom_mirrors, use_mirrors, layout, multi_tab_enabled, snapshot_enabled) =
             read_app_preferences()
                 .map(|p| {
                     (
@@ -416,6 +421,7 @@ impl EditorSettings {
                             font_size: p.font_size,
                         }
                         .sanitized(),
+                        p.multi_tab_enabled,
                         p.snapshot_enabled,
                     )
                 })
@@ -424,6 +430,7 @@ impl EditorSettings {
                     fallback.custom_mirrors,
                     fallback.use_mirrors,
                     EditorLayoutPreferences::DEFAULT,
+                    fallback.multi_tab_enabled,
                     fallback.snapshot_enabled,
                 ));
         // 先写入进程级排版偏好，渲染路径随后即可读到。
@@ -434,6 +441,7 @@ impl EditorSettings {
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            multi_tab_enabled,
             snapshot_enabled,
         );
     }
@@ -446,6 +454,7 @@ impl EditorSettings {
         status_bar: &StatusBarPreferences,
         custom_mirrors: &[String],
         use_mirrors: bool,
+        multi_tab_enabled: bool,
         snapshot_enabled: bool,
     ) {
         cx.set_global(Self {
@@ -461,8 +470,38 @@ impl EditorSettings {
             custom_mirrors: custom_mirrors.to_vec(),
             use_mirrors,
             layout: crate::editor_layout::current(),
+            multi_tab_enabled,
             snapshot_enabled,
         });
+    }
+
+    /// 是否启用桌面多标签页（未安装全局时默认关闭）。
+    pub(crate) fn multi_tab_enabled(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .map(|settings| settings.multi_tab_enabled)
+            .unwrap_or(false)
+    }
+
+    /// 测试用：切换多标签开关并保留其它全局设置。
+    #[cfg(test)]
+    pub(crate) fn set_multi_tab_enabled_for_test(cx: &mut App, enabled: bool) {
+        let table_headers_visible = Self::table_headers_visible(cx);
+        let status_bar = Self::status_bar_preferences(cx);
+        let mirrors = Self::custom_mirrors(cx);
+        let use_mirrors = Self::use_mirrors(cx);
+        let snapshot_enabled = cx
+            .try_global::<Self>()
+            .map(|settings| settings.snapshot_enabled)
+            .unwrap_or(false);
+        Self::set_global(
+            cx,
+            table_headers_visible,
+            &status_bar,
+            &mirrors,
+            use_mirrors,
+            enabled,
+            snapshot_enabled,
+        );
     }
 
     /// 是否记录版本快照。
@@ -498,9 +537,10 @@ impl EditorSettings {
             &status_bar,
             &custom_mirrors,
             use_mirrors,
+            Self::multi_tab_enabled(cx),
             cx.try_global::<Self>()
                 .map(|settings| settings.snapshot_enabled)
-                .unwrap_or(true),
+                .unwrap_or(false),
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.table_headers_visible = table_headers_visible;
@@ -539,9 +579,10 @@ impl EditorSettings {
             &status_bar,
             &mirrors,
             Self::use_mirrors(cx),
+            Self::multi_tab_enabled(cx),
             cx.try_global::<Self>()
                 .map(|settings| settings.snapshot_enabled)
-                .unwrap_or(true),
+                .unwrap_or(false),
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.custom_mirrors = mirrors;
@@ -607,6 +648,7 @@ struct EditorPreferencesFile {
     line_height: f64,
     font_size: f64,
     font_family: String,
+    multi_tab_enabled: bool,
     snapshot_enabled: bool,
     snapshot_max_count: u32,
     snapshot_max_age_days: u32,
@@ -753,6 +795,7 @@ impl From<&AppPreferences> for PreferencesFile {
                 line_height: layout_toml_float(value.line_height),
                 font_size: layout_toml_float(value.font_size),
                 font_family: value.font_family.clone(),
+                multi_tab_enabled: value.multi_tab_enabled,
                 snapshot_enabled: value.snapshot_enabled,
                 snapshot_max_count: value.snapshot_max_count,
                 snapshot_max_age_days: value.snapshot_max_age_days,
@@ -1023,7 +1066,8 @@ fn app_preferences_from_toml_value(
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_string();
-    let snapshot_enabled = editor_bool("snapshot_enabled").unwrap_or(true);
+    let multi_tab_enabled = editor_bool("multi_tab_enabled").unwrap_or(false);
+    let snapshot_enabled = editor_bool("snapshot_enabled").unwrap_or(false);
     let snapshot_max_count = editor_int("snapshot_max_count")
         .map(|value| {
             value.clamp(i64::from(SNAPSHOT_COUNT_MIN), i64::from(SNAPSHOT_COUNT_MAX)) as u32
@@ -1176,6 +1220,7 @@ fn app_preferences_from_toml_value(
         line_height: layout.line_height,
         font_size: layout.font_size,
         font_family,
+        multi_tab_enabled,
         snapshot_enabled,
         snapshot_max_count,
         snapshot_max_age_days,
@@ -1367,6 +1412,7 @@ pub(crate) fn save_preferences_from_window(
     image_upload: &ImageUploadPreferences,
     snapshots: &SnapshotPreferences,
     font_family: &str,
+    multi_tab_enabled: bool,
 ) -> anyhow::Result<AppPreferences> {
     let dirs = RumarkConfigDirs::from_system()?;
     save_preferences_from_window_with_dirs(
@@ -1385,6 +1431,7 @@ pub(crate) fn save_preferences_from_window(
         image_upload,
         snapshots,
         font_family,
+        multi_tab_enabled,
         &dirs,
     )
 }
@@ -1407,6 +1454,7 @@ fn save_preferences_from_window_with_dirs(
     image_upload: &ImageUploadPreferences,
     snapshots: &SnapshotPreferences,
     font_family: &str,
+    multi_tab_enabled: bool,
     dirs: &RumarkConfigDirs,
 ) -> anyhow::Result<AppPreferences> {
     let (mut preferences, _recovery) =
@@ -1442,6 +1490,7 @@ fn save_preferences_from_window_with_dirs(
         }
     };
     preferences.image_upload_token = image_upload.token.trim().to_string();
+    preferences.multi_tab_enabled = multi_tab_enabled;
     preferences.snapshot_enabled = snapshots.enabled;
     preferences.snapshot_max_count = snapshots
         .max_count
@@ -1552,6 +1601,9 @@ pub(crate) struct PreferencesWindow {
     publish_dir: String,
     saved_publish_dir: String,
     publish_dir_input: Entity<InputState>,
+    /// 是否启用桌面多标签页（关闭时一个文件一个窗口），草稿与保存基线。
+    multi_tab_enabled: bool,
+    saved_multi_tab_enabled: bool,
     /// 版本快照设置草稿与保存基线。
     snapshots: SnapshotPreferences,
     saved_snapshots: SnapshotPreferences,
@@ -1859,6 +1911,8 @@ impl PreferencesWindow {
             saved_publish_dir: publish_dir.clone(),
             publish_dir,
             publish_dir_input,
+            multi_tab_enabled: preferences.multi_tab_enabled,
+            saved_multi_tab_enabled: preferences.multi_tab_enabled,
             saved_snapshots: snapshots,
             snapshots,
             snapshot_count_slider,
@@ -1896,6 +1950,7 @@ impl PreferencesWindow {
             || self.publish_dir.trim() != self.saved_publish_dir.trim()
             || self.image_upload != self.saved_image_upload
             || self.snapshots != self.saved_snapshots
+            || self.multi_tab_enabled != self.saved_multi_tab_enabled
             || self.font_family != self.saved_font_family
     }
 
@@ -2095,6 +2150,7 @@ impl PreferencesWindow {
             &self.image_upload,
             &self.snapshots,
             &self.font_family,
+            self.multi_tab_enabled,
         ) {
             Ok(preferences) => preferences,
             Err(err) => {
@@ -2160,6 +2216,7 @@ impl PreferencesWindow {
                 preferences.status_bar.show_mode_switch;
             settings.custom_mirrors = preferences.custom_mirrors.clone();
             settings.use_mirrors = preferences.use_mirrors;
+            settings.multi_tab_enabled = preferences.multi_tab_enabled;
             settings.snapshot_enabled = preferences.snapshot_enabled;
         });
         crate::theme::apply_font_family(cx, &preferences.font_family);
@@ -2189,6 +2246,7 @@ impl PreferencesWindow {
         self.saved_publish_dir = self.publish_dir.clone();
         self.saved_image_upload = self.image_upload.clone();
         self.saved_snapshots = self.snapshots;
+        self.saved_multi_tab_enabled = self.multi_tab_enabled;
         self.saved_font_family = self.font_family.clone();
         cx.notify();
     }
@@ -2287,6 +2345,17 @@ impl PreferencesWindow {
                     });
                 }
             });
+        // 多标签页开关：关闭后一个文件一个窗口，无文件夹工作区时侧栏显示当前文档快照。
+        let multi_tab_entity = cx.entity();
+        let multi_tab_toggle = Switch::new(ElementId::Name("preferences-toggle-multi-tab".into()))
+            .checked(self.multi_tab_enabled)
+            .color(theme.button_primary)
+            .on_change(move |value: bool, _, cx| {
+                multi_tab_entity.update(cx, |this, cx| {
+                    this.multi_tab_enabled = value;
+                    cx.notify();
+                });
+            });
         // 版本快照：总开关 + 保留份数 / 天数滑块。
         let snapshot_entity = cx.entity();
         let snapshot_enabled = self.snapshots.enabled;
@@ -2337,6 +2406,18 @@ impl PreferencesWindow {
                 select,
                 theme,
             ))
+            .child(Self::setting_row(
+                &i18n.t("pref_multi_tab_enabled", &[]),
+                multi_tab_toggle,
+                theme,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(ThemeTypography::DEFAULT.dialog_body_size))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("pref_multi_tab_hint", &[])),
+            )
             .child(Self::setting_row(
                 &i18n.t("pref_snapshot_enabled", &[]),
                 snapshot_toggle,
@@ -3948,6 +4029,7 @@ mod tests {
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
             "",
+            true,
             &dirs,
         )
         .expect("saving preferences after recovery should succeed");
@@ -4038,6 +4120,7 @@ mod tests {
             line_height: 1.9,
             font_size: 18.5,
             font_family: String::new(),
+            multi_tab_enabled: false,
             snapshot_enabled: true,
             snapshot_max_count: 20,
             snapshot_max_age_days: 30,
@@ -4080,6 +4163,7 @@ mod tests {
         );
         assert!(text.contains("include_toc = false"), "text: {text}");
         assert!(text.contains("theme = \"dark\""), "text: {text}");
+        assert!(text.contains("multi_tab_enabled = false"), "text: {text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4191,6 +4275,7 @@ mod tests {
             line_height: 1.6,
             font_size: 17.0,
             font_family: String::new(),
+            multi_tab_enabled: true,
             snapshot_enabled: true,
             snapshot_max_count: 20,
             snapshot_max_age_days: 30,
@@ -4231,6 +4316,7 @@ mod tests {
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
             "",
+            true,
             &dirs,
         )
         .expect("window preferences should save");
@@ -4302,6 +4388,7 @@ mod tests {
             &ImageUploadPreferences::default(),
             &SnapshotPreferences::default(),
             "",
+            true,
             &dirs,
         )
         .expect("window preferences should save");
@@ -4325,7 +4412,7 @@ mod tests {
         };
         cx.update(|cx| {
             // 运行时全局快照必须携带自定义按钮，否则状态栏永远拿不到它们。
-            EditorSettings::set_global(cx, true, &status_bar, &[], false, true);
+            EditorSettings::set_global(cx, true, &status_bar, &[], false, true, true);
             let snapshot = EditorSettings::status_bar_preferences(cx);
             assert_eq!(snapshot.custom_buttons, custom);
         });

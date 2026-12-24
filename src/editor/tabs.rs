@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
 
-use super::{Editor, PendingReveal};
+use super::{Editor, PendingReveal, workspace::WorkspacePanelSection};
 use crate::i18n::I18nSnapshot;
 use crate::theme::ThemeDimensions;
 
@@ -29,6 +29,12 @@ pub(crate) enum EditorTabEvent {
 impl EventEmitter<EditorTabEvent> for Editor {}
 
 /// 桌面端一个编辑器窗口的多标签根视图。
+///
+/// 工作区是窗口级概念，且遵循 IDE 语义：只有「打开文件夹」才会建立工作区，
+/// 根目录 [`workspace_root`](Self::workspace_root) 锁定为该文件夹，切标签或打开
+/// 其它文件夹的单个文件都不改变；侧栏展开状态 [`workspace_is_open`](Self::workspace_is_open)
+/// 同样窗口级共享，切标签时侧栏不跳动。打开/拖入单个文件只是普通文档标签，不带工作区；
+/// 大纲仍跟随当前激活标签的文档。
 pub(crate) struct EditorTabs {
     tabs: Vec<Entity<Editor>>,
     /// 与 `tabs` 下标一一对应的观察与事件订阅，移除标签时一起释放。
@@ -37,10 +43,15 @@ pub(crate) struct EditorTabs {
     close_guard_installed: bool,
     window_handle: AnyWindowHandle,
     tab_scroll: ScrollHandle,
+    /// 窗口级工作区根目录：仅「打开文件夹」建立，锁定后在本窗口内保持不变。
+    workspace_root: Option<PathBuf>,
+    /// 窗口级工作区侧栏开关：切换标签时保持一致。
+    workspace_is_open: bool,
+    workspace_panel_section: WorkspacePanelSection,
 }
 
 impl EditorTabs {
-    /// 以首个标签内容创建多标签窗口根视图。
+    /// 以首个标签内容创建普通多标签窗口（打开单个文件或空白窗口，无工作区）。
     pub(crate) fn new(
         window_handle: AnyWindowHandle,
         markdown: String,
@@ -54,9 +65,71 @@ impl EditorTabs {
             close_guard_installed: false,
             window_handle,
             tab_scroll: ScrollHandle::new(),
+            workspace_root: None,
+            workspace_is_open: false,
+            workspace_panel_section: WorkspacePanelSection::Files,
         };
         tabs_state.push_child_editor(cx, |cx| Editor::from_markdown(cx, markdown, file_path));
         tabs_state
+    }
+
+    /// 以「打开文件夹」建立工作区窗口：首个标签为空白文档，工作区根锁定为 `folder`，侧栏默认收起。
+    pub(crate) fn new_with_workspace(
+        window_handle: AnyWindowHandle,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tabs_state = Self::new(window_handle, String::new(), None, cx);
+        tabs_state.workspace_root = Some(folder.clone());
+        tabs_state.workspace_is_open = false;
+        let child = tabs_state.active_editor_entity();
+        child.update(cx, |editor, cx| {
+            editor.apply_window_workspace(Some(folder), false, cx);
+            editor.workspace.panel_section = tabs_state.workspace_panel_section;
+        });
+        tabs_state
+    }
+
+    /// 窗口级工作区根目录（仅「打开文件夹」建立，锁定后不变）。
+    #[cfg(test)]
+    pub(crate) fn locked_workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    /// 窗口级工作区侧栏是否展开（测试用）。
+    #[cfg(test)]
+    pub(crate) fn is_workspace_open(&self) -> bool {
+        self.workspace_is_open
+    }
+
+    /// 切换侧栏开关：有文件夹工作区时显示文件树，无文件夹时显示当前文档的快照版本。
+    pub(crate) fn toggle_workspace_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_is_open = !self.workspace_is_open;
+        let child = self.active_editor_entity();
+        child.update(cx, |editor, cx| {
+            editor.apply_window_workspace(self.workspace_root.clone(), self.workspace_is_open, cx);
+            editor.sync_view_menu(cx);
+        });
+        window.activate_window();
+        cx.notify();
+    }
+
+    pub(super) fn select_sidebar_panel(
+        &mut self,
+        panel: WorkspacePanelSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_panel_section = panel;
+        self.workspace_is_open = true;
+        let child = self.active_editor_entity();
+        child.update(cx, |editor, cx| {
+            editor.workspace.panel_section = panel;
+            editor.apply_window_workspace(self.workspace_root.clone(), true, cx);
+            editor.sync_view_menu(cx);
+        });
+        window.activate_window();
+        cx.notify();
     }
 
     /// 当前激活标签的子编辑器实体。
@@ -101,11 +174,17 @@ impl EditorTabs {
         build: impl FnOnce(&mut Context<Editor>) -> Editor,
     ) -> Entity<Editor> {
         let host_weak = cx.weak_entity();
+        let workspace_root = self.workspace_root.clone();
+        let workspace_is_open = self.workspace_is_open;
+        let workspace_panel_section = self.workspace_panel_section;
         let editor = cx.new(|cx| {
             let mut editor = build(cx);
             editor.tabs_host = Some(host_weak);
             // 窗口关闭守卫由 EditorTabs 统一安装，子编辑器不再重复挂守卫，但保持标记为真。
             editor.close_guard_installed = true;
+            editor.workspace.root = workspace_root;
+            editor.workspace.is_open = workspace_is_open;
+            editor.workspace.panel_section = workspace_panel_section;
             editor
         });
         let subscriptions = vec![
@@ -167,12 +246,38 @@ impl EditorTabs {
         old_active.update(cx, |editor, cx| {
             editor.prepare_tab_deactivate(cx);
         });
+        // 窗口级工作区开关由当前激活标签携带；切走时回收，切来时下发，保证侧栏不跳动。
+        let workspace_is_open = old_active.read_with(cx, |editor, _| editor.workspace.is_open);
+        self.workspace_is_open = workspace_is_open;
         self.active = index;
         let new_active = self.tabs[self.active].clone();
         new_active.update(cx, |editor, cx| {
+            editor.workspace.panel_section = self.workspace_panel_section;
+            editor.apply_window_workspace(self.workspace_root.clone(), self.workspace_is_open, cx);
             editor.prepare_tab_activate(window, cx);
         });
         window.activate_window();
+        cx.notify();
+    }
+
+    /// Move a tab and keep the same document active after its index changes.
+    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        let subscriptions = self.tab_subscriptions.remove(from);
+        self.tabs.insert(to, tab);
+        self.tab_subscriptions.insert(to, subscriptions);
+        self.active = if self.active == from {
+            to
+        } else if from < self.active && to >= self.active {
+            self.active - 1
+        } else if from > self.active && to <= self.active {
+            self.active + 1
+        } else {
+            self.active
+        };
         cx.notify();
     }
 
@@ -190,8 +295,12 @@ impl EditorTabs {
         true
     }
 
-    /// 新建一个空白标签并切换过去。
+    /// 新建一个空白标签并切换过去；关闭多标签时改为开一个空白窗口。
     pub(crate) fn add_blank_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::config::EditorSettings::multi_tab_enabled(cx) {
+            crate::app_menu::open_editor_window(cx, String::new(), None);
+            return;
+        }
         if self.modal_confirm_open(cx) {
             return;
         }
@@ -225,6 +334,23 @@ impl EditorTabs {
         cx: &mut Context<Self>,
     ) {
         if self.modal_confirm_open(cx) {
+            return;
+        }
+        // 关闭多标签时「一个文件一个窗口」：来自文件树、拖放、双向链接等的打开请求
+        // 一律改开新窗口，而不是在当前窗口追加标签。
+        if !crate::config::EditorSettings::multi_tab_enabled(cx) {
+            cx.spawn(async move |_this, cx| {
+                cx.update(move |cx| {
+                    let handle = crate::app_menu::open_editor_window_loading(cx, path.clone());
+                    if let Some(reveal) = reveal {
+                        let _ = handle.update(cx, |editor, _, _| {
+                            editor.pending_reveal = Some(reveal);
+                        });
+                    }
+                    crate::app_menu::record_recent_file_and_refresh(&path, cx);
+                });
+            })
+            .detach();
             return;
         }
         if let Some(index) = self.find_tab_by_path(&path, cx) {
@@ -268,6 +394,30 @@ impl EditorTabs {
         cx: &mut Context<Self>,
     ) {
         if self.modal_confirm_open(cx) {
+            return;
+        }
+        if !crate::config::EditorSettings::multi_tab_enabled(cx) {
+            let reuse_active =
+                self.tabs[self.active].read_with(cx, |editor, cx| editor.is_blank_document(cx));
+            if reuse_active {
+                let target = self.active_editor_entity();
+                target.update(cx, |editor, cx| {
+                    editor.replace_document_from_markdown(markdown, None, cx);
+                    if mark_dirty {
+                        editor.mark_dirty(cx);
+                    }
+                });
+                window.activate_window();
+                cx.notify();
+                return;
+            }
+            cx.spawn(async move |_this, cx| {
+                cx.update(move |cx| {
+                    let handle = crate::app_menu::open_editor_window(cx, markdown, None);
+                    let _ = handle.update(cx, |editor, _, cx| editor.mark_dirty(cx));
+                });
+            })
+            .detach();
             return;
         }
         let reuse_active =
@@ -526,6 +676,23 @@ impl Render for EditorTabs {
 }
 
 impl Editor {
+    pub(super) fn defer_host_select_sidebar_panel(
+        &self,
+        panel: WorkspacePanelSection,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.defer(move |app| {
+            let _ = window_handle.update(app, |_root, window, app| {
+                host.update(app, |host, cx| host.select_sidebar_panel(panel, window, cx));
+            });
+        });
+    }
+
     /// 多标签下请求关闭本标签：延迟出当前子实体借用栈后再交给宿主处理。
     pub(crate) fn defer_request_close_tab(&self, window: &Window, cx: &mut Context<Self>) {
         let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
@@ -537,6 +704,21 @@ impl Editor {
             let _ = window_handle.update(app, |_root, window, app| {
                 host.update(app, |host, cx| {
                     host.request_close_tab_entity(&target, window, cx);
+                });
+            });
+        });
+    }
+
+    /// 多标签下请求宿主切换侧栏（有文件夹工作区显示文件树，否则显示当前文档快照）。
+    pub(crate) fn defer_host_toggle_workspace(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) else {
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.defer(move |app| {
+            let _ = window_handle.update(app, |_root, window, app| {
+                host.update(app, |host, cx| {
+                    host.toggle_workspace_sidebar(window, cx);
                 });
             });
         });
@@ -683,6 +865,7 @@ pub(crate) fn render_tab_strip(
             let host_select = host.clone();
             let host_close = host.clone();
             let host_middle_close = host.clone();
+            let host_drop = host.clone();
             let fg = if is_active {
                 theme.foreground
             } else {
@@ -761,6 +944,10 @@ pub(crate) fn render_tab_strip(
                     host_middle_close.update(cx, |host, cx| {
                         host.request_close_tab_index(index, window, cx);
                     });
+                })
+                .on_drag(index, |_, _, _, cx| cx.new(|_| Empty))
+                .on_drop(move |from: &usize, _window, cx| {
+                    host_drop.update(cx, |host, cx| host.move_tab(*from, index, cx));
                 })
                 .into_any_element()
         })
@@ -1175,5 +1362,123 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    /// 回归：多标签窗口下点击工作区文件树行，应在当前窗口新开标签载入目标文档，
+    /// 且不能卡死或重入子编辑器。
+    #[rgpui::test]
+    async fn multitab_workspace_tree_click_opens_tab_without_freeze(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let dir = std::env::temp_dir().join(format!("rumark-tabs-ws-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let first = dir.join("a.md");
+        let second = dir.join("b.md");
+        fs::write(&first, "# A\n").expect("write a");
+        fs::write(&second, "# B\n").expect("write b");
+
+        // IDE 语义：打开文件夹才建立工作区并展开文件树。
+        let _ = cx.update(|cx| crate::app_menu::open_workspace_window(cx, dir.clone()));
+        cx.run_until_parked();
+        // 先在空白标签载入 a.md，让后续点击 b.md 走「新开标签」而非复用空白标签。
+        active_tabs_handle(cx)
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(first.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+
+        // 行 0 是根目录，行 1、行 2 依次是 a.md、b.md。
+        let row = visual.debug_bounds("ws-tree-row-2").expect("b.md 行应可见");
+        visual.simulate_click(row.center(), rgpui::Modifiers::none());
+        visual.run_until_parked();
+
+        let tabs_handle = active_tabs_handle(cx);
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2, "点击文件树应新开一个标签");
+            })
+            .unwrap();
+        let active = tabs_handle
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        active.read_with(cx, |editor, _| {
+            assert_eq!(editor.file_path.as_deref(), Some(second.as_path()));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[rgpui::test]
+    async fn toggling_sidebar_without_folder_workspace_shows_snapshots(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "# Hello\n".to_string(), None));
+        cx.run_until_parked();
+        let tabs_handle = active_tabs_handle(cx);
+
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.locked_workspace_root(), None);
+                assert!(!tabs.is_workspace_open());
+            })
+            .unwrap();
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                tabs.toggle_workspace_sidebar(window, cx)
+            })
+            .unwrap();
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.locked_workspace_root(), None);
+                assert!(tabs.is_workspace_open(), "无文件夹时侧栏应展开显示快照");
+            })
+            .unwrap();
+        let active = tabs_handle
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        active.read_with(cx, |editor, _| {
+            assert!(editor.workspace.is_open);
+            assert_eq!(editor.workspace.root, None);
+        });
+    }
+
+    #[rgpui::test]
+    async fn disabling_multi_tab_opens_new_window_instead_of_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first doc".to_string(), None));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            crate::config::EditorSettings::set_multi_tab_enabled_for_test(cx, false);
+        });
+
+        let first_tabs = active_tabs_handle(cx);
+        let path = temp_tab_path("single-window");
+        write_temp_markdown(&path, "second doc");
+        first_tabs
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2, "应另开一个独立窗口");
+        first_tabs
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        let second_tabs = active_tabs_handle(cx);
+        second_tabs
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        let active = second_tabs
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        active.read_with(cx, |editor, _| {
+            assert_eq!(editor.file_path.as_deref(), Some(path.as_path()));
+        });
+
+        cleanup_temp_file(&path);
     }
 }

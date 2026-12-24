@@ -1193,8 +1193,63 @@ impl Block {
         font_weight: FontWeight,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        // 普通文字解析会把图片语法保留在文本里；在进入常规 span 渲染前把图片
+        // 拆成行内视觉节点。否则 DOCX 公式和普通段落里的 `![...](...)` 会显示源码。
         let cache = tree.render_cache();
         let text = cache.plain_text();
+        if text.contains("![") {
+            let markdown = tree.serialize_markdown();
+            let segments = parse_table_cell_inline_images(&markdown);
+            if segments
+                .iter()
+                .any(|segment| matches!(segment, TableCellInlineImageSegment::Image { .. }))
+            {
+                let i18n = cx.global::<I18nManager>().snapshot();
+                let mut children = Vec::new();
+                for segment in segments {
+                    match segment {
+                        TableCellInlineImageSegment::Text(text) if !text.is_empty() => {
+                            let text_tree = self.inline_tree_from_markdown_with_context(&text);
+                            children.extend(self.render_inline_tree_children(
+                                &text_tree,
+                                theme,
+                                base_color,
+                                font_size,
+                                font_weight,
+                                cx,
+                            ));
+                        }
+                        TableCellInlineImageSegment::Image { markdown, syntax } => {
+                            if let Some(runtime) = self.image_runtime_for_syntax(syntax) {
+                                children
+                                    .push(self.render_inline_image_content(&runtime, theme, &i18n));
+                            } else {
+                                let span = crate::components::InlineSpan {
+                                    range: 0..markdown.len(),
+                                    style: crate::components::InlineStyle::default(),
+                                    html_style: None,
+                                    link: None,
+                                    footnote: None,
+                                    math: None,
+                                };
+                                children.extend(self.render_inline_text_word_segments(
+                                    &markdown,
+                                    &span,
+                                    theme,
+                                    base_color,
+                                    font_size,
+                                    font_weight,
+                                    cx,
+                                ));
+                            }
+                        }
+                        TableCellInlineImageSegment::Text(_) => {}
+                    }
+                }
+                return children;
+            }
+        }
+
         let mut children = Vec::new();
         let mut cursor = 0usize;
 

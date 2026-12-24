@@ -74,8 +74,9 @@ impl Editor {
         let mut left_items = Vec::new();
         if prefs.show_sidebar_toggle {
             let editor = editor.clone();
+            let sidebar_label = i18n.t("workspace_tab_workspace", &[]);
             left_items.push(
-                StatusBarItem::new(i18n.t("status_files", &[]))
+                StatusBarItem::new(sidebar_label)
                     .id("sidebar-toggle")
                     // 高亮当前确实是哪块面板在显示，避免用户分不清点的是「工作区」还是「大纲」。
                     .active(self.workspace.is_open)
