@@ -244,6 +244,7 @@ impl EditorTabs {
                 editor.show_unsaved_changes_dialog
                     || editor.show_drop_replace_dialog
                     || editor.show_new_document_dialog
+                    || editor.has_tui_modal_prompt()
             })
         })
     }
@@ -329,8 +330,21 @@ impl EditorTabs {
     /// 新建一个空白标签并切换过去；关闭多标签时改为开一个空白窗口。
     pub(crate) fn add_blank_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::config::EditorSettings::multi_tab_enabled(cx) {
-            crate::app_menu::open_editor_window(cx, String::new(), None);
-            return;
+            // TUI 单窗口不能另开窗口（会顶掉当前窗口丢文档），改为在当前编辑器走新建流程，
+            // 脏文档会先弹保存确认。
+            #[cfg(feature = "tui")]
+            {
+                let target = self.active_editor_entity();
+                target.update(cx, |editor, cx| editor.request_new_document(window, cx));
+                window.activate_window();
+                cx.notify();
+                return;
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                crate::app_menu::open_editor_window(cx, String::new(), None);
+                return;
+            }
         }
         if self.modal_confirm_open(cx) {
             return;
@@ -370,19 +384,23 @@ impl EditorTabs {
         // 关闭多标签时「一个文件一个窗口」：来自文件树、拖放、双向链接等的打开请求
         // 一律改开新窗口，而不是在当前窗口追加标签。
         if !crate::config::EditorSettings::multi_tab_enabled(cx) {
-            cx.spawn(async move |_this, cx| {
-                cx.update(move |cx| {
-                    let handle = crate::app_menu::open_editor_window_loading(cx, path.clone());
-                    if let Some(reveal) = reveal {
-                        let _ = handle.update(cx, |editor, _, _| {
-                            editor.pending_reveal = Some(reveal);
-                        });
-                    }
-                    crate::app_menu::record_recent_file_and_refresh(&path, cx);
-                });
-            })
-            .detach();
-            return;
+            // TUI 单窗口不能另开窗口（会顶掉当前窗口），继续走标签内打开，保留当前文档。
+            #[cfg(not(feature = "tui"))]
+            {
+                cx.spawn(async move |_this, cx| {
+                    cx.update(move |cx| {
+                        let handle = crate::app_menu::open_editor_window_loading(cx, path.clone());
+                        if let Some(reveal) = reveal {
+                            let _ = handle.update(cx, |editor, _, _| {
+                                editor.pending_reveal = Some(reveal);
+                            });
+                        }
+                        crate::app_menu::record_recent_file_and_refresh(&path, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
         }
         if let Some(index) = self.find_tab_by_path(&path, cx) {
             self.set_active_tab(index, window, cx);
@@ -442,14 +460,18 @@ impl EditorTabs {
                 cx.notify();
                 return;
             }
-            cx.spawn(async move |_this, cx| {
-                cx.update(move |cx| {
-                    let handle = crate::app_menu::open_editor_window(cx, markdown, None);
-                    let _ = handle.update(cx, |editor, _, cx| editor.mark_dirty(cx));
-                });
-            })
-            .detach();
-            return;
+            // TUI 单窗口不能另开窗口（会顶掉当前窗口），继续走下方标签内导入逻辑。
+            #[cfg(not(feature = "tui"))]
+            {
+                cx.spawn(async move |_this, cx| {
+                    cx.update(move |cx| {
+                        let handle = crate::app_menu::open_editor_window(cx, markdown, None);
+                        let _ = handle.update(cx, |editor, _, cx| editor.mark_dirty(cx));
+                    });
+                })
+                .detach();
+                return;
+            }
         }
         let reuse_active =
             self.tabs[self.active].read_with(cx, |editor, cx| editor.is_blank_document(cx));
@@ -913,6 +935,8 @@ pub(crate) fn render_tab_strip(
         (active_index, labels, dirty_flags, tabs.tab_scroll.clone())
     };
 
+    let is_tui = cfg!(feature = "tui");
+    let (cell_w, cell_h) = crate::theme::tui_cell_size();
     let tab_items: Vec<AnyElement> = labels
         .into_iter()
         .enumerate()
@@ -936,9 +960,9 @@ pub(crate) fn render_tab_strip(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .pl(px(10.0))
-                .pr(px(6.0))
+                .gap(px(if is_tui { 0.0 } else { 6.0 }))
+                .pl(px(if is_tui { cell_w } else { 10.0 }))
+                .pr(px(if is_tui { 0.0 } else { 6.0 }))
                 .cursor_pointer()
                 .bg(if is_active {
                     theme.background
@@ -948,18 +972,21 @@ pub(crate) fn render_tab_strip(
                 .text_color(fg)
                 .border_r(px(1.0))
                 .border_color(theme.border)
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .h(px(14.0))
-                        .flex_shrink_0()
-                        .rounded(px(2.0))
-                        .bg(if is_active {
-                            theme.accent
-                        } else {
-                            theme.title_bar
-                        }),
-                )
+                // TUI 字符网格里 3px 指示条无法落到字符格内，省略以免标签内文字错格。
+                .when(!is_tui, |this| {
+                    this.child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(14.0))
+                            .flex_shrink_0()
+                            .rounded(px(2.0))
+                            .bg(if is_active {
+                                theme.accent
+                            } else {
+                                theme.title_bar
+                            }),
+                    )
+                })
                 .when(is_dirty, |this| {
                     this.child(div().flex_shrink_0().text_color(theme.accent).child("•"))
                 })
@@ -974,15 +1001,23 @@ pub(crate) fn render_tab_strip(
                 .child(
                     div()
                         .id(("editor-tab-close", index))
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .debug_selector(move || format!("editor-tab-close-{index}"))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
                         .text_size(px(13.0))
                         .text_color(theme.muted_foreground)
+                        // TUI：关闭按钮占满整行高、右对齐占两格，命中区完整覆盖 × 所在
+                        // 字符格（终端鼠标按字符格派发），否则点 × 会落到父标签上只切换不关闭。
+                        .when(is_tui, |this| {
+                            this.w(px(cell_w * 2.0)).h(px(cell_h)).justify_end()
+                        })
+                        .when(!is_tui, |this| {
+                            this.w(px(18.0))
+                                .h(px(18.0))
+                                .justify_center()
+                                .rounded(px(4.0))
+                        })
                         .child("×")
                         .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
                             cx.stop_propagation();
@@ -1011,17 +1046,24 @@ pub(crate) fn render_tab_strip(
         .collect();
 
     let host_new = host.clone();
+    // TUI 字符网格：标签条高度必须恰好是一个字符格，否则正文整体错位。
+    let bar_height = if cfg!(feature = "tui") {
+        crate::theme::tui_cell_size().1
+    } else {
+        TAB_BAR_HEIGHT
+    };
     div()
         .id("editor-tab-strip")
         .debug_selector(|| "editor-tab-strip".to_string())
         .w_full()
-        .h(px(TAB_BAR_HEIGHT))
+        .h(px(bar_height))
         .flex_shrink_0()
         .flex()
         .items_stretch()
         .bg(theme.title_bar)
-        .border_b(px(1.0))
-        .border_color(theme.border)
+        .when(!cfg!(feature = "tui"), |this| {
+            this.border_b(px(1.0)).border_color(theme.border)
+        })
         .child(
             div()
                 .id("editor-tab-strip-scroll")
@@ -1040,7 +1082,7 @@ pub(crate) fn render_tab_strip(
                 this.child(
                     div()
                         .id("editor-tab-new")
-                        .w(px(TAB_BAR_HEIGHT))
+                        .w(px(bar_height))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1507,6 +1549,8 @@ mod tests {
         });
     }
 
+    // TUI 单窗口下不再另开窗口（改为当前窗口内标签打开），仅桌面端保留该语义。
+    #[cfg(not(feature = "tui"))]
     #[rgpui::test]
     async fn disabling_multi_tab_opens_new_window_instead_of_tab(cx: &mut TestAppContext) {
         init_tabs_test_app(cx);
@@ -1542,5 +1586,79 @@ mod tests {
         });
 
         cleanup_temp_file(&path);
+    }
+
+    #[rgpui::test]
+    async fn clicking_tab_close_button_closes_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        cx.update(|cx| {
+            crate::config::EditorSettings::set_multi_tab_enabled_for_test(cx, true);
+        });
+        let _ = cx.update(|cx| open_editor_window(cx, "first doc".to_string(), None));
+        cx.run_until_parked();
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let selector: &'static str = Box::leak("editor-tab-close-1".to_string().into_boxed_str());
+        let close = visual.debug_bounds(selector).expect("关闭按钮应可见");
+        visual.simulate_click(close.center(), rgpui::Modifiers::none());
+        visual.run_until_parked();
+
+        let tabs_handle = active_tabs_handle(cx);
+        tabs_handle
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1, "点击 × 应关闭对应标签")
+            })
+            .unwrap();
+    }
+
+    #[cfg(feature = "tui")]
+    #[rgpui::test]
+    async fn tui_path_prompt_returns_entered_path(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, String::new(), None));
+        cx.run_until_parked();
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let tabs_handle = active_tabs_handle(cx);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        tabs_handle
+            .update(cx, |tabs, window, cx| {
+                let editor = tabs.active_editor_entity();
+                editor.update(cx, |editor, cx| {
+                    editor.open_tui_paths_prompt(
+                        window,
+                        cx,
+                        rgpui::PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: None,
+                        },
+                        tx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.simulate_input("cargo.toml");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+
+        let picked = rx
+            .await
+            .expect("路径提示应返回结果")
+            .expect("路径解析不应报错")
+            .expect("应选中路径");
+        assert_eq!(picked.len(), 1);
+        assert!(picked[0].path().ends_with("cargo.toml"));
+        assert!(picked[0].path().is_file());
     }
 }

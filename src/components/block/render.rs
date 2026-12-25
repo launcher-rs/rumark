@@ -16,10 +16,11 @@ use crate::components::{
     AxisMarker, ColumnLayout, Editor, HtmlCssColor, HtmlDocument, HtmlImageAlign, HtmlNode,
     HtmlNodeKind, InlineScript, TableAxisHighlight, TableAxisKind, TableCellInlineImageSegment,
     attr_value, display_math_font_size, img_for_resolved_source, inline_math_font_size,
-    parse_display_math_source, parse_html_image_block, parse_mermaid_fence_source,
-    parse_table_cell_inline_images, render_display_math_svg, render_inline_math_svg,
-    render_mermaid_svg_for_display, resolve_image_source, style_for_node,
+    parse_display_math_source, parse_html_image_block, parse_table_cell_inline_images,
+    render_display_math_svg, render_inline_math_svg, resolve_image_source, style_for_node,
 };
+#[cfg(feature = "mermaid-render")]
+use crate::components::{parse_mermaid_fence_source, render_mermaid_svg_for_display};
 use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
 
@@ -106,6 +107,25 @@ fn bulleted_list_marker(depth: usize, theme: &Theme, text_size: f32) -> Div {
     }
 }
 
+/// 列表标记槽宽与标记-正文间距。
+///
+/// TUI 下按字符格对齐：标记占一格、正文前留一格空格（有序列表标记 `1.` 占两格），
+/// 否则 5px 圆点和正文会挤进相邻两格，显示成 `•foo` / `1.foo`。
+fn list_marker_layout(d: &ThemeDimensions, ordered: bool) -> (f32, f32) {
+    if cfg!(feature = "tui") {
+        let (cell_w, _) = crate::theme::tui_cell_size();
+        if ordered {
+            (cell_w * 2.0, cell_w)
+        } else {
+            (cell_w, cell_w)
+        }
+    } else if ordered {
+        (d.ordered_list_marker_width, d.list_marker_gap)
+    } else {
+        (d.list_marker_width, d.list_marker_gap)
+    }
+}
+
 /// 表格悬停区的常驻占位尺寸：列轴带、追加列区、追加行区。
 ///
 /// 列轴高亮带与追加按钮的悬停目标都贴在表格边界上。占位若随悬停/预览状态变化，
@@ -147,6 +167,21 @@ fn loading_image_label(alt: &str, i18n: &I18nSnapshot) -> SharedString {
         SharedString::from(i18n.t("image_loading", &[]))
     } else {
         SharedString::from(i18n.t("image_loading_alt", &[("alt", alt)]))
+    }
+}
+
+/// TUI 字符网格下的图片占位文本。
+///
+/// 终端字符层画不出位图/SVG，占位框若保留桌面端高度（120px 等）会让整块高度
+/// 落到字符行之间，后续行全部错位。这里统一降级为一行文字，行高恰好一个字符格。
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn tui_image_label(alt: &str, i18n: &I18nSnapshot) -> String {
+    let placeholder = i18n.t("image_placeholder", &[]);
+    let alt = alt.trim();
+    if alt.is_empty() {
+        format!("[{placeholder}]")
+    } else {
+        format!("[{placeholder}: {alt}]")
     }
 }
 
@@ -587,6 +622,24 @@ impl Block {
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
         let t = &crate::theme::active_typography();
+        if cfg!(feature = "tui") {
+            // TUI 无法绘制图片：降级为单行占位文字，保证块高是一个字符格整数倍。
+            let _ = (
+                max_width,
+                max_height,
+                placeholder_height,
+                available_width,
+                exact_width,
+                exact_height,
+            );
+            return div()
+                .w_full()
+                .text_size(px(t.text_size))
+                .line_height(rems(t.text_line_height))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(tui_image_label(&runtime.alt, i18n)))
+                .into_any_element();
+        }
         let source = runtime.resolved_source.clone();
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
@@ -889,21 +942,24 @@ impl Block {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                // 纯 TUI 不渲染 SVG 公式：按代码面板展示原始 LaTeX，不显示渲染错误。
+                .when(!cfg!(feature = "tui"), |this| {
+                    this.gap(px(4.0)).child(
+                        div()
+                            .text_size(px(t.code_size))
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(format!("LaTeX render error: {err}"))),
+                    )
+                })
                 .rounded_sm()
                 .bg(theme.list_even)
                 .px(px(d.block_padding_x))
                 .py(px(d.block_padding_y))
-                .text_size(px(t.text_size))
+                .font(crate::theme::code_text_font())
+                .text_size(px(t.code_size))
                 .line_height(rems(t.text_line_height))
                 .text_color(theme.foreground)
                 .child(SharedString::from(raw.to_string()))
-                .child(
-                    div()
-                        .text_size(px(t.code_size))
-                        .text_color(theme.muted_foreground)
-                        .child(SharedString::from(format!("LaTeX render error: {err}"))),
-                )
                 .into_any_element(),
         }
     }
@@ -937,12 +993,20 @@ impl Block {
             .clone()
             .unwrap_or_else(|| self.rendered_text().to_string());
         let fields = crate::front_matter::parse_fields(&raw);
-        let mut list = div().w_full().flex().flex_col().gap(px(2.0));
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            // TUI 字段行高固定为一个字符格，行间距与纵向内边距都归零。
+            .gap(px(if cfg!(feature = "tui") { 0.0 } else { 2.0 }))
+            .when(cfg!(feature = "tui"), |this| {
+                this.line_height(rems(t.text_line_height))
+            });
         if fields.is_empty() {
             list = list.child(
                 div()
                     .px(px(4.0))
-                    .py(px(2.0))
+                    .py(px(if cfg!(feature = "tui") { 0.0 } else { 2.0 }))
                     .text_size(px(t.text_size * 0.9))
                     .text_color(theme.muted_foreground)
                     .child(i18n.t("front_matter_empty", &[])),
@@ -990,7 +1054,7 @@ impl Block {
                     .items_center()
                     .gap(px(8.0))
                     .px(px(4.0))
-                    .py(px(2.0))
+                    .py(px(if cfg!(feature = "tui") { 0.0 } else { 2.0 }))
                     .rounded(px(4.0))
                     .hover(|style| style.bg(theme.muted))
                     .child(
@@ -1019,6 +1083,43 @@ impl Block {
 
     /// 渲染给定的 Mermaid 围栏源码。
     fn render_mermaid_source(
+        &self,
+        raw: &str,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        window: &Window,
+    ) -> AnyElement {
+        // 纯 TUI 构建未启用 `mermaid-render`：直接按代码面板展示围栏源码，
+        // 这是预期的降级而非渲染失败，不显示错误提示。
+        #[cfg(not(feature = "mermaid-render"))]
+        {
+            let _ = (i18n, window);
+            let d = &ThemeDimensions::DEFAULT;
+            let t = &crate::theme::active_typography();
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .rounded_sm()
+                .bg(theme.list_even)
+                .px(px(d.block_padding_x))
+                .py(px(d.block_padding_y))
+                .font(crate::theme::code_text_font())
+                .text_size(px(t.code_size))
+                .line_height(rems(t.text_line_height))
+                .text_color(theme.foreground)
+                .child(SharedString::from(raw.to_string()))
+                .into_any_element();
+        }
+        #[cfg(feature = "mermaid-render")]
+        {
+            self.render_mermaid_source_rendered(raw, theme, i18n, window)
+        }
+    }
+
+    /// 使用 mermaid-renderer 渲染 Mermaid 围栏源码为 SVG 并展示；渲染失败时回退为源码文本与错误提示。
+    #[cfg(feature = "mermaid-render")]
+    fn render_mermaid_source_rendered(
         &self,
         raw: &str,
         theme: &Theme,
@@ -1524,6 +1625,17 @@ impl Block {
         i18n: &I18nSnapshot,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
+        if cfg!(feature = "tui") {
+            // TUI 行内图片降级为单行占位文字，避免把所在行撑高到非字符格高度。
+            let t = &crate::theme::active_typography();
+            return div()
+                .flex_shrink_0()
+                .text_size(px(t.text_size))
+                .line_height(rems(t.text_line_height))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(tui_image_label(&runtime.alt, i18n)))
+                .into_any_element();
+        }
         let source = runtime.resolved_source.clone();
         let max_height = px(d.image_cell_placeholder_height);
         let max_width =
@@ -1574,6 +1686,20 @@ impl Block {
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
         let t = &crate::theme::active_typography();
+        if cfg!(feature = "tui") {
+            // TUI 徽章行同样降级为单行文字占位。
+            let labels: Vec<String> = runtimes
+                .iter()
+                .map(|runtime| tui_image_label(&runtime.alt, i18n))
+                .collect();
+            return div()
+                .w_full()
+                .text_size(px(t.text_size))
+                .line_height(rems(t.text_line_height))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(labels.join(" ")))
+                .into_any_element();
+        }
         let max_height = px(d.badge_image_max_height);
         let placeholder_width = Length::Definite(px(d.badge_image_placeholder_width).into());
 
@@ -2530,7 +2656,13 @@ impl Render for Block {
         let i18n = cx.global::<I18nManager>().snapshot();
         let d = &ThemeDimensions::DEFAULT;
         let t = &crate::theme::active_typography();
-        let depth_padding = d.block_padding_x + d.nested_block_indent * self.render_depth as f32;
+        let nested_indent = if cfg!(feature = "tui") {
+            // TUI 嵌套缩进按整字符格，否则窄格下嵌套层级会因不足一格而看不见。
+            crate::theme::tui_cell_size().0
+        } else {
+            d.nested_block_indent
+        };
+        let depth_padding = d.block_padding_x + nested_indent * self.render_depth as f32;
 
         if self.is_table_cell() {
             let is_header = self
@@ -2586,6 +2718,40 @@ impl Render for Block {
                 .text_size(px(t.text_size))
                 .text_color(theme.foreground)
                 .line_height(rems(t.text_line_height));
+
+            // TUI 字符网格：
+            // - 每个单元格高度取整数个字符行：表头行三行（上框线 + 文字 + 下框线），
+            //   正文行两行（文字 + 底框线）；
+            // - 每个单元格只画左边框线，最后一列再画右边框线与正文底框线，
+            //   避免相邻单元格各画一条边框线在字符网格上拼成双线。
+            let cell_base = if cfg!(feature = "tui") {
+                let (cell_w, cell_h) = crate::theme::tui_cell_size();
+                let column = self
+                    .table_cell_position()
+                    .map(|position| position.column)
+                    .unwrap_or(0);
+                let last_column = self
+                    .table_cell_column_count()
+                    .map(|count| count.saturating_sub(1))
+                    .unwrap_or(column);
+                let (min_height, padding_y) = if is_header {
+                    (cell_h * 3.0, cell_h - 1.0)
+                } else {
+                    (cell_h * 2.0, 0.0)
+                };
+                cell_base
+                    .min_h(px(min_height))
+                    // 边框本身占一格，左右各留一格才看得出内边距。
+                    .px(px(cell_w * 2.0))
+                    .py(px(padding_y))
+                    .rounded(px(2.0))
+                    .border_t(px(if is_header { 1.0 } else { 0.0 }))
+                    .border_b(px(1.0))
+                    .border_l(px(1.0))
+                    .border_r(px(if column >= last_column { 1.0 } else { 0.0 }))
+            } else {
+                cell_base
+            };
 
             let cell_base = if style_as_header {
                 cell_base.font_weight(FontWeight::MEDIUM)
@@ -2752,7 +2918,8 @@ impl Render for Block {
                 &i18n,
             );
             // 未聚焦时给独立图片加右下角缩放手柄：拖拽宽度，松开写回源码。
-            let image = if focused {
+            // TUI 降级为单行占位文字，不叠加拖拽手柄。
+            let image = if focused || cfg!(feature = "tui") {
                 image
             } else {
                 let available_width = f32::from(max_width);
@@ -2846,14 +3013,23 @@ impl Render for Block {
                 } else {
                     base
                 };
-                base.child(
+                // TUI 终端：分隔线用一格高的上边框绘制成 box-drawing 横线，
+                // 避免 1px 色块被字符网格放大成整格高的背景带。
+                let rule = if cfg!(feature = "tui") {
+                    div()
+                        .w_full()
+                        .h(crate::theme::tui_line_height_px())
+                        .rounded(px(2.0))
+                        .border_t(px(d.separator_thickness))
+                        .border_color(theme.border)
+                } else {
                     div()
                         .w_full()
                         .h(px(d.separator_thickness))
                         .bg(theme.border)
-                        .rounded(px(999.0)),
-                )
-                .into_any_element()
+                        .rounded(px(999.0))
+                };
+                base.child(rule).into_any_element()
             }
             BlockKind::Heading { level: 1 } => focused_base
                 .text_size(px(t.h1_size))
@@ -2959,50 +3135,54 @@ impl Render for Block {
                     cx,
                 ))
                 .into_any_element(),
-            BlockKind::BulletedListItem => focused_base
-                .text_size(px(t.text_size))
-                .text_color(theme.foreground)
-                .line_height(rems(t.text_line_height))
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(d.list_marker_gap))
-                .children([
-                    div()
-                        .min_w(px(d.list_marker_width))
-                        .h(px(t.text_size * t.text_line_height))
-                        .flex()
-                        .items_center()
-                        .child(bulleted_list_marker(self.render_depth, &theme, t.text_size)),
-                    if showing_rendered_image || self.showing_image_source_with_render() {
-                        self.render_list_item_image(
-                            focused,
-                            is_placeholder,
-                            &theme,
-                            &i18n,
-                            window,
-                            cx,
-                        )
-                    } else {
-                        div().min_w(px(0.0)).flex_grow(1.).child(
-                            self.render_text_or_mixed_inline_visuals(
-                                &theme,
+            BlockKind::BulletedListItem => {
+                let (marker_width, marker_gap) = list_marker_layout(d, false);
+                focused_base
+                    .text_size(px(t.text_size))
+                    .text_color(theme.foreground)
+                    .line_height(rems(t.text_line_height))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(marker_gap))
+                    .children([
+                        div()
+                            .min_w(px(marker_width))
+                            .h(px(t.text_size * t.text_line_height))
+                            .flex()
+                            .items_center()
+                            .child(bulleted_list_marker(self.render_depth, &theme, t.text_size)),
+                        if showing_rendered_image || self.showing_image_source_with_render() {
+                            self.render_list_item_image(
                                 focused,
                                 is_placeholder,
-                                None,
-                                None,
-                                theme.foreground,
-                                t.text_size,
-                                FontWeight::NORMAL,
+                                &theme,
+                                &i18n,
+                                window,
                                 cx,
-                            ),
-                        )
-                    },
-                ])
-                .into_any_element(),
+                            )
+                        } else {
+                            div().min_w(px(0.0)).flex_grow(1.).child(
+                                self.render_text_or_mixed_inline_visuals(
+                                    &theme,
+                                    focused,
+                                    is_placeholder,
+                                    None,
+                                    None,
+                                    theme.foreground,
+                                    t.text_size,
+                                    FontWeight::NORMAL,
+                                    cx,
+                                ),
+                            )
+                        },
+                    ])
+                    .into_any_element()
+            }
             BlockKind::TaskListItem { checked } => {
-                let marker_width = d.list_marker_width.max(d.task_checkbox_size);
+                let (base_marker_width, marker_gap) = list_marker_layout(d, false);
+                let marker_width = base_marker_width.max(d.task_checkbox_size);
                 let first_line_height = t.text_size * t.text_line_height;
                 focused_base
                     .text_size(px(t.text_size))
@@ -3012,7 +3192,7 @@ impl Render for Block {
                     .flex()
                     .flex_row()
                     .items_start()
-                    .gap(px(d.list_marker_gap))
+                    .gap(px(marker_gap))
                     .children([
                         div()
                             .min_w(px(marker_width))
@@ -3073,48 +3253,48 @@ impl Render for Block {
                     ])
                     .into_any_element()
             }
-            BlockKind::NumberedListItem => focused_base
-                .text_size(px(t.text_size))
-                .text_color(theme.foreground)
-                .line_height(rems(t.text_line_height))
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(d.list_marker_gap))
-                .children([
-                    div()
-                        .min_w(px(d.ordered_list_marker_width))
-                        .child(SharedString::from(numbered_list_marker(
-                            self.render_depth,
-                            self.list_ordinal.unwrap_or(1),
-                        ))),
-                    if showing_rendered_image || self.showing_image_source_with_render() {
-                        self.render_list_item_image(
-                            focused,
-                            is_placeholder,
-                            &theme,
-                            &i18n,
-                            window,
-                            cx,
-                        )
-                    } else {
-                        div().min_w(px(0.0)).flex_grow(1.).child(
-                            self.render_text_or_mixed_inline_visuals(
-                                &theme,
+            BlockKind::NumberedListItem => {
+                let (marker_width, marker_gap) = list_marker_layout(d, true);
+                focused_base
+                    .text_size(px(t.text_size))
+                    .text_color(theme.foreground)
+                    .line_height(rems(t.text_line_height))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(marker_gap))
+                    .children([
+                        div().min_w(px(marker_width)).child(SharedString::from(
+                            numbered_list_marker(self.render_depth, self.list_ordinal.unwrap_or(1)),
+                        )),
+                        if showing_rendered_image || self.showing_image_source_with_render() {
+                            self.render_list_item_image(
                                 focused,
                                 is_placeholder,
-                                None,
-                                None,
-                                theme.foreground,
-                                t.text_size,
-                                FontWeight::NORMAL,
+                                &theme,
+                                &i18n,
+                                window,
                                 cx,
-                            ),
-                        )
-                    },
-                ])
-                .into_any_element(),
+                            )
+                        } else {
+                            div().min_w(px(0.0)).flex_grow(1.).child(
+                                self.render_text_or_mixed_inline_visuals(
+                                    &theme,
+                                    focused,
+                                    is_placeholder,
+                                    None,
+                                    None,
+                                    theme.foreground,
+                                    t.text_size,
+                                    FontWeight::NORMAL,
+                                    cx,
+                                ),
+                            )
+                        },
+                    ])
+                    .into_any_element()
+            }
             BlockKind::Quote => focused_base
                 .text_size(px(t.text_size))
                 .text_color(theme.muted_foreground)
@@ -3169,7 +3349,12 @@ impl Render for Block {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(d.callout_header_gap))
+                    // TUI 按整字符格留白，避免图标与标签粘成 `iNote`。
+                    .gap(px(if cfg!(feature = "tui") {
+                        crate::theme::tui_cell_size().0
+                    } else {
+                        d.callout_header_gap
+                    }))
                     .child(
                         div()
                             .text_size(px(t.text_size))
@@ -3192,12 +3377,21 @@ impl Render for Block {
                     .flex_row()
                     .items_center()
                     .gap(px(d.list_marker_gap))
+                    .when(cfg!(feature = "tui"), |this| {
+                        // 徽章与文字行高锁定为字符格，避免 2px 徽章内边距把整行
+                        // 顶到非字符格高度，导致后续脚注内容错行。
+                        this.line_height(rems(t.text_line_height))
+                    })
                     .text_size(px(t.code_size))
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
                             .px(px(d.footnote_badge_padding_x))
-                            .py(px(d.footnote_badge_padding_y))
+                            .py(px(if cfg!(feature = "tui") {
+                                0.0
+                            } else {
+                                d.footnote_badge_padding_y
+                            }))
                             .rounded(px(999.0))
                             .bg(theme.primary)
                             .text_size(badge_text_size)
@@ -4076,7 +4270,7 @@ impl Render for Block {
                 let add_button = div()
                     .id(ElementId::Name(format!("fm-add-{}", self.record.id).into()))
                     .px(px(8.0))
-                    .py(px(2.0))
+                    .py(px(if cfg!(feature = "tui") { 0.0 } else { 2.0 }))
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
@@ -4100,6 +4294,10 @@ impl Render for Block {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .when(cfg!(feature = "tui"), |this| {
+                        this.h(px(crate::theme::tui_cell_size().1))
+                            .line_height(rems(t.text_line_height))
+                    })
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -4128,13 +4326,18 @@ impl Render for Block {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(if cfg!(feature = "tui") { 0.0 } else { 6.0 }))
                     .rounded_sm()
                     .border(px(1.0))
                     .border_color(theme.border)
                     .bg(theme.list_even)
                     .px(px(d.code_block_padding_x))
-                    .py(px(d.block_padding_y))
+                    // TUI：上下各 1px 边框 + 一格内边距，使面板总高保持字符格整数倍。
+                    .py(px(if cfg!(feature = "tui") {
+                        crate::theme::tui_cell_size().1 - 1.0
+                    } else {
+                        d.block_padding_y
+                    }))
                     .child(header)
                     .child(body);
                 let element = focused_base.w_full().child(panel);

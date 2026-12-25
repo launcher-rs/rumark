@@ -2240,7 +2240,7 @@ impl Editor {
     pub(super) fn on_browse_link_image_file(
         &mut self,
         _event: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(dialog) = self.link_dialog.as_ref() else {
@@ -2250,12 +2250,17 @@ impl Editor {
             return;
         }
         let editor = cx.entity();
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        let receiver = crate::path_prompt::editor_prompt_for_paths(
+            self,
+            window,
+            cx,
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            },
+        );
         cx.spawn(async move |_weak: WeakEntity<Self>, cx| {
             let Ok(Ok(Some(mut paths))) = receiver.await else {
                 return;

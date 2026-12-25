@@ -79,10 +79,12 @@ impl Editor {
         title: InlineTextTree,
         position: CellPosition,
         alignment: TableColumnAlignment,
+        column_count: usize,
     ) -> Entity<Block> {
         let block = Self::new_block(cx, BlockRecord::new(BlockKind::Paragraph, title));
         block.update(cx, |block, _cx| {
             block.set_table_cell_mode(position, alignment);
+            block.set_table_cell_column_count(column_count);
         });
         block
     }

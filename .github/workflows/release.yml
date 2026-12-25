@@ -1,7 +1,7 @@
-# 双模式发布（同一个 job，两种目标）：
+# 多平台发布（同一个 workflow，两种目标）：
 #   推 `v*` 标签 → 正式版本归档：release 名与 git tag 都是该版本号，不碰 latest，编译档固定 size。
 #   手动 workflow_dispatch → 滚动 `latest`：全平台触发删旧建新，单平台触发只替换该平台附件。
-# 各平台编完即传附件，互不等待；Windows 必过，Linux/macOS 尽力而为。
+# Windows/Linux/macOS 与 Android/WASM/TUI 编完即传附件，互不等待。
 name: release
 
 on:
@@ -22,7 +22,7 @@ on:
         required: false
         default: 'all'
         type: choice
-        options: [all, windows, linux, macos]
+        options: [all, windows, linux, macos, android, wasm, tui]
 
 permissions:
   contents: write
@@ -82,6 +82,7 @@ jobs:
             windows) m="[$win]" ;;
             linux) m="[$lin]" ;;
             macos) m="[$mac]" ;;
+            android|wasm|tui) m='[]' ;;
             *) m="[$win,$lin,$mac]" ;;
           esac
 
@@ -112,10 +113,10 @@ jobs:
                 found && /^## / { exit }
                 found { print }
               ' CHANGELOG.md > "$notes_file" && [ -s "$notes_file" ]; then
-                printf '\n\n---\n\n版本发布 %s，三平台各一个包：rumark-<平台>.zip（Windows）/ rumark-<平台>.tar.gz（Linux/macOS），解压即用，含可执行文件、README 和许可证。\n' "$TAG" >> "$notes_file"
+              printf '\n\n---\n\n版本 %s 附带 Windows、Linux、macOS、Android APK、Web/WASM 和 TUI 构建产物。\n' "$TAG" >> "$notes_file"
               else
                 echo "::warning::CHANGELOG.md 中没有版本 $ver 的段落，Release 说明使用通用文案；发布前请在 CHANGELOG.md 补充该版本的变化"
-                printf '版本发布 %s，三平台各一个包：rumark-<平台>.zip（Windows）/ rumark-<平台>.tar.gz（Linux/macOS），解压即用，含可执行文件、README 和许可证。\n' "$TAG" > "$notes_file"
+                printf '版本 %s 附带 Windows、Linux、macOS、Android APK、Web/WASM 和 TUI 构建产物。\n' "$TAG" > "$notes_file"
               fi
               gh release create "$TAG" --title "Rumark $TAG" --notes-file "$notes_file"
             fi
@@ -131,7 +132,7 @@ jobs:
           gh release edit latest --title "最新构建（手动触发，滚动更新）" --notes "编译档：$PROF（size 体积最小，release 速度优先）。
 
           滚动更新：全平台触发删旧建新；单平台触发只替换该平台附件，不碰其他的。
-          每个平台一个包：rumark-<平台>.zip（Windows）/ .tar.gz（Linux/macOS），解压即用，含可执行文件、README 和许可证。
+          附件包含 Windows/Linux/macOS、Android APK、Web/WASM 与 TUI 构建产物。
           说明：Windows 为主力验证平台；Linux/macOS 为交叉尝试编译，未在真机完整验证，遇到问题欢迎提 Issue。"
 
   build:
@@ -139,6 +140,7 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.os }}
     # Linux/macOS 只是尝试编译：本机无对应设备验证，挂了也不阻塞其他平台发版。
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'linux' || inputs.platform == 'macos'
     continue-on-error: ${{ matrix.best-effort }}
     strategy:
       fail-fast: false
@@ -206,3 +208,173 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload '${{ needs.prepare.outputs.tag }}' dist/*.tar.gz --clobber
+
+  android:
+    name: build (android arm64 APK)
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'android'
+    runs-on: ubuntu-22.04
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 Android target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Android SDK / NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: 安装 NDK 与 cargo-ndk
+        shell: bash
+        run: |
+          sdkmanager "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: 校验正式版签名 Secrets
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          KEYSTORE: ${{ env.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ env.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ env.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ env.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE" || -z "$STORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::正式 Android 发布需要设置 ANDROID_KEYSTORE_BASE64、ANDROID_STORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD。"
+            exit 1
+          fi
+
+      - name: 配置 Android 发布签名
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        shell: bash
+        env:
+          KEYSTORE: ${{ env.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ env.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ env.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ env.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE" | base64 --decode > android/rumark-release.jks
+          cat > android/keystore.properties <<EOF
+          storeFile=rumark-release.jks
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: 构建 Android APK
+        shell: bash
+        run: rgpui android build --profile '${{ needs.prepare.outputs.profile }}'
+
+      - name: 整理 APK 产物
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HAS_SIGNING_KEY: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          mkdir -p dist
+          suffix='debug-signed'
+          if [ "$HAS_SIGNING_KEY" = 'true' ]; then suffix='signed'; fi
+          cp target/android/app/outputs/apk/release/app-release.apk "dist/rumark-android-arm64-v8a-${TAG}-${suffix}.apk"
+
+      - name: 发布 APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" dist/*.apk --clobber
+
+  wasm:
+    name: build (web wasm)
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'wasm'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 wasm target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm
+
+      - name: 安装 trunk
+        uses: jetli/trunk-action@v0.5.0
+        with:
+          version: latest
+
+      - name: 构建 Web/WASM
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          # 下载包可部署在任意站点子路径；GitHub Pages job 自己仍使用固定仓库 public URL。
+          trunk build --release --cargo-profile size --no-default-features --public-url "./"
+          mkdir -p dist-release
+          cp -R dist/. dist-release/
+          tar -czf "rumark-web-wasm-${TAG}.tar.gz" -C dist-release .
+
+      - name: 发布 Web/WASM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" "rumark-web-wasm-${TAG}.tar.gz" --clobber
+
+  tui:
+    name: build (tui)
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'tui'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-tui
+
+      - name: 构建 TUI
+        shell: bash
+        run: cargo tui --profile '${{ needs.prepare.outputs.profile }}'
+
+      - name: 打包 TUI
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p stage
+          cp "target/tui/${{ needs.prepare.outputs.profile }}/rumark" stage/
+          cp README.md CHANGELOG.md LICENSE-APACHE NOTICE stage/
+          tar -czf "rumark-tui-linux-x86_64-${TAG}.tar.gz" -C stage .
+
+      - name: 发布 TUI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" "rumark-tui-linux-x86_64-${TAG}.tar.gz" --clobber

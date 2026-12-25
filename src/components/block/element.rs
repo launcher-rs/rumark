@@ -12,6 +12,25 @@ const SOURCE_LINE_NUMBER_MIN_DIGITS: usize = 2;
 const SOURCE_LINE_NUMBER_GAP: f32 = 12.0;
 const SOURCE_LINE_NUMBER_DIGIT_WIDTH_RATIO: f32 = 0.62;
 
+/// 文本行高：TUI 网格模式下锁定为一个字符格高度，保证每行文字恰好落在
+/// 终端的一行上；桌面端沿用窗口默认行高。
+fn editor_line_height(window: &Window) -> Pixels {
+    if cfg!(feature = "tui") {
+        crate::theme::tui_line_height_px()
+    } else {
+        window.line_height()
+    }
+}
+
+/// TUI 是否处于字符格网格对齐模式（Text/Hybrid 字符层）。
+#[cfg(feature = "tui")]
+fn tui_grid_aligned() -> bool {
+    matches!(
+        rgpui_platform::detected_render_mode(),
+        rgpui_platform::RenderMode::Text | rgpui_platform::RenderMode::Hybrid
+    )
+}
+
 /// 统计源码行数。
 fn source_line_count(text: &str) -> usize {
     text.split('\n').count().max(1)
@@ -390,6 +409,29 @@ pub(super) fn position_for_offset(
     line.position_for_index(offset, line_height)
 }
 
+/// 把光标矩形吸附到终端字符格。
+///
+/// TUI 字符层以字符格为最小绘制单位：字形列号按 `floor(x / cell_w)` 落格，
+/// 光标若保留桌面端的细线宽度或落在格中线，就会与字符错位或跨两格。这里把
+/// 左上角对齐到所在格，宽高扩成整格，让光标恰好覆盖当前字符位置。
+#[cfg(feature = "tui")]
+fn snap_to_terminal_cell(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    if !tui_grid_aligned() {
+        return bounds;
+    }
+    let (cell_w, cell_h) = rgpui_platform::tui::cell_pixels();
+    let cell_w = cell_w.max(1) as f32;
+    let cell_h = cell_h.max(1) as f32;
+    let x = (f32::from(bounds.origin.x).max(0.0) / cell_w).floor() * cell_w;
+    let y = (f32::from(bounds.origin.y).max(0.0) / cell_h).floor() * cell_h;
+    Bounds::new(point(px(x), px(y)), size(px(cell_w), px(cell_h)))
+}
+
+#[cfg(not(feature = "tui"))]
+fn snap_to_terminal_cell(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    bounds
+}
+
 /// 取偏移对应的光标边界。
 pub(super) fn cursor_bounds_for_offset(
     lines: &[WrappedLine],
@@ -406,10 +448,10 @@ pub(super) fn cursor_bounds_for_offset(
     let origin_x = aligned_line_left(layout, bounds, align);
     let cursor_pos = position_for_offset(layout, offset_in_line, line_height, true)?;
     let y_offset = bounds.top() + wrapped_line_top(lines, line_height, line_idx);
-    Some(Bounds::new(
+    Some(snap_to_terminal_cell(Bounds::new(
         point(origin_x + cursor_pos.x, y_offset + cursor_pos.y),
         size(cursor_width, line_height),
-    ))
+    )))
 }
 
 /// 取范围对应的绘制边界。
@@ -691,7 +733,7 @@ impl Element for CodeLanguageBarElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = px(ThemeDimensions::DEFAULT.code_language_input_height)
-            .max(window.line_height())
+            .max(editor_line_height(window))
             .into();
         (window.request_layout(style, [], cx), ())
     }
@@ -990,7 +1032,7 @@ impl Element for TextBlockElement {
         };
 
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
+        let line_height = editor_line_height(window);
         let source_line_number_gutter_width = if show_source_line_numbers {
             source_line_number_gutter_width(source_line_count, font_size)
         } else {
@@ -1065,7 +1107,7 @@ impl Element for TextBlockElement {
             .clone()
             .unwrap_or_else(|| input.selected_range.clone());
         let cursor = input.caret_offset();
-        let line_height = window.line_height();
+        let line_height = editor_line_height(window);
         let focused = input.focus_handle.is_focused(window);
         let show_inline_code_backgrounds = !input.is_source_raw_mode();
         let show_source_line_numbers = input.show_source_line_numbers();

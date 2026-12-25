@@ -5,6 +5,7 @@
 //! 一个打开下标：任意时刻最多展开一个菜单，切换、点击外部与选中菜单项都会
 //! 同步收起。
 
+use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
 
 use super::Editor;
@@ -23,9 +24,43 @@ impl Editor {
         let is_open = self.titlebar_menu_open == Some(index);
         let popup = self.titlebar_menu_popup.clone().filter(|_| is_open);
         let label = menu.name.clone();
+        let theme = cx.theme().clone();
 
         // 触发器在捕获阶段处理按下：菜单层的“点击外部关闭”同样在捕获阶段，
         // 先收起/切换并阻断传播，避免旧菜单的关闭回调把新展开的菜单一起收掉。
+        let trigger_button: AnyElement = if cfg!(feature = "tui") {
+            // TUI 终端一行就是一个字符格：按钮不再用固定 24px 高的框架 Button，
+            // 改为恰好占满一格高的扁平触发器，避免把标题栏撑高到两行。
+            let (_cell_w, cell_h) = crate::theme::tui_cell_size();
+            div()
+                .h(px(cell_h))
+                .flex()
+                .items_center()
+                .rounded(px(3.0))
+                .when(is_open, |this| this.bg(theme.accent.opacity(0.18)))
+                .hover(|this| this.bg(theme.secondary_hover))
+                .child(
+                    div()
+                        .text_size(px(text_size))
+                        .line_height(relative(1.0))
+                        .child(label),
+                )
+                .into_any_element()
+        } else {
+            Button::new(("titlebar-menu-button", index))
+                .with_variant(ButtonVariant::Ghost)
+                .with_size(ElementSize::Small)
+                .compact()
+                .selected(is_open)
+                .child(
+                    div()
+                        .text_size(px(text_size))
+                        .line_height(relative(1.0))
+                        .child(label),
+                )
+                .into_any_element()
+        };
+
         let trigger = div()
             .relative()
             .id(("titlebar-menu", index))
@@ -44,19 +79,7 @@ impl Editor {
                     this.hover_titlebar_menu(index, window, cx);
                 }
             }))
-            .child(
-                Button::new(("titlebar-menu-button", index))
-                    .with_variant(ButtonVariant::Ghost)
-                    .with_size(ElementSize::Small)
-                    .compact()
-                    .selected(is_open)
-                    .child(
-                        div()
-                            .text_size(px(text_size))
-                            .line_height(relative(1.0))
-                            .child(label),
-                    ),
-            );
+            .child(trigger_button);
 
         match popup {
             Some(popup) => trigger

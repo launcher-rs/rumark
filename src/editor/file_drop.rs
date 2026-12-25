@@ -679,7 +679,13 @@ impl Editor {
         // 不在弹框前序列化：对话框期间文档可能继续被编辑，写盘前重新取当前
         // 文本才能避免「保存旧内容却清掉脏标记」的静默丢数据。
         let (default_dir, suggested_name) = self.save_dialog_defaults();
-        let prompt = cx.prompt_for_new_path(&default_dir, suggested_name.as_deref());
+        let prompt = crate::path_prompt::editor_prompt_for_new_path(
+            self,
+            window,
+            cx,
+            &default_dir,
+            suggested_name.as_deref(),
+        );
         let weak_editor = cx.entity().downgrade();
         let weak_editor_for_cancel = weak_editor.clone();
         let weak_editor_for_error = weak_editor.clone();

@@ -17,7 +17,7 @@ use rgpui::menu::ContextMenuExt;
 #[cfg(not(target_os = "android"))]
 use rgpui::menu::PopupMenu;
 use rgpui::prelude::FluentBuilder as _;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(feature = "tui")))]
 use rgpui::title_bar::{TITLE_BAR_LEFT_PADDING, TitleBar};
 
 pub(crate) const GITHUB_URL: &str = "https://github.com/launcher-rs/rumark";
@@ -289,13 +289,14 @@ fn footnote_row_top_gap(previous: Option<RowSpacingInfo>, default_gap: f32) -> f
 }
 
 /// 判断目标系统是否支持窗内菜单（除 macOS 外均支持）。
-#[cfg(not(target_os = "android"))]
+/// TUI 自绘标题栏菜单不走这套判定（终端没有系统菜单栏），仅单测使用。
+#[cfg(all(not(target_os = "android"), any(not(feature = "tui"), test)))]
 fn supports_in_window_menu_for_target_os(target_os: &str) -> bool {
     target_os != "macos"
 }
 
 /// 判断当前系统是否支持窗内菜单。
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(feature = "tui")))]
 fn supports_in_window_menu() -> bool {
     supports_in_window_menu_for_target_os(std::env::consts::OS)
 }
@@ -354,6 +355,13 @@ fn footnote_group_shell(
     theme: &Theme,
     dimensions: &ThemeDimensions,
 ) -> AnyElement {
+    // TUI 字符网格：脚注外壳框线占一行，上下各留一行内边距
+    // （框线 1px + 内边距 cell_h - 1px），文字落在框线下方的整格字符行。
+    let padding_y = if cfg!(feature = "tui") {
+        crate::theme::tui_cell_size().1 - 1.0
+    } else {
+        dimensions.footnote_padding_y
+    };
     div()
         .w_full()
         .flex_shrink_0()
@@ -361,7 +369,7 @@ fn footnote_group_shell(
         .flex_col()
         .gap(px(0.0))
         .px(px(dimensions.footnote_padding_x))
-        .py(px(dimensions.footnote_padding_y))
+        .py(px(padding_y))
         .rounded(px(dimensions.footnote_radius))
         .border(px(1.0))
         .border_color(theme.border)
@@ -400,6 +408,10 @@ impl Editor {
         // 阅读模式不把焦点交给块：块聚焦会拉起软键盘并允许键入。
         if self.read_mode {
             self.pending_focus = None;
+            return;
+        }
+        // TUI 路径输入浮层打开时焦点属于浮层输入框，不能被挂起的块聚焦抢走。
+        if self.has_tui_modal_prompt() {
             return;
         }
         if let Some(entity_id) = self.pending_focus.take()
@@ -1255,7 +1267,10 @@ impl Editor {
                         let mut footnote_end = group_end;
                         while footnote_end < block_count
                             && spacing_for(footnote_end).callout_anchor == Some(callout_anchor)
-                            && spacing_for(footnote_end).footnote_anchor == Some(footnote_anchor)
+                            && (cfg!(feature = "tui")
+                                || spacing_for(footnote_end).footnote_anchor
+                                    == Some(footnote_anchor))
+                            && spacing_for(footnote_end).footnote_anchor.is_some()
                         {
                             footnote_end += 1;
                         }
@@ -1283,7 +1298,9 @@ impl Editor {
             if let Some(footnote_anchor) = first_spacing.footnote_anchor {
                 let mut group_end = index;
                 while group_end < block_count
-                    && spacing_for(group_end).footnote_anchor == Some(footnote_anchor)
+                    && (cfg!(feature = "tui")
+                        || spacing_for(group_end).footnote_anchor == Some(footnote_anchor))
+                    && spacing_for(group_end).footnote_anchor.is_some()
                 {
                     group_end += 1;
                 }
@@ -1639,6 +1656,13 @@ impl Render for Editor {
             child_count: block_rows.len(),
         });
 
+        let (scroll_padding_x, scroll_padding_top) = if cfg!(feature = "tui") {
+            // 顶部留一个字符格空白，避免首块正文紧贴标题栏/标签栏。
+            let (cell_w, cell_h) = crate::theme::tui_cell_size();
+            (cell_w, cell_h)
+        } else {
+            (d.editor_padding, d.editor_padding)
+        };
         let scroll_content = div()
             .id("editor-scroll-inner")
             .flex()
@@ -1659,7 +1683,10 @@ impl Render for Editor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_editor_scroll_wheel))
-            .p(px(d.editor_padding))
+            // TUI 终端：正文顶部不留像素偏移（否则行基线跨到下一字符格），
+            // 左右各留一个字符格的边距，保持与字符网格对齐。
+            .px(px(scroll_padding_x))
+            .pt(px(scroll_padding_top))
             .pb(px(d.editor_padding
                 + scroll_trigger_padding
                 + scroll_beyond_bottom))
@@ -1870,11 +1897,49 @@ impl Render for Editor {
             // 根容器可聚焦：触摸开始会把焦点降级到最外层可聚焦祖先，返回键映射的
             // Escape 也沿焦点路径派发；挂上焦点句柄后失焦时返回键仍能路由到编辑器。
             .track_focus(&self.root_focus);
-        // 桌面走框架 TitleBar 组件（含最小化/最大化/关闭按钮与文字菜单）；
-        // Android 用移动端顶栏（菜单按钮 + 文档标题 + 撤销/重做/保存）。
         #[cfg(target_os = "android")]
         let base = base.child(self.render_mobile_top_bar(&theme, &i18n, window, cx));
-        #[cfg(not(target_os = "android"))]
+        // TUI 终端：自绘一行高的标题栏（恰占一个字符格），不套桌面 TitleBar 组件
+        // （34px 高 + 窗口控制按钮在终端里既无意义又会把正文顶离字符网格）。
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        let base = if !self.focus_mode {
+            let (cell_w, cell_h) = crate::theme::tui_cell_size();
+            let menus = cx.get_menus().unwrap_or_default();
+            let titlebar_menu_text_size = d.titlebar_menu_text_size;
+            let menu_buttons: Vec<AnyElement> = menus
+                .iter()
+                .enumerate()
+                .map(|(index, menu)| {
+                    self.render_titlebar_menu(index, menu, titlebar_menu_text_size, cx)
+                })
+                .collect();
+            let titlebar_content = h_flex()
+                .w_full()
+                .h(px(cell_h))
+                .items_center()
+                // 间隔按整字符格，菜单之间始终恰好空一格。
+                .gap(px(cell_w))
+                .pl(px(cell_w))
+                .bg(theme.title_bar)
+                .child(
+                    // 纯 TUI 不渲染 SVG（品牌图标画不出来），改用文字品牌，与桌面图标同槽位。
+                    div().flex_shrink_0().flex().items_center().child(
+                        div()
+                            .text_size(px(d.titlebar_brand_text_size))
+                            .line_height(relative(1.0))
+                            .font_weight(rgpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.button_secondary_foreground)
+                            .child("Rumark"),
+                    ),
+                )
+                .children(menu_buttons);
+            base.child(titlebar_content)
+        } else {
+            base
+        };
+        // 桌面走框架 TitleBar 组件（含最小化/最大化/关闭按钮与文字菜单）；
+        // Android 用移动端顶栏（菜单按钮 + 文档标题 + 撤销/重做/保存）。
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
         let base = if !self.focus_mode {
             // 标题栏菜单只在非 macOS 绘制（与原生菜单二选一）。
             let menus = supports_in_window_menu()
@@ -1938,23 +2003,25 @@ impl Render for Editor {
         };
         // 多标签窗口在标题栏下方插入标签条；专注模式下连同标题栏一起隐藏。
         #[cfg(not(target_os = "android"))]
-        let existing_multiple_tabs = self
-            .tabs_host
-            .as_ref()
-            .and_then(|host| host.upgrade())
-            .is_some_and(|host| host.read(cx).has_multiple_tabs());
-        let base = if !self.focus_mode
-            && (crate::config::EditorSettings::multi_tab_enabled(cx) || existing_multiple_tabs)
-        {
-            if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
-                base.child(super::tabs::render_tab_strip(
-                    &host, self, &theme, &i18n, cx,
-                ))
+        let base = {
+            let existing_multiple_tabs = self
+                .tabs_host
+                .as_ref()
+                .and_then(|host| host.upgrade())
+                .is_some_and(|host| host.read(cx).has_multiple_tabs());
+            if !self.focus_mode
+                && (crate::config::EditorSettings::multi_tab_enabled(cx) || existing_multiple_tabs)
+            {
+                if let Some(host) = self.tabs_host.as_ref().and_then(|host| host.upgrade()) {
+                    base.child(super::tabs::render_tab_strip(
+                        &host, self, &theme, &i18n, cx,
+                    ))
+                } else {
+                    base
+                }
             } else {
                 base
             }
-        } else {
-            base
         };
         let workspace_width =
             self.workspace_effective_panel_width(f32::from(window.viewport_size().width));
@@ -2238,6 +2305,13 @@ impl Render for Editor {
         } else {
             base
         };
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        let base =
+            if let Some(path_prompt) = self.render_tui_path_prompt_overlay(&theme, window, cx) {
+                base.child(path_prompt)
+            } else {
+                base
+            };
         // 后台保存/导出进度提示：不阻挡交互，完成后自动消失。
         let base = base.when_some(
             self.render_busy_indicator(&theme, &i18n),

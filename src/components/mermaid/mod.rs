@@ -1,20 +1,32 @@
 //! Mermaid 围栏块解析与 SVG 渲染辅助。
 
+#[cfg(feature = "mermaid-render")]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(feature = "mermaid-render")]
 use std::hash::{Hash, Hasher};
+#[cfg(feature = "mermaid-render")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "mermaid-render")]
 use anyhow::anyhow;
 
+#[cfg(feature = "mermaid-render")]
 use crate::components::svg_cache::{load_svg, svg_cache_dir};
 
+#[cfg(feature = "mermaid-render")]
 const MERMAID_SIMPLE_LINE_LIMIT: usize = 8;
+#[cfg(feature = "mermaid-render")]
 const MERMAID_COMPLEX_TARGET_WIDTH_RATIO: f32 = 0.9;
+#[cfg(feature = "mermaid-render")]
 const MERMAID_MAX_VIEWPORT_WIDTH_RATIO: f32 = 1.15;
+#[cfg(feature = "mermaid-render")]
 const MERMAID_SCALE_PER_EXTRA_LINE: f32 = 0.035;
+#[cfg(feature = "mermaid-render")]
 const MERMAID_MAX_SCALE: f32 = 1.75;
+#[cfg(feature = "mermaid-render")]
 const MERMAID_FONT_FAMILY: &str =
     "Microsoft YaHei, PingFang SC, Noto Sans CJK SC, WenQuanYi Micro Hei, sans-serif";
+#[cfg(feature = "mermaid-render")]
 const MERMAID_RENDERER_CACHE_VERSION: u32 = 15;
 
 /// Mermaid 围栏代码块的起始围栏元数据。
@@ -39,6 +51,7 @@ pub(crate) struct MermaidSource {
 
 /// Mermaid 图表渲染为 SVG 缓存文件的结果。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "mermaid-render")]
 pub(crate) struct MermaidRender {
     /// 供 GPUI 图片元素消费的 SVG 文件路径。
     pub(crate) path: PathBuf,
@@ -54,6 +67,7 @@ pub(crate) struct MermaidRender {
 
 /// 展示 SVG 中编码的具体尺寸。
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(feature = "mermaid-render")]
 pub(crate) struct MermaidSize {
     pub(crate) width: f32,
     pub(crate) height: f32,
@@ -124,6 +138,10 @@ pub(crate) fn parse_mermaid_fence_source(raw: &str) -> Option<MermaidSource> {
 }
 
 /// 把 Mermaid 源码渲染为按编辑器展示尺寸的缓存 SVG。
+///
+/// 仅在启用 `mermaid-render` 时编译；纯 TUI 构建不编译本函数（也不读磁盘缓存，
+/// 显示层直接降级为源码文本，避免桌面缓存的 SVG 让 TUI 分配出空白图片占位）。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn render_mermaid_svg_for_display(
     source: &MermaidSource,
     available_width: f32,
@@ -133,6 +151,7 @@ pub(crate) fn render_mermaid_svg_for_display(
 }
 
 /// 用指定渲染器渲染展示 SVG。
+#[cfg(feature = "mermaid-render")]
 fn render_mermaid_svg_for_display_with(
     source: &MermaidSource,
     available_width: f32,
@@ -167,9 +186,11 @@ fn render_mermaid_svg_for_display_with(
     })
 }
 
+#[cfg(feature = "mermaid-render")]
 type MermaidRenderer = fn(&str) -> anyhow::Result<String>;
 
 /// 带缓存地把源码渲染为基础 SVG。
+#[cfg(feature = "mermaid-render")]
 fn render_mermaid_to_svg_cached_with(
     source: &str,
     path: &Path,
@@ -191,16 +212,6 @@ fn render_mermaid_raw(source: &str) -> anyhow::Result<String> {
         return Err(anyhow::anyhow!("Mermaid syntax error"));
     }
     Ok(svg)
-}
-
-/// 未启用 `mermaid-render` 时（纯 TUI）不渲染 SVG：返回错误让显示层回退为源码文本。
-/// Text 模式本就不显示图片，避免为此编入整个 mermaid-renderer 排版栈。
-#[cfg(not(feature = "mermaid-render"))]
-fn render_mermaid_raw(source: &str) -> anyhow::Result<String> {
-    let _ = source;
-    Err(anyhow::anyhow!(
-        "Mermaid rendering is disabled: enable the `mermaid-render` feature"
-    ))
 }
 
 /// 导出路径用：把 Mermaid 源码渲染为固定像素尺寸的 SVG。
@@ -243,6 +254,7 @@ fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 /// Mermaid 内容的稳定缓存键。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn mermaid_cache_key(source: &str) -> String {
     let mut hasher = DefaultHasher::new();
     MERMAID_RENDERER_CACHE_VERSION.hash(&mut hasher);
@@ -252,6 +264,7 @@ pub(crate) fn mermaid_cache_key(source: &str) -> String {
 }
 
 /// 编辑器展示 SVG 内容与缩放的稳定缓存键。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn mermaid_display_cache_key(source: &str, scale: f32) -> String {
     let mut hasher = DefaultHasher::new();
     mermaid_cache_key(source).hash(&mut hasher);
@@ -262,6 +275,7 @@ pub(crate) fn mermaid_display_cache_key(source: &str, scale: f32) -> String {
 }
 
 /// 统计对渲染复杂度有实质贡献的图表行数。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn semantic_mermaid_line_count(source: &str) -> usize {
     let mut in_frontmatter = false;
     source
@@ -281,6 +295,7 @@ pub(crate) fn semantic_mermaid_line_count(source: &str) -> usize {
 }
 
 /// 编辑器渲染 Mermaid 图表所用的展示缩放。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn mermaid_display_scale(
     source: &str,
     intrinsic_width: f32,
@@ -327,6 +342,7 @@ fn strip_fence_indent(line: &str) -> Option<&str> {
 }
 
 /// 重写根 SVG 元素，使 GPUI 感知预期的固有尺寸。
+#[cfg(feature = "mermaid-render")]
 pub(crate) fn scale_mermaid_svg_for_display(
     svg: &str,
     scale: f32,
@@ -348,12 +364,14 @@ pub(crate) fn scale_mermaid_svg_for_display(
 }
 
 /// 取 SVG 固有尺寸。
+#[cfg(feature = "mermaid-render")]
 fn mermaid_svg_intrinsic_size(svg: &str) -> anyhow::Result<MermaidSize> {
     let (start, end) = svg_root_tag_range(svg)?;
     svg_root_size(&svg[start..end])
 }
 
 /// 取 SVG 根标签范围。
+#[cfg(feature = "mermaid-render")]
 fn svg_root_tag_range(svg: &str) -> anyhow::Result<(usize, usize)> {
     let start = svg
         .find("<svg")
@@ -380,6 +398,7 @@ fn svg_root_tag_range(svg: &str) -> anyhow::Result<(usize, usize)> {
 }
 
 /// 从根标签解析尺寸。
+#[cfg(feature = "mermaid-render")]
 fn svg_root_size(root_tag: &str) -> anyhow::Result<MermaidSize> {
     if let Some(view_box) = svg_root_attr(root_tag, "viewBox")
         && let Some(size) = parse_view_box_size(&view_box)
@@ -397,6 +416,7 @@ fn svg_root_size(root_tag: &str) -> anyhow::Result<MermaidSize> {
 }
 
 /// 解析视图框尺寸。
+#[cfg(feature = "mermaid-render")]
 fn parse_view_box_size(view_box: &str) -> Option<MermaidSize> {
     let values = view_box
         .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
@@ -411,6 +431,7 @@ fn parse_view_box_size(view_box: &str) -> Option<MermaidSize> {
 }
 
 /// 解析 SVG 长度值。
+#[cfg(feature = "mermaid-render")]
 fn parse_svg_length(value: &str) -> Option<f32> {
     let value = value.trim();
     let end = value
@@ -423,6 +444,7 @@ fn parse_svg_length(value: &str) -> Option<f32> {
 }
 
 /// 取根标签属性值。
+#[cfg(feature = "mermaid-render")]
 fn svg_root_attr(root_tag: &str, attr_name: &str) -> Option<String> {
     svg_root_attrs(root_tag)
         .into_iter()
@@ -431,6 +453,7 @@ fn svg_root_attr(root_tag: &str, attr_name: &str) -> Option<String> {
 }
 
 /// 重写 SVG 根标签尺寸。
+#[cfg(feature = "mermaid-render")]
 fn rewrite_svg_root_tag(root_tag: &str, size: MermaidSize) -> anyhow::Result<String> {
     let attrs = svg_root_attrs(root_tag)
         .into_iter()
@@ -455,6 +478,7 @@ fn rewrite_svg_root_tag(root_tag: &str, size: MermaidSize) -> anyhow::Result<Str
 }
 
 #[derive(Debug)]
+#[cfg(feature = "mermaid-render")]
 struct SvgRootAttr {
     name: String,
     value: Option<String>,
@@ -462,6 +486,7 @@ struct SvgRootAttr {
 }
 
 /// 解析根标签属性列表。
+#[cfg(feature = "mermaid-render")]
 fn svg_root_attrs(root_tag: &str) -> Vec<SvgRootAttr> {
     let Some(mut index) = root_tag.find("<svg").map(|index| index + "<svg".len()) else {
         return Vec::new();
@@ -530,16 +555,19 @@ fn svg_root_attrs(root_tag: &str) -> Vec<SvgRootAttr> {
 }
 
 /// 取基础缓存文件路径。
+#[cfg(feature = "mermaid-render")]
 fn mermaid_base_cache_path(key: &str) -> anyhow::Result<PathBuf> {
     mermaid_cache_file_path("base", key)
 }
 
 /// 取展示缓存文件路径。
+#[cfg(feature = "mermaid-render")]
 fn mermaid_display_cache_path(key: &str) -> anyhow::Result<PathBuf> {
     mermaid_cache_file_path("display", key)
 }
 
 /// 拼接缓存文件路径。
+#[cfg(feature = "mermaid-render")]
 fn mermaid_cache_file_path(kind: &str, key: &str) -> anyhow::Result<PathBuf> {
     let dir = svg_cache_dir(&format!("mermaid-svg/{kind}"))?;
     Ok(dir.join(format!("{key}.svg")))

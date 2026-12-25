@@ -29,6 +29,10 @@ rgpui windows build --release
 cargo tui
 cargo tui-run -- [FILES...]
 # 终端图形协议：cargo tui-graphics；TUI 下保留导出与高亮：cargo tui-full
+# 注意：TUI 为实验性纯文本形态，受终端字符网格限制，整体效果并不好，
+# 仅适合轻量查看与纯文本编辑；改动以不破坏桌面 / Web 行为为前提。
+# 终端下无原生文件对话框，路径选择走 src/path_prompt.rs 的应用内输入浮层；
+# 字符网格约定与验收方式见 AGENTS.md「TUI 字符网格渲染约定」。
 
 # Web / WASM（独立 DOM 编辑器，产物在 dist/）
 trunk build --no-default-features
@@ -39,6 +43,17 @@ rgpui web build --release --profile size
 rgpui android build --profile size
 rgpui android build --release
 ```
+
+### GitHub Release 的 Android APK 签名
+
+推送 `v*` 标签时，Release 工作流要求固定的 Android 发布 keystore。不要把 keystore 或密码提交到仓库；在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置以下 repository secrets：
+
+- `ANDROID_KEYSTORE_BASE64`：发布 `.jks` 文件的 Base64 单行内容
+- `ANDROID_STORE_PASSWORD`：keystore 密码
+- `ANDROID_KEY_ALIAS`：密钥别名
+- `ANDROID_KEY_PASSWORD`：密钥密码
+
+可在本机生成私有 keystore 后，用 `base64 -w 0 rumark-release.jks`（macOS 可用 `base64 < rumark-release.jks | tr -d '\n'`）取得 Base64，再粘贴进 Secret。务必把 keystore 和密码备份到安全位置；以后 APK 更新必须使用相同签名。手动发布 `latest` 时，如果没有这些 Secrets，会回退到 Android debug key 签名，适合侧载测试，不能作为 Google Play 发布密钥或保证覆盖安装旧版。
 
 ## 验证
 

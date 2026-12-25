@@ -340,6 +340,9 @@ impl Editor {
         dimensions: &crate::theme::ThemeDimensions,
     ) -> f32 {
         let available_content_width = (viewport_width - dimensions.editor_padding * 2.0).max(1.0);
+        if cfg!(feature = "tui") {
+            return available_content_width;
+        }
         let centered_ratio = Self::centered_column_ratio(viewport_width, dimensions);
         let base_width = (available_content_width * centered_ratio)
             .max(320.0)

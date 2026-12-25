@@ -21,6 +21,7 @@ impl Editor {
         table: &TableModel,
         cx: &mut Context<Self>,
     ) {
+        let column_count = table.header.len();
         let header = table
             .header
             .iter()
@@ -33,7 +34,7 @@ impl Editor {
                     .copied()
                     .unwrap_or(TableColumnAlignment::Default);
                 let position = CellPosition { row: 0, column };
-                let cell = Self::new_table_cell_block(cx, title, position, alignment);
+                let cell = Self::new_table_cell_block(cx, title, position, alignment, column_count);
                 self.table_cells.insert(
                     cell.entity_id(),
                     CellBinding {
@@ -64,7 +65,13 @@ impl Editor {
                             row: body_row_index + 1,
                             column,
                         };
-                        let cell = Self::new_table_cell_block(cx, title, position, alignment);
+                        let cell = Self::new_table_cell_block(
+                            cx,
+                            title,
+                            position,
+                            alignment,
+                            column_count,
+                        );
                         self.table_cells.insert(
                             cell.entity_id(),
                             CellBinding {

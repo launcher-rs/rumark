@@ -186,6 +186,8 @@ pub struct Block {
     pub(crate) table_runtime: Option<TableRuntime>,
     pub(crate) table_cell_position: Option<CellPosition>,
     pub(crate) table_cell_alignment: Option<TableColumnAlignment>,
+    /// 所属表格的总列数（用于判断是否为最后一列）。
+    pub(crate) table_cell_column_count: Option<usize>,
     pub(crate) table_axis_preview: Option<AxisMarker>,
     pub(crate) table_axis_selection: Option<AxisMarker>,
     pub(crate) table_axis_highlight: TableAxisHighlight,
@@ -322,6 +324,7 @@ impl Block {
             table_runtime: None,
             table_cell_position: None,
             table_cell_alignment: None,
+            table_cell_column_count: None,
             table_axis_preview: None,
             table_axis_selection: None,
             table_axis_highlight: TableAxisHighlight::None,
@@ -452,6 +455,11 @@ impl Block {
 
     /// 按类型同步编辑模式。
     pub(crate) fn sync_edit_mode_from_kind(&mut self) {
+        // 源码文档模式是整篇视图级状态：文档就是一个纯文本块，块类型同步不得
+        // 把它切回富文本，否则一编辑就变成渲染态、行号也消失。
+        if self.edit_mode == EditMode::SourceRaw {
+            return;
+        }
         if self.table_cell_position.is_some() {
             self.edit_mode = EditMode::RenderedRich;
             self.show_source_line_numbers = false;

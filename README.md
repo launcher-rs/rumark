@@ -8,7 +8,7 @@
 
 > 关于名称：主品牌为 **Rumark**，中文名 **茹墨**（曾用名「拾墨」，因同名项目太多而更换）。「茹」有含、吸纳之义，如「茹古涵今」；「茹墨」即含墨纳文，与编辑器的气质相合，又同音「如墨」，取落笔如墨的诗意。
 
-> 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` / `clippy`、TUI 构建、Android 库检查和 Web 部署。
+> 当前发布与真机验证以 Windows 桌面、Android 和 Web 为主；Linux 可从源码构建，CI 在 Ubuntu 上执行 `fmt` / `clippy`、TUI 构建、Android 库检查和 Web 部署。TUI 为实验性纯文本形态，受终端字符网格限制，整体效果并不好，仅适合轻量查看与纯文本编辑。
 
 ## 快速开始
 
@@ -30,7 +30,7 @@ cargo run -p rumark -- [FILES...]
 | Linux 桌面 | 从源码编译的可执行文件 | `cargo build -p rumark --release`（需 X11 / Wayland / ALSA / udev 等原生依赖） | 同 `lint` job，仅静态检查，不产出 Linux 包 | 不做安装包和系统集成，依赖本机桌面库 |
 | Android | arm64 APK | `rgpui android build --profile size` / `rgpui android build --release` | `cargo ndk -t arm64-v8a check --lib`，不打包 APK、不跑真机 | 触摸优先 UI、SAF 文件保存，无桌面工作区文件树 |
 | Web / WASM | GitHub Pages 站点，独立 DOM 编辑器 | `trunk build --no-default-features`；发布见下方 CI 命令 | `lint` 全绿后仅 `main` push 自动部署 Pages | 不走 `rgpui` canvas；Mermaid 为按需 chunk；有 tab / 草稿 / 源码分栏 |
-| TUI | 终端纯文本程序，产物隔离在 `target/tui` | `cargo tui` / `cargo tui-run -- [FILES...]` | `cargo tui` 构建 | 不编 GUI / 导出 / 高亮；表格、图片与公式显示弱，不建议作为主力 |
+| TUI | 终端纯文本程序，产物隔离在 `target/tui` | `cargo tui` / `cargo tui-run -- [FILES...]` | `cargo tui` 构建 | 实验性，整体效果并不好：不编 GUI / 导出 / 高亮；表格、图片、公式与主题显示弱，无原生文件对话框，仅单窗口，不建议作为主力 |
 
 ```sh
 # Windows 桌面发布包
@@ -102,7 +102,9 @@ Web 版由 CI 自动部署到 GitHub Pages（`https://launcher-rs.github.io/ruma
 ### TUI 端
 
 - 默认纯文本构建，不拉桌面栈与终端图形协议；`cargo tui-full` 可在终端下保留 PDF / DOCX 导出与完整语法高亮。
-- **体验尚不成熟**：终端字符网格下块布局、表格、图片与数学公式的显示效果明显弱于桌面 / Web 版，目前只适合轻量查看与纯文本编辑，不建议作为主力编辑环境。
+- **整体效果并不好（实验性）**：终端字符网格下块布局、表格、图片、数学公式、主题与对话框的显示和交互明显弱于桌面 / Web 版，目前只适合轻量查看与纯文本编辑，不建议作为主力编辑环境。
+- **单窗口与路径输入**：终端下只有一个原生窗口，多文档以标签页呈现；新建窗口/新建文档不会静默清空当前文档（有未保存内容会先确认）。没有原生文件对话框，打开文件/文件夹、保存、另存为、导出等改为应用内路径输入浮层（Enter 确认、Esc 取消，支持相对路径、引号与 `~` 展开）。
+- 已补齐的基础可用项：标题栏与标签条按字符格对齐、正文顶部留白、标签 `×` 可点击关闭、打开/保存/另存为与路径校验可用；其余高级排版与富媒体仍以桌面 / Web 为准。
 
 ## 工作区与默认打开方式
 

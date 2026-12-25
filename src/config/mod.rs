@@ -14,10 +14,14 @@ pub(crate) mod preferences;
 
 pub(crate) use preferences::{
     ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
-    PDF_FONT_SIZE_DEFAULT, PDF_FONT_SIZE_MAX, PDF_FONT_SIZE_MIN, PDF_MARGIN_DEFAULT,
-    PDF_MARGIN_MAX, PDF_MARGIN_MIN, PendingConfigRecovery, apply_configured_language,
-    apply_configured_theme, import_language_config_and_select, import_theme_config_and_select,
+    PendingConfigRecovery, apply_configured_language, apply_configured_theme,
+    import_language_config_and_select, import_theme_config_and_select,
     load_or_create_app_preferences, open_preferences_window, read_app_preferences, set_publish_dir,
+};
+#[cfg(feature = "export-pdf")]
+pub(crate) use preferences::{
+    PDF_FONT_SIZE_DEFAULT, PDF_FONT_SIZE_MAX, PDF_FONT_SIZE_MIN, PDF_MARGIN_DEFAULT,
+    PDF_MARGIN_MAX, PDF_MARGIN_MIN,
 };
 // 最近文件恢复在桌面与 Android 启动流程都用：桌面按启动偏好决定，
 // Android 始终优先恢复上次文档。

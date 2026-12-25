@@ -208,9 +208,11 @@ impl Editor {
                     ),
             );
         }
-        wrapper
-            .child(StatusBar::new().left(left_items).right(right_items))
-            .into_any_element()
+        // TUI 终端：状态栏压成恰好一个字符格高，底边与正文区保持字符网格对齐。
+        let status_bar = StatusBar::new().left(left_items).right(right_items);
+        #[cfg(feature = "tui")]
+        let status_bar = status_bar.h(crate::theme::tui_line_height_px());
+        wrapper.child(status_bar).into_any_element()
     }
 
     /// 取状态栏统计：字数只在内容指纹变化时重算，行列只在指纹或光标偏移

@@ -24,6 +24,8 @@ mod block;
 pub(crate) mod latex;
 pub(crate) mod markdown;
 pub(crate) mod mermaid;
+// TUI 默认关闭 mermaid-render；测试构建同时开启 tui 与 mermaid-render 时仍需 svg_cache。
+#[cfg(any(not(feature = "tui"), feature = "mermaid-render"))]
 mod svg_cache;
 
 pub use crate::editor::Editor;

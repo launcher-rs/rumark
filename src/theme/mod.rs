@@ -361,11 +361,12 @@ pub struct ThemeDimensions {
     /// 布局尺寸 `dialog_button_gap`。
     pub dialog_button_gap: f32,
     /// 布局尺寸 `menu_bar_gap`。
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", feature = "tui"), allow(dead_code))]
     pub menu_bar_gap: f32,
     /// 标题栏开头品牌文字大小（目标：比窗内菜单大一档、加粗突出）。
     pub titlebar_brand_text_size: f32,
     /// 标题栏品牌图标边长（收紧 viewBox 后字形已铺满，18px 与菜单文字视觉平衡）。
+    #[cfg_attr(feature = "tui", allow(dead_code))]
     pub titlebar_brand_icon_size: f32,
     /// 标题栏窗内菜单按钮文字大小（目标：比品牌小，比旧默认按钮小）。
     #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -389,59 +390,61 @@ pub struct ThemeDimensions {
 impl ThemeDimensions {
     /// 默认布局尺寸。
     pub const DEFAULT: Self = Self {
-        editor_padding: 24.0,
-        block_gap: 6.0,
-        block_min_height: 28.0,
-        block_padding_y: 4.0,
-        block_padding_x: 12.0,
-        nested_block_indent: 20.0,
-        list_marker_gap: 8.0,
-        list_marker_width: 12.0,
-        ordered_list_marker_width: 20.0,
+        // 终端单元格较少，纯 TUI 尽量把正文空间留给文档。
+        editor_padding: if cfg!(feature = "tui") { 0.0 } else { 24.0 },
+        block_gap: if cfg!(feature = "tui") { 0.0 } else { 6.0 },
+        block_min_height: if cfg!(feature = "tui") { 20.0 } else { 28.0 },
+        block_padding_y: if cfg!(feature = "tui") { 0.0 } else { 4.0 },
+        block_padding_x: if cfg!(feature = "tui") { 2.0 } else { 12.0 },
+        nested_block_indent: if cfg!(feature = "tui") { 8.0 } else { 20.0 },
+        list_marker_gap: if cfg!(feature = "tui") { 4.0 } else { 8.0 },
+        list_marker_width: if cfg!(feature = "tui") { 8.0 } else { 12.0 },
+        ordered_list_marker_width: if cfg!(feature = "tui") { 14.0 } else { 20.0 },
         task_checkbox_size: 14.0,
         task_checkbox_radius: 4.0,
         task_checkbox_border_width: 1.0,
         task_checkbox_check_size: 10.0,
-        h1_padding_bottom: 4.0,
-        h1_margin_bottom: 4.0,
-        cursor_width: 2.0,
+        h1_padding_bottom: if cfg!(feature = "tui") { 0.0 } else { 4.0 },
+        h1_margin_bottom: if cfg!(feature = "tui") { 0.0 } else { 4.0 },
+        cursor_width: if cfg!(feature = "tui") { 0.75 } else { 2.0 },
         underline_thickness: 1.0,
-        h1_border_width: 1.0,
+        h1_border_width: if cfg!(feature = "tui") { 0.0 } else { 1.0 },
         quote_border_width: 3.0,
         quote_padding_left: 12.0,
         callout_padding_x: 14.0,
-        callout_padding_y: 10.0,
-        callout_body_gap: 8.0,
+        callout_padding_y: if cfg!(feature = "tui") { 0.0 } else { 10.0 },
+        callout_body_gap: if cfg!(feature = "tui") { 0.0 } else { 8.0 },
         callout_radius: 10.0,
         callout_border_width: 4.0,
-        callout_header_gap: 6.0,
-        callout_header_margin_bottom: 6.0,
+        callout_header_gap: if cfg!(feature = "tui") { 0.0 } else { 6.0 },
+        callout_header_margin_bottom: if cfg!(feature = "tui") { 0.0 } else { 6.0 },
         footnote_padding_x: 10.0,
-        footnote_padding_y: 6.0,
+        footnote_padding_y: if cfg!(feature = "tui") { 0.0 } else { 6.0 },
         footnote_radius: 6.0,
         footnote_badge_padding_x: 4.0,
-        footnote_badge_padding_y: 1.0,
+        footnote_badge_padding_y: if cfg!(feature = "tui") { 0.0 } else { 1.0 },
         separator_thickness: 1.0,
         separator_inset_x: 40.0,
-        separator_margin_y: 10.0,
-        code_block_padding_y: 8.0,
-        code_block_padding_x: 12.0,
+        separator_margin_y: if cfg!(feature = "tui") { 0.0 } else { 10.0 },
+        code_block_padding_y: if cfg!(feature = "tui") { 0.0 } else { 8.0 },
+        code_block_padding_x: if cfg!(feature = "tui") { 4.0 } else { 12.0 },
         code_bg_pad_x: 3.0,
         code_bg_pad_y: 1.0,
         code_bg_radius: 4.0,
         code_language_input_width: 156.0,
-        code_language_input_height: 18.0,
+        code_language_input_height: if cfg!(feature = "tui") { 20.0 } else { 18.0 },
         code_language_input_padding_x: 8.0,
-        code_language_input_padding_y: 3.0,
+        // TUI：语言输入条总高固定为一个字符格（20 + 0 + 0），聚焦时不挤偏网格。
+        code_language_input_padding_y: if cfg!(feature = "tui") { 0.0 } else { 3.0 },
         code_language_input_radius: 6.0,
-        code_language_input_border_width: 1.0,
-        code_language_input_gap: 8.0,
+        code_language_input_border_width: if cfg!(feature = "tui") { 0.0 } else { 1.0 },
+        code_language_input_gap: if cfg!(feature = "tui") { 0.0 } else { 8.0 },
         table_cell_padding_x: 10.0,
-        table_cell_padding_y: 8.0,
-        table_cell_min_height: 42.0,
-        table_append_button_extent: 16.0,
-        table_append_button_inset: 8.0,
-        table_append_activation_band: 18.0,
+        table_cell_padding_y: if cfg!(feature = "tui") { 0.0 } else { 8.0 },
+        table_cell_min_height: if cfg!(feature = "tui") { 60.0 } else { 42.0 },
+        table_append_button_extent: if cfg!(feature = "tui") { 20.0 } else { 16.0 },
+        table_append_button_inset: if cfg!(feature = "tui") { 0.0 } else { 8.0 },
+        table_append_activation_band: if cfg!(feature = "tui") { 0.0 } else { 18.0 },
         image_radius: 12.0,
         image_root_max_height: 420.0,
         image_cell_max_height: 180.0,
@@ -521,21 +524,22 @@ pub struct ThemeTypography {
 impl ThemeTypography {
     /// 默认字排。
     pub const DEFAULT: Self = Self {
-        text_size: 17.0,
-        text_line_height: 1.6,
-        h1_size: 32.0,
+        text_size: if cfg!(feature = "tui") { 15.0 } else { 17.0 },
+        // TUI 字符网格模式下每行占一个字符格：默认 20px 高 / 16px rem = 1.25。
+        text_line_height: if cfg!(feature = "tui") { 1.25 } else { 1.6 },
+        h1_size: if cfg!(feature = "tui") { 20.0 } else { 32.0 },
         h1_weight: FontWeight::BOLD,
-        h2_size: 24.0,
+        h2_size: if cfg!(feature = "tui") { 19.0 } else { 24.0 },
         h2_weight: FontWeight::BOLD,
-        h3_size: 20.0,
+        h3_size: if cfg!(feature = "tui") { 17.0 } else { 20.0 },
         h3_weight: FontWeight::SEMIBOLD,
-        h4_size: 18.0,
+        h4_size: if cfg!(feature = "tui") { 16.0 } else { 18.0 },
         h4_weight: FontWeight::SEMIBOLD,
         h5_size: 16.0,
         h5_weight: FontWeight::SEMIBOLD,
         h6_size: 14.0,
         h6_weight: FontWeight::SEMIBOLD,
-        code_size: 15.0,
+        code_size: if cfg!(feature = "tui") { 14.0 } else { 15.0 },
         dialog_body_size: 14.0,
         dialog_body_weight: FontWeight::NORMAL,
         dialog_button_size: 14.0,
@@ -550,8 +554,16 @@ impl ThemeTypography {
 /// 对话框等界面字号不受影响。
 pub fn active_typography() -> ThemeTypography {
     let mut typography = ThemeTypography::DEFAULT.clone();
-    typography.text_line_height = crate::editor_layout::line_height();
-    let scale = crate::editor_layout::font_size() / ThemeTypography::DEFAULT.text_size;
+    typography.text_line_height = if cfg!(feature = "tui") {
+        tui_line_height_rem()
+    } else {
+        crate::editor_layout::line_height()
+    };
+    let scale = if cfg!(feature = "tui") {
+        1.0
+    } else {
+        crate::editor_layout::font_size() / ThemeTypography::DEFAULT.text_size
+    };
     if (scale - 1.0).abs() > f32::EPSILON {
         typography.text_size *= scale;
         typography.h1_size *= scale;
@@ -565,9 +577,39 @@ pub fn active_typography() -> ThemeTypography {
     typography
 }
 
+/// TUI 终端字符格物理尺寸 `(宽, 高)`，单位为像素。
+///
+/// TUI 下逻辑像素 = 物理像素，字符层以字符格为最小绘制单位；非 TUI 构建
+/// 返回占位值，调用方只会在 `cfg(feature = "tui")` 分支读取。
+pub fn tui_cell_size() -> (f32, f32) {
+    #[cfg(feature = "tui")]
+    {
+        let (w, h) = rgpui_platform::tui::cell_pixels();
+        (w.max(1) as f32, h.max(1) as f32)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        (10.0, 20.0)
+    }
+}
+
+/// TUI 网格模式正文行高（像素）：恰好等于一个字符格高度。
+pub fn tui_line_height_px() -> rgpui::Pixels {
+    rgpui::px(tui_cell_size().1)
+}
+
+/// TUI 网格模式行高换算成 `rems()` 倍率（窗口默认 rem = 16px）。
+fn tui_line_height_rem() -> f32 {
+    tui_cell_size().1 / 16.0
+}
+
 /// 当前生效的正文行距倍数。
 pub fn text_line_height() -> f32 {
-    crate::editor_layout::line_height()
+    if cfg!(feature = "tui") {
+        tui_line_height_rem()
+    } else {
+        crate::editor_layout::line_height()
+    }
 }
 
 /// 代码字体：等宽主字体 + 其他等宽与中日韩回退。

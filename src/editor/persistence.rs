@@ -501,7 +501,13 @@ impl Editor {
         let (default_dir, suggested_name) = self.save_dialog_defaults();
         // 标记另存对话框挂起：期间再触发保存（快捷键/按钮）不再重复弹框。
         self.save_prompt_pending = true;
-        let prompt = cx.prompt_for_new_path(&default_dir, suggested_name.as_deref());
+        let prompt = crate::path_prompt::editor_prompt_for_new_path(
+            self,
+            window,
+            cx,
+            &default_dir,
+            suggested_name.as_deref(),
+        );
         let weak_editor = cx.entity().downgrade();
         let weak_editor_for_cancel = weak_editor.clone();
         let weak_editor_for_error = weak_editor.clone();
@@ -681,7 +687,13 @@ impl Editor {
         let base_dir = self.image_paste_root_dir().ok();
         let (default_dir, _) = self.save_dialog_defaults();
         let suggested_name = format!("{title}.html");
-        let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
+        let prompt = crate::path_prompt::editor_prompt_for_new_path(
+            self,
+            window,
+            cx,
+            &default_dir,
+            Some(&suggested_name),
+        );
         let window_handle = window.window_handle();
         let executor = cx.background_executor().clone();
         let editor = cx.entity().downgrade();
@@ -839,7 +851,13 @@ impl Editor {
             .t("message_export_missing_cjk_font", &[]);
         let (default_dir, _) = self.save_dialog_defaults();
         let suggested_name = format!("{title}.{}", format.extension());
-        let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
+        let prompt = crate::path_prompt::editor_prompt_for_new_path(
+            self,
+            window,
+            cx,
+            &default_dir,
+            Some(&suggested_name),
+        );
         let window_handle = window.window_handle();
         let extension = format.extension();
         let executor = cx.background_executor().clone();
@@ -906,12 +924,17 @@ impl Editor {
         let prompt_title = cx
             .global::<I18nManager>()
             .t("dialog_publish_blog_prompt", &[]);
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt_title.into()),
-        });
+        let prompt = crate::path_prompt::editor_prompt_for_paths(
+            self,
+            window,
+            cx,
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(prompt_title.into()),
+            },
+        );
         let window_handle = window.window_handle();
         cx.spawn(
             async move |weak_self: WeakEntity<Self>, cx: &mut AsyncApp| {

@@ -1,12 +1,15 @@
 //! LaTeX 展示公式解析与 RaTeX SVG 渲染辅助。
 
+#[cfg(not(feature = "tui"))]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(not(feature = "tui"))]
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use anyhow::anyhow;
 use rgpui::{Hsla, Rgba};
 
+#[cfg(not(feature = "tui"))]
 use crate::components::svg_cache::{load_svg, svg_cache_dir};
 
 const DISPLAY_MATH_SCALE: f32 = 1.25;
@@ -22,6 +25,7 @@ pub(crate) struct DisplayMathExpression {
 }
 
 /// 展示公式渲染为 SVG 缓存文件的结果。
+#[cfg_attr(feature = "tui", allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LatexRender {
     /// 供 GPUI 图片元素消费的 SVG 文件路径。
@@ -67,6 +71,7 @@ pub(crate) fn inline_math_font_size(base_font_size: f32) -> f32 {
 }
 
 /// 把展示公式源码渲染为缓存 SVG 文件。
+#[cfg(not(feature = "tui"))]
 pub(crate) fn render_display_math_svg(
     source: &DisplayMathExpression,
     text_color: Hsla,
@@ -75,7 +80,19 @@ pub(crate) fn render_display_math_svg(
     render_latex_svg_to_cache(&source.body, text_color, font_size)
 }
 
+/// 纯 TUI 构建不渲染 SVG 公式：直接返回错误让显示层降级为 LaTeX 源码文本。
+#[cfg(feature = "tui")]
+pub(crate) fn render_display_math_svg(
+    source: &DisplayMathExpression,
+    text_color: Hsla,
+    font_size: f32,
+) -> anyhow::Result<LatexRender> {
+    let _ = (source, text_color, font_size);
+    Err(anyhow!("LaTeX SVG rendering is disabled in TUI"))
+}
+
 /// 把行内 LaTeX 正文渲染为缓存 SVG 文件。
+#[cfg(not(feature = "tui"))]
 pub(crate) fn render_inline_math_svg(
     latex: &str,
     text_color: Hsla,
@@ -84,9 +101,21 @@ pub(crate) fn render_inline_math_svg(
     render_latex_svg_to_cache(latex, text_color, font_size)
 }
 
+/// 纯 TUI 构建不渲染 SVG 公式：行内公式由调用方降级为原文本段。
+#[cfg(feature = "tui")]
+pub(crate) fn render_inline_math_svg(
+    latex: &str,
+    text_color: Hsla,
+    font_size: f32,
+) -> anyhow::Result<LatexRender> {
+    let _ = (latex, text_color, font_size);
+    Err(anyhow!("LaTeX SVG rendering is disabled in TUI"))
+}
+
 /// 取 LaTeX 的缓存 SVG：先算键查内存/磁盘缓存，全 miss 才真正渲染。
 ///
 /// 绘制路径（滚动、光标闪烁）每帧都会调用，命中时不再做公式解析与布局。
+#[cfg(not(feature = "tui"))]
 fn render_latex_svg_to_cache(
     latex: &str,
     text_color: Hsla,
@@ -121,6 +150,7 @@ pub(crate) fn render_latex_to_svg(
 }
 
 /// 公式内容与视觉参数的稳定缓存键。
+#[cfg(not(feature = "tui"))]
 pub(crate) fn latex_cache_key(latex: &str, text_color: Hsla, font_size: f32) -> String {
     let mut hasher = DefaultHasher::new();
     latex.hash(&mut hasher);
@@ -169,7 +199,7 @@ fn recolor_default_black(svg: &str, color: &str) -> String {
         .replace("rgba(0, 0, 0, 1)", color)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "tui")))]
 mod tests {
     use super::*;
     use rgpui::rgba;

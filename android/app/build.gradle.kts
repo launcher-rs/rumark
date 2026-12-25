@@ -5,6 +5,15 @@ plugins {
 }
 
 val keystorePropsFile = rootProject.file("keystore.properties")
+val cargoManifest = rootProject.file("../Cargo.toml").readText()
+val appVersion = Regex("(?m)^version = \"([^\"]+)\"")
+    .find(cargoManifest)
+    ?.groupValues
+    ?.get(1)
+    ?: error("Could not read package version from Cargo.toml")
+val versionParts = appVersion.substringBefore('-').split('.').map(String::toInt)
+require(versionParts.size == 3) { "Expected semantic version in Cargo.toml: $appVersion" }
+val appVersionCode = versionParts[0] * 1_000_000 + versionParts[1] * 1_000 + versionParts[2]
 val keystoreProps = Properties()
 if (keystorePropsFile.exists()) {
     keystorePropsFile.inputStream().use { keystoreProps.load(it) }
@@ -19,8 +28,8 @@ android {
         applicationId = "com.example.rumark"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
         // 桌面名称走 placeholder：release 用原名，debug 加「Debug」后缀便于区分。
         manifestPlaceholders["appLabel"] = "Rumark"
 

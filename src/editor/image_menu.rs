@@ -480,12 +480,17 @@ impl Editor {
             .global::<I18nManager>()
             .snapshot()
             .t("dialog_choose_image_folder", &[]);
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt_title.into()),
-        });
+        let prompt = crate::path_prompt::editor_prompt_for_paths(
+            editor,
+            window,
+            cx,
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(prompt_title.into()),
+            },
+        );
         let window_handle = window.window_handle();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let directory = match prompt.await {

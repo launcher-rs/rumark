@@ -52,6 +52,7 @@ pub(crate) fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
 }
 
 /// EPUB 要求的 `dcterms:modified` 时间戳（`YYYY-MM-DDTHH:MM:SSZ`）。
+#[cfg(feature = "export-epub")]
 pub(crate) fn utc_timestamp() -> String {
     let (year, month, day, hour, minute, second) = utc_now();
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")

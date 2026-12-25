@@ -113,6 +113,8 @@ code-highlight-config = ["dep:tree-sitter-toml"]
 # 外部自动化：启用 rgpui 的本机控制通道（TCP JSON-RPC，含 MCP 工具面）。
 # 会引入 tokio，默认关闭；启动时加 `--control-channel` 才真正监听。
 automation = ["rgpui/control-channel"]
+# `rgpui android dev` 默认传入此 feature，用于启用框架的 Android 热更新跳板。
+hot-reload = ["rgpui/hot-reload"]
 # 终端后端：启用后入口在编译期切换为 TUI（`cfg(feature = "tui")`），默认 GUI 构建不引入终端依赖。
 # 默认走纯文本 TUI：不编入 KGP / iTerm2 / Sixel 图形协议，体积最小。
 # 构建请用独立 target 目录（`cargo tui` 别名或 `rgpui tui build`，默认 target/tui），避免覆盖 GUI 产物。
@@ -231,3 +233,10 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 jni = "0.22"
 log = "0.4"
+
+# 临时联调：rgpui 框架侧改动（TUI 菜单栏、字符格尺寸查询）经 path patch 指向本地
+# checkout。发布前必须移除本段，改为等 rgpui 发新版后升级上面的版本号——
+# 本仓约定不长期使用 path 依赖，也不在本仓 patch 框架代码。
+[patch.crates-io]
+rgpui = { path = "../rgpui/crates/rgpui" }
+rgpui-platform = { path = "../rgpui/crates/rgpui-platform" }

@@ -28,8 +28,10 @@ use crate::components::{
 };
 mod attachments;
 mod autosave;
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+pub(crate) use autosave::{begin_session, end_session};
 #[cfg(feature = "gui")]
-pub(crate) use autosave::{begin_session, clear_drafts, end_session, read_drafts};
+pub(crate) use autosave::{clear_drafts, read_drafts};
 mod close;
 mod context_menu;
 mod derive;
@@ -298,6 +300,9 @@ pub struct Editor {
     document_uri: Option<String>,
     /// 另存对话框是否正在等待用户选择：防止重复触发弹出多个系统对话框。
     save_prompt_pending: bool,
+    /// TUI 终端内路径输入浮层（替代原生文件选择器）。
+    #[cfg(all(feature = "tui", not(target_os = "android")))]
+    pub(crate) tui_path_prompt: Option<crate::path_prompt::TuiPathPrompt>,
 }
 
 /// 从工作区搜索结果打开文档后要定位的匹配。
@@ -609,6 +614,8 @@ impl Editor {
             mobile_quick_bar: None,
             document_uri,
             save_prompt_pending: false,
+            #[cfg(all(feature = "tui", not(target_os = "android")))]
+            tui_path_prompt: None,
         };
         editor.rebuild_table_runtimes(cx);
         editor.rebuild_image_runtimes(cx);
@@ -652,6 +659,18 @@ impl Editor {
     /// 是否有保存写盘正在后台进行。
     pub(super) fn is_saving(&self) -> bool {
         self.busy_operations.contains(&BusyOperation::Saving)
+    }
+
+    /// 是否正显示 TUI 终端内模态输入浮层（路径输入）。
+    pub(crate) fn has_tui_modal_prompt(&self) -> bool {
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        {
+            self.tui_path_prompt.is_some()
+        }
+        #[cfg(not(all(feature = "tui", not(target_os = "android"))))]
+        {
+            false
+        }
     }
 
     /// 启动/打开文件时先出窗显示加载态，再在后台读取文件后载入文档。

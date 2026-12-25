@@ -175,7 +175,10 @@ impl From<EditorHandle> for AnyWindowHandle {
 }
 
 /// 从窗口根视图 `AnyView` 解出当前激活的 `Entity<Editor>`（兼容框架 `Root` 包装层）。
-fn active_editor_entity_from_root(root_view: AnyView, cx: &App) -> Option<Entity<Editor>> {
+pub(crate) fn active_editor_entity_from_root(
+    root_view: AnyView,
+    cx: &App,
+) -> Option<Entity<Editor>> {
     let inner = if let Ok(root) = root_view.clone().downcast::<Root>() {
         root.read(cx).view().clone()
     } else {
@@ -566,7 +569,7 @@ pub(crate) fn open_file_preferring_blank_window(
     cx.spawn(async move |cx| {
         cx.update(move |cx| {
             #[cfg(not(target_os = "android"))]
-            if crate::config::EditorSettings::multi_tab_enabled(cx) {
+            if crate::config::EditorSettings::multi_tab_enabled(cx) || cfg!(feature = "tui") {
                 // 启用多标签时，活动窗口是多标签窗口则按标签策略打开（已在其它标签打开则切过去，
                 // 空白标签就地载入，否则在当前窗口新开一个标签）。
                 let target_tabs = cx
@@ -1235,6 +1238,11 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         #[cfg(not(target_os = "android"))]
         request_select_adjacent_tab(cx, false);
     } else if action.as_any().is::<NewWindow>() {
+        // TUI 终端只有一个原生窗口：新建窗口退化为当前窗口新建（多标签时开新标签，
+        // 否则走当前编辑器的新建流程，脏文档会先弹保存确认），避免顶掉当前窗口丢内容。
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        request_new_blank_tab(cx);
+        #[cfg(not(all(feature = "tui", not(target_os = "android"))))]
         open_editor_window(cx, String::new(), None);
     } else if action.as_any().is::<OpenFile>() {
         prompt_and_open_files(cx);
@@ -1918,12 +1926,15 @@ fn prompt_and_open_files(cx: &mut App) {
 /// 弹出文件选择框并把错误提示定位到指定窗口。
 fn prompt_and_open_files_with_error_window(cx: &mut App, error_window: Option<AnyWindowHandle>) {
     let prompt_title = cx.global::<I18nManager>().t("dialog_open_file_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: true,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(prompt_title.into()),
+        },
+    );
 
     cx.spawn(async move |cx| match prompt.await {
         Ok(Ok(Some(paths))) => {
@@ -1955,12 +1966,15 @@ pub(crate) fn prompt_and_open_folder(cx: &mut App) {
     let prompt_title = cx
         .global::<I18nManager>()
         .t("dialog_open_folder_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        },
+    );
 
     cx.spawn(async move |cx| match prompt.await {
         Ok(Ok(Some(mut paths))) => {
@@ -1999,7 +2013,8 @@ pub(crate) fn open_workspace_window(cx: &mut App, folder: PathBuf) -> EditorHand
         return open_editor_window(cx, String::new(), None);
     }
     // 打开文件夹时复用当前未使用的空白窗口，避免新窗口压在空白页上。
-    // 非空白窗口仍保留原文档，工作区在新窗口打开。
+    // 非空白窗口仍保留原文档，工作区在新窗口打开；TUI 单窗口下不另开窗口，
+    // 直接在当前多标签窗口建立工作区，保留已有文档。
     if let Some(window) = cx
         .active_window()
         .and_then(|window| window.downcast::<EditorTabs>())
@@ -2009,7 +2024,7 @@ pub(crate) fn open_workspace_window(cx: &mut App, folder: PathBuf) -> EditorHand
                 .then(|| tabs.active_editor_entity())
                 .filter(|editor| editor.read_with(cx, |editor, cx| editor.is_blank_document(cx)))
         });
-        if let Ok(Some(_)) = reusable {
+        if reusable.is_ok_and(|reusable| reusable.is_some()) || cfg!(feature = "tui") {
             let window_handle = AnyWindowHandle::from(window);
             let _ = window.update(cx, move |tabs, window, cx| {
                 tabs.set_workspace_root(folder, window, cx);
@@ -2051,12 +2066,15 @@ fn prompt_and_import_html(cx: &mut App) {
     let prompt_title = cx
         .global::<I18nManager>()
         .t("dialog_import_html_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: true,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(prompt_title.into()),
+        },
+    );
 
     cx.spawn(async move |cx| match prompt.await {
         Ok(Ok(Some(paths))) => {
@@ -2108,12 +2126,15 @@ fn prompt_and_import_docx(cx: &mut App) {
     let prompt_title = cx
         .global::<I18nManager>()
         .t("dialog_import_docx_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: true,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(prompt_title.into()),
+        },
+    );
     let executor = cx.background_executor().clone();
 
     cx.spawn(async move |cx| match prompt.await {
@@ -2178,8 +2199,33 @@ fn prompt_and_import_docx(cx: &mut App) {
 fn request_new_blank_tab(cx: &mut App) {
     // 关闭多标签时「新建」等同开一个独立空白窗口。
     if !crate::config::EditorSettings::multi_tab_enabled(cx) {
-        open_editor_window(cx, String::new(), None);
-        return;
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        {
+            // TUI 单窗口下不能再开第二个窗口（会顶掉当前窗口、内容无提示丢失），
+            // 改为在当前编辑器内新建：脏文档先弹保存确认，干净/已确认后再清空。
+            cx.spawn(async move |cx| {
+                cx.update(|cx| {
+                    let Some(window) = cx.active_window() else {
+                        open_editor_window(cx, String::new(), None);
+                        return;
+                    };
+                    let _ = window.update(cx, |root_view, window, app| {
+                        if let Some(editor) = active_editor_entity_from_root(root_view, app) {
+                            editor.update(app, |editor, cx| {
+                                editor.request_new_document(window, cx);
+                            });
+                        }
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
+        #[cfg(not(all(feature = "tui", not(target_os = "android"))))]
+        {
+            open_editor_window(cx, String::new(), None);
+            return;
+        }
     }
     let target = cx
         .active_window()
@@ -2283,12 +2329,15 @@ fn prompt_and_import_language_config_with_error_window(
     let prompt_title = cx
         .global::<I18nManager>()
         .t("dialog_add_language_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: false,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        },
+    );
 
     cx.spawn(async move |cx| match prompt.await {
         Ok(Ok(Some(paths))) => {
@@ -2338,12 +2387,15 @@ fn prompt_and_import_theme_config_with_error_window(
     error_window: Option<AnyWindowHandle>,
 ) {
     let prompt_title = cx.global::<I18nManager>().t("dialog_add_theme_prompt", &[]);
-    let prompt = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: false,
-        prompt: Some(prompt_title.into()),
-    });
+    let prompt = crate::path_prompt::prompt_for_paths(
+        cx,
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        },
+    );
 
     cx.spawn(async move |cx| match prompt.await {
         Ok(Ok(Some(paths))) => {

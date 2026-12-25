@@ -13,6 +13,11 @@ impl Block {
         self.table_cell_position
     }
 
+    /// 取单元格所属表格的总列数。
+    pub(crate) fn table_cell_column_count(&self) -> Option<usize> {
+        self.table_cell_column_count
+    }
+
     /// 取单元格列对齐方式。
     pub(crate) fn table_cell_alignment(&self) -> Option<TableColumnAlignment> {
         self.table_cell_alignment
@@ -28,6 +33,11 @@ impl Block {
             TableColumnAlignment::Center => TextAlign::Center,
             TableColumnAlignment::Right => TextAlign::Right,
         }
+    }
+
+    /// 设置单元格所属表格的总列数。
+    pub(crate) fn set_table_cell_column_count(&mut self, column_count: usize) {
+        self.table_cell_column_count = Some(column_count);
     }
 
     /// 设置表格单元格模式。

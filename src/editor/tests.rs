@@ -5981,3 +5981,37 @@ fn update_dialog_overlay_renders_when_version_available() {
         assert!(overlay.is_some(), "有新版时应渲染更新对话框覆盖层");
     });
 }
+
+#[rgpui::test]
+async fn source_mode_editing_stays_raw_with_line_numbers(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let source = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(source.entity_id());
+        source.update(cx, |block, _cx| {
+            block.selected_range = 0..0;
+        });
+    });
+    redraw(cx);
+    // 源码视图里输入、回车都必须留在同一个纯文本块并保持行号，
+    // 不能因块类型同步把整篇切回富文本渲染（表现为「一编辑就跳回渲染模式」）。
+    for key in ["x", "enter", "y", "*", "a"] {
+        cx.simulate_keystrokes(key);
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 1);
+        let source = visible[0].entity.read(cx);
+        assert!(source.is_source_raw_mode());
+        assert!(source.show_source_line_numbers());
+        assert_eq!(source.kind(), BlockKind::Paragraph);
+        assert_eq!(source.rendered_text(), "x\ny*aalpha\n\nbeta");
+    });
+}
