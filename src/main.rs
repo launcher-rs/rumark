@@ -432,8 +432,8 @@ fn main() {
     #[cfg(not(target_family = "wasm"))]
     init_logging();
 
+    let args: Vec<String> = std::env::args().collect();
     let (input_paths, detach, control_channel) = {
-        let args: Vec<String> = std::env::args().collect();
         match parse_cli_args(&args) {
             CliInvocation::Print(text) => {
                 print!("{text}");
