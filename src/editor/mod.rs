@@ -229,6 +229,9 @@ pub struct Editor {
     /// 展开标题栏菜单前的焦点，关闭后归还给文档。
     #[cfg(not(target_os = "android"))]
     titlebar_menu_restore_focus: Option<FocusHandle>,
+    /// 标题栏品牌图标是否悬停：悬停时启用流光/呼吸动画，离开后回静态发光以省 CPU。
+    #[cfg(all(feature = "gui", not(feature = "tui"), not(target_os = "android")))]
+    titlebar_brand_hovered: bool,
     table_insert_dialog: Option<TableInsertDialogState>,
     link_dialog: Option<LinkDialogState>,
     find_bar: Option<FindBarState>,
@@ -573,6 +576,8 @@ impl Editor {
             titlebar_menu_subscription: None,
             #[cfg(not(target_os = "android"))]
             titlebar_menu_restore_focus: None,
+            #[cfg(all(feature = "gui", not(feature = "tui"), not(target_os = "android")))]
+            titlebar_brand_hovered: false,
             table_insert_dialog: None,
             link_dialog: None,
             find_bar: None,

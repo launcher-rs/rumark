@@ -42,6 +42,60 @@ pub(crate) fn open_about_github_url(cx: &mut App) {
     cx.open_url(GITHUB_URL);
 }
 
+/// 标题栏左上角品牌图标：带流光扫光与呼吸光晕的矢量特效（rgpui-render）。
+///
+/// 默认静态发光（不请求动画帧，空闲 CPU 与普通 SVG 相同），鼠标悬停时启用
+/// 流光/呼吸动画；`RUMARK_TITLEBAR_EFFECTS=0` 退回普通静态 SVG（性能对比基线），
+/// `RUMARK_TITLEBAR_EFFECTS=animate` 强制始终动画（用于测量动画开销）。
+/// 路径与 `assets/brand-mark.svg` 同源，视口紧贴字形外接框。
+#[cfg(all(feature = "gui", not(feature = "tui"), not(target_os = "android")))]
+fn render_titlebar_brand_icon(
+    theme: &rgpui::Theme,
+    size: rgpui::Pixels,
+    hovered: bool,
+) -> AnyElement {
+    use rgpui_render::{AnimatedSvg, GlowQuality, SvgGlow};
+    use std::sync::OnceLock;
+
+    const BRAND_MARK_PATH: &str = "M362 343H598C670 343 725 390 729 455 732 527 672 591 598 591H543L642 689C661 708 684 718 706 716 722 715 729 706 725 693 722 682 713 673 708 664 701 653 703 641 711 632 721 621 737 618 751 626 776 640 791 666 788 696 784 747 739 778 674 778 618 778 577 761 540 722L450 631C439 620 431 615 422 615L399 727C393 759 376 775 344 775H295L327 614C337 557 383 514 444 514H575C605 514 626 498 626 475C626 452 607 436 579 436H444C404 436 369 443 339 457L357 351C358 346 359 343 362 343Z";
+
+    // 0 = 关闭（普通 SVG 基线）；1 = 默认（悬停动画）；2 = 强制动画。
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(
+        || match std::env::var("RUMARK_TITLEBAR_EFFECTS").as_deref() {
+            Ok("0") | Ok("false") | Ok("off") => 0,
+            Ok("animate") | Ok("always") => 2,
+            _ => 1,
+        },
+    );
+    if mode == 0 {
+        return svg()
+            .data(include_bytes!("../../assets/brand-mark.svg"))
+            .size(size)
+            .text_color(theme.button_secondary_foreground)
+            .into_any_element();
+    }
+
+    // 小尺寸图标用低层数发光，避免 8/12 层描边带来无谓的每帧几何开销。
+    let glow = SvgGlow::new(theme.accent.opacity(0.85), px(3.0))
+        .with_quality(GlowQuality::Low)
+        .with_intensity(0.85);
+    let icon = AnimatedSvg::new(BRAND_MARK_PATH)
+        .view_box(275.0, 292.0, 536.0, 536.0)
+        .fill(theme.button_secondary_foreground)
+        .glow_style(glow);
+    let animate = mode == 2 || (mode == 1 && hovered);
+    let icon = if animate {
+        icon.sheen(theme.accent)
+            .sheen_angle(35.0)
+            .pulse()
+            .cycle(Duration::from_secs(3))
+    } else {
+        icon
+    };
+    icon.id("titlebar-brand-mark").size(size).into_any_element()
+}
+
 /// 同步 Android 状态栏/导航栏底色与文字深浅（只在明暗主题切换时调用 JNI）。
 #[cfg(target_os = "android")]
 fn sync_android_system_chrome(theme: &rgpui::Theme) {
@@ -401,6 +455,20 @@ impl Editor {
                 .unwrap_or(true)
         });
         self.close_guard_installed = true;
+    }
+
+    /// 标题栏品牌图标悬停切换：仅在悬停期间播放流光/呼吸动画。
+    #[cfg(all(feature = "gui", not(feature = "tui"), not(target_os = "android")))]
+    fn on_titlebar_brand_hover(
+        &mut self,
+        hovered: &bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.titlebar_brand_hovered != *hovered {
+            self.titlebar_brand_hovered = *hovered;
+            cx.notify();
+        }
     }
 
     /// 应用挂起的焦点请求并聚焦对应块。
@@ -1972,18 +2040,30 @@ impl Render for Editor {
                 // 右侧复用菜单间距，品牌-首菜单与菜单间保持同样节奏。
                 .child(
                     div()
+                        .id("titlebar-brand")
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .pr(px(d.menu_bar_gap))
-                        .child(
-                            svg()
-                                .data(include_bytes!("../../assets/brand-mark.svg"))
-                                .size(px(d.titlebar_brand_icon_size))
-                                // 普通前景色：与菜单文字同色，切主题随重绘自动变化。
-                                // 想调色只改这一处 text_color（如 theme.accent）。
-                                .text_color(theme.button_secondary_foreground),
-                        ),
+                        .on_hover(cx.listener(Self::on_titlebar_brand_hover))
+                        .child({
+                            #[cfg(feature = "gui")]
+                            {
+                                render_titlebar_brand_icon(
+                                    &theme,
+                                    px(d.titlebar_brand_icon_size),
+                                    self.titlebar_brand_hovered,
+                                )
+                            }
+                            #[cfg(not(feature = "gui"))]
+                            {
+                                svg()
+                                    .data(include_bytes!("../../assets/brand-mark.svg"))
+                                    .size(px(d.titlebar_brand_icon_size))
+                                    .text_color(theme.button_secondary_foreground)
+                                    .into_any_element()
+                            }
+                        }),
                 )
                 .children(menu_buttons);
             // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。

@@ -81,6 +81,7 @@ gui = [
     "rgpui/svg-raster-images",
     "rgpui/inspector",
     "mermaid-render",
+    "dep:rgpui-render",
 ]
 # 导出功能按格式独立门控：最小构建用 `--no-default-features` 裁掉两者。
 export-pdf = ["dep:printpdf", "dep:image", "dep:resvg", "dep:usvg", "mermaid-render"]
@@ -132,8 +133,8 @@ base64 = "0.23"
 uuid = "1.23"
 # bundled-themes：把 rgpui 内置的 37 套主题（Catppuccin / Gruvbox / Tokyo Night 等）
 # 编入二进制并注册到 ThemeRegistry，主题菜单与偏好设置下拉会自动列出，无需逐个内置。
-rgpui = { version = "1.9.0", default-features = false, features = ["bundled-themes"] }
-rgpui-platform = { version = "1.9.0", default-features = false }
+rgpui = { version = "1.9.2", default-features = false, features = ["bundled-themes"] }
+rgpui-platform = { version = "1.9.2", default-features = false }
 schemars = "1"
 toml = "1"
 url = "2"
@@ -146,14 +147,18 @@ directories = "6"
 sys-locale = "0.3"
 # rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
 # 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
-# 其对 rgpui 的要求是 >=1.8.3,<2，与发布版 1.9.0 自动复用同一 crate，无需 patch。
+# 其对 rgpui 的要求是 >=1.8.3,<2，与发布版 1.9.2 自动复用同一 crate，无需 patch。
 rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls", "multipart"] }
+
+# 桌面标题栏品牌图标矢量特效（发光/扫光）；仅 gui 桌面构建启用，TUI/Android 不编译。
+[target.'cfg(all(not(target_family = "wasm"), not(target_os = "android")))'.dependencies]
+rgpui-render = { version = "1.9.2", default-features = false, optional = true }
 
 # Web 端 DOM 所见即所得编辑器与 i18n 层的浏览器绑定，只在 wasm 目标启用。
 [target.'cfg(target_family = "wasm")'.dependencies]
 # i18n 层基于 rgpui 通用管理器（无平台特性），沿用原 rumark-core 的引入方式。
-rgpui = { version = "1.9.0", default-features = false }
+rgpui = { version = "1.9.2", default-features = false }
 console_error_panic_hook = "0.1.7"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -174,8 +179,8 @@ winreg = "0.56"
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-rgpui = { version = "1.9.0", features = ["test-support"] }
-rgpui-platform = { version = "1.9.0", features = ["test-support"] }
+rgpui = { version = "1.9.2", features = ["test-support"] }
+rgpui-platform = { version = "1.9.2", features = ["test-support"] }
 
 # dev crate 一级优化：避免布局/文本测量/逐帧重绘这些热路径在 opt-level 0 下一塌糊涂。
 # opt-level 1 比 2 编译更小更快，日常足够用了。
@@ -228,15 +233,8 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [target.'cfg(target_os = "android")'.dependencies]
-rgpui-android = "1.9.0"
+rgpui-android = "1.9.2"
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 jni = "0.22"
 log = "0.4"
-
-# 临时联调：rgpui 框架侧改动（TUI 菜单栏、字符格尺寸查询）经 path patch 指向本地
-# checkout。发布前必须移除本段，改为等 rgpui 发新版后升级上面的版本号——
-# 本仓约定不长期使用 path 依赖，也不在本仓 patch 框架代码。
-[patch.crates-io]
-rgpui = { path = "../rgpui/crates/rgpui" }
-rgpui-platform = { path = "../rgpui/crates/rgpui-platform" }

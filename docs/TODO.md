@@ -50,7 +50,7 @@ git diff --check -- 'src/*.rs' 'AGENTS.md'    # 期望无输出
 3. **`cargo fmt` 会把被改写的文件落成 LF**（`cargo fmt --check` 不会）——跑完 `cargo fmt` 要按第 1 条转回 CRLF。
 4. 跨块复制/删除的源码映射：任何字符串切片/替换都要经 `normalize_utf8_range` + `get()` 兜底（多字节 UTF-8 文本），不要按 usize 裸切。
 5. 表格是**唯一**没有自身 `SourceTargetMapping` 的块（只推单元格映射），整表复制走 `src/editor/selection.rs` 的回退分支，改动表格相关映射时两边都要看。
-6. `rgpui` / `rgpui-platform` 现为 crates.io 正式版 `1.9.0`：桌面 / wasm / Android / dev-dependencies 四处依赖要一起改，不再保留 `[patch.crates-io]`（rgpui-extra 要求 `>=1.8.3,<2`，自动复用同一版本）。若临时切回 git 版，必须五处依赖同 URL 并恢复 patch，否则 rgpui-extra 会拉入 crates.io 版造成双版本类型冲突。
+6. `rgpui` / `rgpui-platform` 现为 crates.io 正式版 `1.9.2`：桌面 / wasm / Android / dev-dependencies 四处依赖要一起改（rgpui-extra 要求 `>=1.8.3,<2`，自动复用同一版本）。1.9.2 已包含 TUI 修复（菜单栏、`cell_pixels`、鼠标字符格中心命中、边框接缝合并），`Cargo.toml` 不再使用 `[patch.crates-io]`。若临时切回 git 版，必须五处依赖同 URL 并恢复 patch，否则 rgpui-extra 会拉入 crates.io 版造成双版本类型冲突。
 7. 行内强调：`has_closing_delimiter` 预扫描与 `parse_until` 的闭合判定**必须共用 `emphasis_close_at`**，且递归解析前要 `builder.checkpoint`、闭不上时 `builder.rollback`。两者任一失配都会让未闭合区间的正文被外层重放，产出重复文本并且**保存即把重复写进文件**（`__foo__bar` 曾写出三段）。口径对齐只挡住扁平场景，区间内还有更短的嵌套分隔符时预扫描必然偏乐观，回滚才是兜底。已知与规范的偏差逐条写在 `commonmark_emphasis_documented_deviations`，新增偏差要写明原因。
 8. 实机脚本合成 Shift：`keybd_event` 送 Shift 时 `GetAsyncKeyState` / `GetKeyState` 偶发拿不到修饰键，Shift+方向键会退化成单键；改用 `System.Windows.Forms.SendKeys` 的 `"+{RIGHT}"`。键盘行为以 `cx.simulate_keystrokes` 的单测为准。
 9. `zip` 依赖必须保持 `default-features = false, features = ["deflate"]`：一旦恢复默认 feature，wasm 目标会拉入 bzip2/zstd/lzma 的 C 库而编译失败；DOCX 导入走 `src/import/docx.rs` 的纯 Rust 管线，不新增图片解码依赖。

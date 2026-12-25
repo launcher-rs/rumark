@@ -6,7 +6,7 @@
 
 - **Rust**：2024 edition，最低 1.85（含 `let` chains 语法）
 - **平台**：Windows / Linux 桌面、Android、Web/WASM 与终端 TUI
-- **框架**：[rgpui](https://crates.io/crates/rgpui) 1.9.0（crates.io 正式版，非 git / path 依赖）
+- **框架**：[rgpui](https://crates.io/crates/rgpui) 1.9.2（crates.io 正式版）
 - **其他工具**：Web 构建需 `wasm32-unknown-unknown` target 与 `trunk`；Android 与打包构建使用 `rgpui` CLI
 
 ## 构建与运行
@@ -91,7 +91,7 @@ cd ../mermaid-renderer && cargo test
 - **HTML 导出**：原始 HTML 必须经 `sanitize_html_fragment` 清洗
 - **平台分流**：桌面走 `rgpui` 块编辑器；Web 是 `src/web/` 下的独立 DOM 编辑器，不要复用 Android 的 `mobile.rs` / 软键盘 / SAF 代码；两端共用文档模型与 i18n
 - **内部标识**：不要修改 `rumark` / `rumark-light` 主题 id、`rumark::...` action 命名空间、`rs.launcher.Rumark` 应用标识 —— 改名会破坏已存用户配置
-- **依赖**：新增重型依赖前先说明理由；`rgpui` / `rgpui-platform` 统一用 crates.io 1.9.0，不再用 git 分支或 `[patch.crates-io]`；tree-sitter 版本全部 pin 死（`=x.y.z`），升级需整组对齐
+- **依赖**：新增重型依赖前先说明理由；`rgpui` / `rgpui-platform` 统一用 crates.io 1.9.2（桌面 / wasm / Android / dev-dependencies 四处版本保持一致，不使用 `[patch.crates-io]`）；tree-sitter 版本全部 pin 死（`=x.y.z`），升级需整组对齐
 - **Mermaid 渲染库**：`mermaid-renderer` 在独立仓 [launcher-rs/mermaid-renderer](https://github.com/launcher-rs/mermaid-renderer) 维护（MIT），当前为 crates.io `0.1.x`；改布局代码请在该仓提交、以 `fork:` 注释标注改动点、跑其测试套件并升级版本。Web 端通过 `src/bin/mermaid_wasm.rs` 编成独立 chunk 按需加载，不要改回主 wasm 直接依赖。
 - **换行符**：所有 `.rs` 文件必须为 CRLF 无 BOM（项目通过 `.gitattributes` 保证）
 
