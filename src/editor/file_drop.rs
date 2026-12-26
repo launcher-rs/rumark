@@ -498,7 +498,7 @@ impl Editor {
         {
             self.document_uri = restored_uri;
         }
-        self.mobile_sheet = None;
+        self.close_mobile_sheet();
         self.mobile_quick_bar = None;
         // 新载入的文档回到编辑模式，避免恢复文件后停在只读阅读态。
         self.read_mode = false;

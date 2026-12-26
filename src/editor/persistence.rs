@@ -18,6 +18,41 @@ use super::{BusyOperation, Editor};
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
 
+/// Android 系统剪贴板的 `write_to_clipboard` 只写纯文本，这里直接调应用内
+/// `RgpuiClipboard.setHtml` 写入 `ClipData.newHtmlText`，让公众号/知乎等编辑器
+/// 粘贴时拿到排版好的 HTML。失败时返回 false，由调用方回退到框架剪贴板。
+#[cfg(target_os = "android")]
+fn write_android_html_clipboard(html: &str, plain_text: &str) -> bool {
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    let result = rgpui_android::bridge::with_env(|env| {
+        let activity = rgpui_android::bridge::activity(env)?;
+        let plain = env.new_string(plain_text).map_err(|err| err.to_string())?;
+        let html = env.new_string(html).map_err(|err| err.to_string())?;
+        env.call_static_method(
+            jni_str!("launcher/rgpui/RgpuiClipboard"),
+            jni_str!("setHtml"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[
+                JValue::Object(&activity),
+                JValue::Object(&plain),
+                JValue::Object(&html),
+            ],
+        )
+        .map_err(|err| {
+            env.exception_clear();
+            err.to_string()
+        })?;
+        Ok(())
+    });
+    if let Err(err) = result {
+        log::error!("rumark: 写入 Android 富文本剪贴板失败：{err}");
+        false
+    } else {
+        true
+    }
+}
+
 /// 另存结果：应记到编辑器上的本地路径，以及平台目标标识（Android SAF URI）。
 pub(super) struct SavedTarget {
     pub(super) path: PathBuf,
@@ -798,6 +833,10 @@ impl Editor {
                 .await;
             let _ = editor.update(cx, move |this, cx| {
                 this.end_busy(BusyOperation::Exporting, cx);
+                #[cfg(target_os = "android")]
+                if write_android_html_clipboard(&html, &plain_text) {
+                    return;
+                }
                 cx.write_to_clipboard(ClipboardItem::new_html(html, Some(plain_text)));
             });
         })

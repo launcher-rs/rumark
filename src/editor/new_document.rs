@@ -25,7 +25,7 @@ impl Editor {
         // 新建确认框打开前，先关掉可能开着的框架对话框（如关于）。
         window.close_dialog(cx);
         self.dismiss_contextual_overlays(cx);
-        self.mobile_sheet = None;
+        self.close_mobile_sheet();
         self.mobile_quick_bar = None;
         self.pending_new_document_after_save = false;
         self.new_document_restore_focus = self
@@ -133,7 +133,7 @@ impl Editor {
         let cancel = i18n.t("dialog_new_document_cancel", &[]);
         let discard = i18n.t("dialog_new_document_discard", &[]);
         let save = i18n.t("dialog_new_document_save", &[]);
-        let width = ThemeDimensions::DEFAULT.dialog_width;
+        let width = super::mobile::dialog_width(window);
         let gap = ThemeDimensions::DEFAULT.dialog_button_gap;
         let editor = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {

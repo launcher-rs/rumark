@@ -18,11 +18,12 @@ use crate::components::{
     InsertTaskList, NewWindow, NoRecentFiles, OpenPreferences,
 };
 use crate::i18n::I18nSnapshot;
+use crate::theme::ThemeDimensions;
 
 /// 移动端底部弹层当前展示的内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MobileSheetKind {
-    /// 应用菜单：文件/语言/主题/帮助（把 `MobileMenus` 的子菜单扁平化）。
+    /// 应用菜单：文件/视图/语言/主题/帮助，按层级下钻，不一次展开全部子菜单。
     Menu,
     /// 行内格式：加粗/斜体/下划线/行内代码/链接。
     Format,
@@ -133,6 +134,17 @@ pub(super) fn bottom_safe_area(window: &Window) -> Pixels {
     bottom
 }
 
+/// 对话框宽度：窄屏（含 Android）按视口扣掉左右留白收缩，避免固定 460px 溢出屏幕。
+pub(super) fn dialog_width(window: &Window) -> f32 {
+    let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
+    let default = ThemeDimensions::DEFAULT.dialog_width;
+    if cfg!(target_os = "android") || viewport_width < 520.0 {
+        default.min((viewport_width - 32.0).max(200.0))
+    } else {
+        default
+    }
+}
+
 /// 弹层动作项点击闭包：先关闭底部弹层，再在编辑器实体上执行动作。
 fn mobile_action_click(
     editor: Entity<Editor>,
@@ -140,7 +152,7 @@ fn mobile_action_click(
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
     move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
         editor.update(cx, |editor, cx| {
-            editor.mobile_sheet = None;
+            editor.close_mobile_sheet();
             op(editor, window, cx);
             cx.notify();
         });
@@ -326,21 +338,6 @@ fn sheet_action_item(
         .into_any_element()
 }
 
-/// 弹层内分组标题。
-fn sheet_section_header(label: &str, theme: &Theme) -> AnyElement {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(4.0))
-        .pt(px(10.0))
-        .pb(px(2.0))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.muted_foreground)
-        .child(label.to_string())
-        .into_any_element()
-}
-
 /// 弹层内分隔线。
 fn sheet_divider(theme: &Theme) -> AnyElement {
     div()
@@ -381,60 +378,114 @@ fn has_mobile_menus(cx: &App) -> bool {
         .is_some_and(|menus| !menus.0.is_empty())
 }
 
-/// 把应用菜单的一个菜单项（含子菜单）扁平化为弹层行。
-fn push_owned_menu_sheet_items(
+/// 当前菜单下钻层级：根层展示顶层分类，子层展示该分类下的菜单项。
+enum MobileMenuLevel<'a> {
+    Root(&'a [OwnedMenu]),
+    Items {
+        title: &'a str,
+        items: &'a [OwnedMenuItem],
+    },
+}
+
+/// 按 `path` 解析当前展示的菜单层级；路径失效时回到根层。
+fn resolve_mobile_menu_level<'a>(
+    menus: &'a [OwnedMenu],
+    path: &[usize],
+) -> Option<MobileMenuLevel<'a>> {
+    let Some((&first, rest)) = path.split_first() else {
+        return Some(MobileMenuLevel::Root(menus));
+    };
+    let root = menus.get(first)?;
+    let mut items = root.items.as_slice();
+    let mut title = root.name.as_ref();
+    for &index in rest {
+        let OwnedMenuItem::Submenu(submenu) = items.get(index)? else {
+            return None;
+        };
+        items = submenu.items.as_slice();
+        title = submenu.name.as_ref();
+    }
+    Some(MobileMenuLevel::Items { title, items })
+}
+
+/// 进入下一级菜单的行：右侧箭头提示可下钻。
+fn mobile_menu_nav_row(
+    id: usize,
+    label: impl Into<SharedString>,
+    path: Vec<usize>,
+    editor: &Entity<Editor>,
+) -> AnyElement {
+    let editor = editor.clone();
+    ListTile::new(("mobile-menu-item", id), label)
+        .trailing_icon(IconName::ChevronRight)
+        .on_click(
+            move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                editor.update(cx, |editor, cx| {
+                    editor.mobile_menu_path = path.clone();
+                    cx.notify();
+                });
+            },
+        )
+        .into_any_element()
+}
+
+/// 把当前层级的一组菜单项转成弹层行；子菜单只显示入口行，点按才进入。
+fn push_mobile_menu_items(
     out: &mut Vec<AnyElement>,
-    item: &OwnedMenuItem,
+    items: &[OwnedMenuItem],
+    parent_path: &[usize],
     editor: &Entity<Editor>,
     theme: &Theme,
     row_id: &mut usize,
 ) {
-    match item {
-        OwnedMenuItem::Separator => out.push(sheet_divider(theme)),
-        OwnedMenuItem::Action {
-            name,
-            action,
-            checked,
-            disabled,
-            ..
-        } => {
-            if is_desktop_only_menu_action(action.as_ref()) {
-                return;
+    for (index, item) in items.iter().enumerate() {
+        let id = *row_id;
+        match item {
+            OwnedMenuItem::Separator => out.push(sheet_divider(theme)),
+            OwnedMenuItem::Action {
+                name,
+                action,
+                checked,
+                disabled,
+                ..
+            } => {
+                if is_desktop_only_menu_action(action.as_ref()) {
+                    continue;
+                }
+                *row_id += 1;
+                let disabled = *disabled || action.as_ref().as_any().is::<NoRecentFiles>();
+                // `dyn Action` 只保证 `Send` 不保证 `Sync`，点击闭包要求
+                // `Send + Sync`，用互斥锁包一层把动作安全地跨线程共享。
+                let action = std::sync::Mutex::new(action.boxed_clone());
+                let editor = editor.clone();
+                out.push(
+                    ListTile::new(("mobile-menu-item", id), name.clone())
+                        .when(*checked, |tile| tile.trailing_icon(IconName::Check))
+                        .disabled(disabled)
+                        .on_click(
+                            move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                editor.update(cx, |editor, cx| {
+                                    editor.close_mobile_sheet();
+                                    cx.notify();
+                                });
+                                let action = action
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                crate::app_menu::dispatch_menu_action(action.as_ref(), cx);
+                            },
+                        )
+                        .into_any_element(),
+                );
             }
-            let disabled = *disabled || action.as_ref().as_any().is::<NoRecentFiles>();
-            let id = *row_id;
-            *row_id += 1;
-            // `dyn Action` 只保证 `Send` 不保证 `Sync`，点击闭包要求
-            // `Send + Sync`，用互斥锁包一层把动作安全地跨线程共享。
-            let action = std::sync::Mutex::new(action.boxed_clone());
-            let editor = editor.clone();
-            out.push(
-                ListTile::new(("mobile-menu-item", id), name.clone())
-                    .when(*checked, |tile| tile.trailing_icon(IconName::Check))
-                    .disabled(disabled)
-                    .on_click(
-                        move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
-                            editor.update(cx, |editor, cx| {
-                                editor.mobile_sheet = None;
-                                cx.notify();
-                            });
-                            let action = action
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            crate::app_menu::dispatch_menu_action(action.as_ref(), cx);
-                        },
-                    )
-                    .into_any_element(),
-            );
-        }
-        OwnedMenuItem::Submenu(submenu) => {
-            out.push(sheet_section_header(&submenu.name, theme));
-            for child in &submenu.items {
-                push_owned_menu_sheet_items(out, child, editor, theme, row_id);
+            OwnedMenuItem::Submenu(submenu) => {
+                *row_id += 1;
+                let mut path = parent_path.to_vec();
+                path.push(index);
+                out.push(mobile_menu_nav_row(id, submenu.name.clone(), path, editor));
             }
+            // 系统菜单只存在于 macOS 原生栏，窗内与移动端不会遇到。
+            OwnedMenuItem::SystemMenu(_) => {}
         }
-        // 系统菜单只存在于 macOS 原生栏，窗内与移动端不会遇到。
-        OwnedMenuItem::SystemMenu(_) => {}
     }
 }
 
@@ -460,7 +511,7 @@ impl Editor {
             self.read_mode_restore_focus = focused.or(self.active_entity_id).or(self.pending_focus);
             self.read_mode = true;
             self.pending_focus = None;
-            self.mobile_sheet = None;
+            self.close_mobile_sheet();
             self.mobile_quick_bar = None;
             self.end_block_pointer_selection_sessions(cx);
             self.clear_cross_block_selection(cx);
@@ -469,10 +520,17 @@ impl Editor {
         cx.notify();
     }
 
+    /// 关闭移动端底部弹层并重置菜单下钻路径。
+    pub(super) fn close_mobile_sheet(&mut self) {
+        self.mobile_sheet = None;
+        self.mobile_menu_path.clear();
+    }
+
     /// 关闭移动端底部弹层/快捷栏，返回是否确实关闭了一个可见浮层。
     pub(super) fn dismiss_mobile_overlays(&mut self, cx: &mut Context<Self>) -> bool {
-        let had_sheet = self.mobile_sheet.take().is_some();
+        let had_sheet = self.mobile_sheet.is_some();
         let had_quick_bar = self.mobile_quick_bar.take().is_some();
+        self.close_mobile_sheet();
         let closed_visible_overlay = had_sheet || had_quick_bar;
         if closed_visible_overlay {
             cx.notify();
@@ -480,10 +538,11 @@ impl Editor {
         closed_visible_overlay
     }
 
-    /// 打开指定底部弹层（已打开其它弹层时直接切换）。
+    /// 打开指定底部弹层（已打开其它弹层时直接切换，并重置菜单下钻路径）。
     fn open_mobile_sheet(&mut self, kind: MobileSheetKind, cx: &mut Context<Self>) {
         let had_quick_bar = self.mobile_quick_bar.take().is_some();
         if self.mobile_sheet != Some(kind) || had_quick_bar {
+            self.mobile_menu_path.clear();
             self.mobile_sheet = Some(kind);
             cx.notify();
         }
@@ -948,48 +1007,66 @@ impl Editor {
     ) -> Option<AnyElement> {
         let kind = self.mobile_sheet?;
         let editor = cx.entity();
-        let items = self.mobile_sheet_items(kind, &editor, theme, i18n, cx);
-        let close_label = i18n.t("find_close", &[]);
         let close_editor = editor.clone();
+        let (title, items) = self.mobile_sheet_items(kind, &editor, theme, i18n, cx);
         let viewport_height = f32::from(window.viewport_size().height.max(px(1.0)));
-        let sheet_height = (viewport_height * 0.62).clamp(220.0, 560.0);
+        // 菜单根层只有几个分类，按内容收缩高度，避免一打开就是大半屏空白。
+        let height_ratio = if kind == MobileSheetKind::Menu && self.mobile_menu_path.is_empty() {
+            0.44
+        } else {
+            0.62
+        };
+        let sheet_height = (viewport_height * height_ratio).clamp(220.0, 560.0);
         let bottom_inset = bottom_safe_area(window);
-        // 菜单弹层头部固定放「退出」按钮：软键盘展开时弹层变矮、列表需滚动，
-        // 退出入口仍应一眼可见、一点即达。
-        let mut sheet_actions = h_flex().items_center().gap(px(8.0));
+        // 头部只保留必要的导航动作：菜单根层提供「退出」，子层提供「返回」。
+        // 拖拽手柄、点遮罩与点条目后自动收起已覆盖关闭需求，不再放重复的「关闭」按钮。
+        let mut sheet_actions: Option<AnyElement> = None;
         if kind == MobileSheetKind::Menu {
-            let quit_editor = editor.clone();
-            sheet_actions = sheet_actions.child(
-                Button::new("mobile-sheet-quit")
-                    .label(i18n.t("menu_file_quit", &[]))
-                    .secondary()
-                    .compact()
-                    .on_click(
-                        move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
-                            quit_editor.update(cx, |editor, cx| {
-                                editor.mobile_sheet = None;
-                                cx.notify();
-                            });
-                            crate::app_menu::dispatch_menu_action(
-                                &crate::components::QuitApplication,
-                                cx,
-                            );
-                        },
-                    ),
-            );
+            if self.mobile_menu_path.is_empty() {
+                let quit_editor = editor.clone();
+                sheet_actions = Some(
+                    Button::new("mobile-sheet-quit")
+                        .label(i18n.t("menu_file_quit", &[]))
+                        .secondary()
+                        .compact()
+                        .on_click(
+                            move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                quit_editor.update(cx, |editor, cx| {
+                                    editor.close_mobile_sheet();
+                                    cx.notify();
+                                });
+                                crate::app_menu::dispatch_menu_action(
+                                    &crate::components::QuitApplication,
+                                    cx,
+                                );
+                            },
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                let back_editor = editor.clone();
+                sheet_actions = Some(
+                    Button::new("mobile-sheet-back")
+                        .label(i18n.t("mobile_menu_back", &[]))
+                        .secondary()
+                        .compact()
+                        .on_click(
+                            move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                back_editor.update(cx, |editor, cx| {
+                                    editor.mobile_menu_path.pop();
+                                    cx.notify();
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                );
+            }
         }
-        let sheet_actions = sheet_actions.child(
-            Button::new("mobile-sheet-close")
-                .label(close_label)
-                .secondary()
-                .compact()
-                .on_click(mobile_action_click(close_editor.clone(), op_noop)),
-        );
         let sheet = BottomSheet::new()
             .size(BottomSheetSize::Custom)
             .height(px(sheet_height))
-            .title(sheet_title(kind, i18n))
-            .actions(sheet_actions)
+            .title(title)
+            .when_some(sheet_actions, |sheet, actions| sheet.actions(actions))
             .content(
                 // 用 `overflow_y_scrollbar()`（`Scrollable` 包装）而不是裸 `overflow_y_scroll`：
                 // 前者由 `Scrollable` 维护受跟踪的滚动句柄并限制单轴滚动，触摸拖动才能滚动。
@@ -1007,7 +1084,8 @@ impl Editor {
             )
             .on_close(move |_window, cx| {
                 close_editor.update(cx, |editor, cx| {
-                    if editor.mobile_sheet.take().is_some() {
+                    if editor.mobile_sheet.is_some() {
+                        editor.close_mobile_sheet();
                         cx.notify();
                     }
                 });
@@ -1015,7 +1093,7 @@ impl Editor {
         Some(sheet.into_any_element())
     }
 
-    /// 按弹层种类组装条目。
+    /// 按弹层种类组装标题与条目。
     fn mobile_sheet_items(
         &self,
         kind: MobileSheetKind,
@@ -1023,38 +1101,64 @@ impl Editor {
         theme: &Theme,
         i18n: &I18nSnapshot,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        match kind {
-            MobileSheetKind::Menu => self.mobile_menu_sheet_items(editor, theme, cx),
+    ) -> (String, Vec<AnyElement>) {
+        let title = sheet_title(kind, i18n);
+        let items = match kind {
+            MobileSheetKind::Menu => {
+                return self.mobile_menu_sheet_items(editor, theme, i18n, cx);
+            }
             MobileSheetKind::Format => self.mobile_format_sheet_items(editor, theme, i18n, cx),
             MobileSheetKind::Insert => self.mobile_insert_sheet_items(editor, i18n),
             MobileSheetKind::Paragraph => {
                 self.mobile_paragraph_sheet_items(editor, theme, i18n, cx)
             }
             MobileSheetKind::View => self.mobile_view_sheet_items(editor, theme, i18n),
-        }
+        };
+        (title, items)
     }
 
-    /// 应用菜单弹层：把 `MobileMenus` 的顶层菜单与子菜单扁平化成分组列表。
+    /// 应用菜单弹层：按层级下钻，只展示当前级菜单，不再一次展开全部子菜单。
     fn mobile_menu_sheet_items(
         &self,
         editor: &Entity<Editor>,
         theme: &Theme,
+        i18n: &I18nSnapshot,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (String, Vec<AnyElement>) {
         let menus = mobile_menus(cx);
-        if menus.is_empty() {
-            return Vec::new();
-        }
+        let Some(level) = resolve_mobile_menu_level(&menus, &self.mobile_menu_path) else {
+            return (sheet_title(MobileSheetKind::Menu, i18n), Vec::new());
+        };
         let mut items = Vec::new();
         let mut row_id = 0usize;
-        for menu in menus.iter() {
-            items.push(sheet_section_header(&menu.name, theme));
-            for item in &menu.items {
-                push_owned_menu_sheet_items(&mut items, item, editor, theme, &mut row_id);
+        match level {
+            MobileMenuLevel::Root(roots) => {
+                for (index, menu) in roots.iter().enumerate() {
+                    items.push(mobile_menu_nav_row(
+                        row_id,
+                        menu.name.clone(),
+                        vec![index],
+                        editor,
+                    ));
+                    row_id += 1;
+                }
+                (sheet_title(MobileSheetKind::Menu, i18n), items)
+            }
+            MobileMenuLevel::Items {
+                title,
+                items: entries,
+            } => {
+                push_mobile_menu_items(
+                    &mut items,
+                    entries,
+                    &self.mobile_menu_path,
+                    editor,
+                    theme,
+                    &mut row_id,
+                );
+                (title.to_string(), items)
             }
         }
-        items
     }
 
     /// 行内格式弹层：加粗/斜体/下划线/行内代码/链接。
@@ -1280,9 +1384,6 @@ impl Editor {
     }
 }
 
-/// 占位动作：关闭弹层由点击闭包统一完成，无需额外逻辑。
-fn op_noop(_editor: &mut Editor, _window: &mut Window, _cx: &mut Context<Editor>) {}
-
 #[cfg(test)]
 mod tests {
     use rgpui::{AppContext as _, TestAppContext};
@@ -1314,6 +1415,47 @@ mod tests {
         assert!(super::is_desktop_only_menu_action(&NewWindow));
         assert!(super::is_desktop_only_menu_action(&CloseWindow));
         assert!(super::is_desktop_only_menu_action(&OpenPreferences));
+    }
+
+    /// 菜单下钻路径只解析当前级，不一次性展开所有子菜单。
+    #[test]
+    fn mobile_menu_level_resolves_nested_submenus() {
+        use rgpui::{OwnedMenu, OwnedMenuItem};
+
+        let menus = vec![OwnedMenu {
+            name: "File".into(),
+            disabled: false,
+            items: vec![OwnedMenuItem::Submenu(OwnedMenu {
+                name: "Copy Rich".into(),
+                disabled: false,
+                items: vec![],
+            })],
+        }];
+        assert!(
+            matches!(
+                super::resolve_mobile_menu_level(&menus, &[]),
+                Some(super::MobileMenuLevel::Root(root)) if root.len() == 1
+            ),
+            "空路径应显示顶层分类"
+        );
+        assert!(
+            matches!(
+                super::resolve_mobile_menu_level(&menus, &[0]),
+                Some(super::MobileMenuLevel::Items { title, items }) if title == "File" && items.len() == 1
+            ),
+            "一级路径应显示该分类下的菜单项"
+        );
+        assert!(
+            matches!(
+                super::resolve_mobile_menu_level(&menus, &[0, 0]),
+                Some(super::MobileMenuLevel::Items { title, items }) if title == "Copy Rich" && items.is_empty()
+            ),
+            "二级路径应显示子菜单内容"
+        );
+        assert!(
+            super::resolve_mobile_menu_level(&menus, &[0, 1]).is_none(),
+            "越界路径应被判为失效"
+        );
     }
 
     /// 进入阅读模式会记住编辑焦点、清空挂起焦点；切回编辑模式恢复原块焦点。

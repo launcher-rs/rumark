@@ -724,7 +724,7 @@ impl Editor {
         let cancel = i18n.t("dialog_unsaved_cancel", &[]);
         let discard = i18n.t("dialog_unsaved_discard", &[]);
         let save = i18n.t("dialog_unsaved_save", &[]);
-        let width = ThemeDimensions::DEFAULT.dialog_width;
+        let width = super::mobile::dialog_width(window);
         let gap = ThemeDimensions::DEFAULT.dialog_button_gap;
         let editor = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -796,7 +796,7 @@ impl Editor {
         let cancel = i18n.t("dialog_drop_replace_cancel", &[]);
         let discard = i18n.t("dialog_drop_replace_discard", &[]);
         let save = i18n.t("dialog_drop_replace_save", &[]);
-        let width = ThemeDimensions::DEFAULT.dialog_width;
+        let width = super::mobile::dialog_width(window);
         let gap = ThemeDimensions::DEFAULT.dialog_button_gap;
         let editor = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -877,7 +877,7 @@ impl Editor {
         let github_label = i18n.t("dialog_about_github", &[]);
         let star = i18n.t("dialog_about_star", &[]);
         let ok = i18n.t("dialog_ok", &[]);
-        let width = ThemeDimensions::DEFAULT.dialog_width;
+        let width = super::mobile::dialog_width(window);
         window.open_dialog(cx, move |dialog, _, _| {
             // 外层构建闭包是 `Fn`（对话框层每帧重建都会调用），内层
             // `content` 闭包也是 `Fn`，不能直接移出捕获变量，先克隆为本轮局部。
@@ -1865,6 +1865,11 @@ impl Render for Editor {
         // 修饰键变化沿聚焦元素路径派发到根，本根为各块祖先，
         // 故一处监听覆盖编辑中任意块的链接，仅对次修饰键生效，选区中的换档不重绘。
         let follow_modifier_active = window.modifiers().secondary();
+        // Vim 命令行把焦点挂到根元素，避开 BlockEditor 的 Newline 等上下文绑定。
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        let vim_focus = self.vim.as_ref().map(|vim| vim.focus.clone());
+        #[cfg(not(all(feature = "tui", not(target_os = "android"))))]
+        let vim_focus: Option<FocusHandle> = None;
 
         let base = div()
             .w_full()
@@ -1873,6 +1878,7 @@ impl Render for Editor {
             .flex_col()
             .relative()
             .bg(theme.background)
+            .when_some(vim_focus.as_ref(), |this, focus| this.track_focus(focus))
             // 挂在根元素上：所有块内 img 共用本窗口的有界缓存，
             // 远端图失败不再被框架永久缓存，条目数也不会无限增长。
             .image_cache(self.image_cache.clone())

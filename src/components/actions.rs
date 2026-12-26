@@ -294,9 +294,12 @@ const QUIT_KEYS: &[&str] = &["cmd-q"];
 const QUIT_KEYS: &[&str] = &[];
 
 // 在 macOS 上 cmd-w 关闭当前窗口；其他平台无需应用级绑定。
+// TUI 由 Vim 层接管 Ctrl+Q（有未保存修改时提示用 :wq / :q!，避免弹出需要鼠标的确认框）。
 #[cfg(target_os = "macos")]
 const CLOSE_WINDOW_KEYS: &[&str] = &["cmd-w"];
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), feature = "tui"))]
+const CLOSE_WINDOW_KEYS: &[&str] = &[];
+#[cfg(all(not(target_os = "macos"), not(feature = "tui")))]
 const CLOSE_WINDOW_KEYS: &[&str] = &["ctrl-q"];
 
 const KEY_BINDINGS: &[ShortcutDefinition] = &[
@@ -1489,9 +1492,14 @@ mod tests {
 
         #[cfg(not(target_os = "macos"))]
         {
+            // TUI 下 ctrl-q 解绑，改由 Vim 的 :q 接管。
+            #[cfg(feature = "tui")]
+            let expected_close: Vec<String> = vec![];
+            #[cfg(not(feature = "tui"))]
+            let expected_close = vec!["ctrl-q".to_string()];
             assert_eq!(
                 resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::CloseWindow),
-                vec!["ctrl-q".to_string()]
+                expected_close
             );
             assert!(
                 resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::QuitApplication)

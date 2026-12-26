@@ -1401,6 +1401,7 @@ const COMMON_THEME_IDS: &[&str] = &[
 
 /// 构造「视图」菜单项：按当前状态勾选开关项，已开启的专注 / 打字机模式
 /// 文案改为「退出…」，让用户一眼看出怎样回到正常模式。
+#[cfg_attr(target_os = "android", allow(unused_variables))]
 pub(crate) fn build_view_items(
     i18n: &crate::i18n::I18nSnapshot,
     state: ViewMenuState,
@@ -1417,19 +1418,30 @@ pub(crate) fn build_view_items(
     } else {
         i18n.t("keys_toggle_typewriter_mode", &[])
     };
-    vec![
+    let mut items = vec![
         MenuItem::action(i18n.t("keys_toggle_view_mode", &[]), ToggleViewMode)
             .checked(state.source_view),
         MenuItem::action(i18n.t("keys_toggle_workspace", &[]), ToggleWorkspace)
             .checked(state.workspace_open),
-        MenuItem::action(i18n.t("menu_view_multi_tab", &[]), ToggleMultiTabMode)
-            .checked(multi_tab_enabled),
-        MenuItem::action(i18n.t("menu_view_snapshots", &[]), ToggleSnapshotRecording)
-            .checked(snapshot_enabled),
-        MenuItem::separator(),
-        MenuItem::action(focus_label, ToggleFocusMode).checked(state.focus_mode),
+    ];
+    // Android 单窗口且没有快照侧栏，这两个开关在移动端点了没有可见效果。
+    #[cfg(not(target_os = "android"))]
+    {
+        items.push(
+            MenuItem::action(i18n.t("menu_view_multi_tab", &[]), ToggleMultiTabMode)
+                .checked(multi_tab_enabled),
+        );
+        items.push(
+            MenuItem::action(i18n.t("menu_view_snapshots", &[]), ToggleSnapshotRecording)
+                .checked(snapshot_enabled),
+        );
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action(focus_label, ToggleFocusMode).checked(state.focus_mode));
+    items.push(
         MenuItem::action(typewriter_label, ToggleTypewriterMode).checked(state.typewriter_mode),
-    ]
+    );
+    items
 }
 
 /// 按主题、语言与最近文件构造全部菜单（视图菜单使用默认未勾选状态，测试用）。
@@ -1745,6 +1757,30 @@ fn build_menus_with_tab_setting(
                 MenuItem::separator(),
                 MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                 MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
+                // 移动端仍需要「复制排版」：把当前文档排版成各平台富文本写入系统剪贴板。
+                #[cfg(target_os = "android")]
+                MenuItem::submenu(Menu {
+                    disabled: false,
+                    name: i18n_manager.t("mobile_copy_rich", &[]).into(),
+                    items: vec![
+                        MenuItem::action(
+                            i18n_manager.t("menu_export_copy_rich_generic", &[]),
+                            CopyRichGeneric,
+                        ),
+                        MenuItem::action(
+                            i18n_manager.t("menu_export_copy_rich_wechat", &[]),
+                            CopyRichWechat,
+                        ),
+                        MenuItem::action(
+                            i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
+                            CopyRichZhihu,
+                        ),
+                        MenuItem::action(
+                            i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
+                            CopyRichToutiao,
+                        ),
+                    ],
+                }),
                 #[cfg(not(target_os = "android"))]
                 MenuItem::submenu(Menu {
                     disabled: false,

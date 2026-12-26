@@ -67,6 +67,9 @@ mod table_edit;
 mod titlebar_menu;
 #[cfg(not(target_family = "wasm"))]
 mod update;
+/// TUI 终端下的 Vim 模态编辑层（仅 TUI 构建启用）。
+#[cfg(all(feature = "tui", not(target_os = "android")))]
+mod vim;
 /// 测试用：统计右键弹出菜单的构造次数，用于回归“单次右键只弹一层菜单”。
 #[cfg(test)]
 pub(crate) static MENU_BUILD_COUNT: std::sync::atomic::AtomicUsize =
@@ -291,6 +294,8 @@ pub struct Editor {
     root_focus: FocusHandle,
     /// 移动端底部弹层当前内容（桌面端恒为 `None`）。
     mobile_sheet: Option<mobile::MobileSheetKind>,
+    /// 移动端应用菜单的分级下钻路径：元素为各级菜单项在父级中的下标。
+    mobile_menu_path: Vec<usize>,
     /// 移动端阅读模式：正文覆盖只允许滚动的交互层，避免阅读时误触编辑。
     read_mode: bool,
     /// 进入阅读模式前的编辑焦点，切回编辑模式时恢复。
@@ -306,6 +311,9 @@ pub struct Editor {
     /// TUI 终端内路径输入浮层（替代原生文件选择器）。
     #[cfg(all(feature = "tui", not(target_os = "android")))]
     pub(crate) tui_path_prompt: Option<crate::path_prompt::TuiPathPrompt>,
+    /// TUI 终端下的 Vim 模态编辑状态。
+    #[cfg(all(feature = "tui", not(target_os = "android")))]
+    vim: Option<vim::VimState>,
 }
 
 /// 从工作区搜索结果打开文档后要定位的匹配。
@@ -614,6 +622,7 @@ impl Editor {
             image_cache,
             root_focus: cx.focus_handle(),
             mobile_sheet: None,
+            mobile_menu_path: Vec::new(),
             read_mode: false,
             read_mode_restore_focus: None,
             mobile_quick_bar: None,
@@ -621,7 +630,15 @@ impl Editor {
             save_prompt_pending: false,
             #[cfg(all(feature = "tui", not(target_os = "android")))]
             tui_path_prompt: None,
+            #[cfg(all(feature = "tui", not(target_os = "android")))]
+            vim: Some(vim::VimState::new(cx)),
         };
+        // TUI 单测直接模拟普通键入；Vim 默认 Normal 模式会拦截字母键，
+        // 故测试构造的编辑器先关闭 Vim（Vim 自身逻辑由 vim.rs 单测覆盖）。
+        #[cfg(all(test, feature = "tui", not(target_os = "android")))]
+        if let Some(vim) = editor.vim.as_mut() {
+            vim.enabled = false;
+        }
         editor.rebuild_table_runtimes(cx);
         editor.rebuild_image_runtimes(cx);
         cx.subscribe(&outline_tree_state, Self::on_outline_tree_event)

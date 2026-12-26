@@ -625,7 +625,9 @@ fn main() {
 #[cfg(not(target_family = "wasm"))]
 #[cfg(test)]
 mod tests {
-    use super::{CliExportFormat, CliInvocation, ExportRequest, parse_cli_args, run_cli_export};
+    use super::{CliExportFormat, CliInvocation, parse_cli_args};
+    #[cfg(feature = "export-epub")]
+    use super::{ExportRequest, run_cli_export};
     use std::path::PathBuf;
 
     /// 按命令行字面量构造参数（测试辅助）。

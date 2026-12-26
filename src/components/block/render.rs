@@ -1096,7 +1096,7 @@ impl Block {
             let _ = (i18n, window);
             let d = &ThemeDimensions::DEFAULT;
             let t = &crate::theme::active_typography();
-            return div()
+            div()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1109,7 +1109,7 @@ impl Block {
                 .line_height(rems(t.text_line_height))
                 .text_color(theme.foreground)
                 .child(SharedString::from(raw.to_string()))
-                .into_any_element();
+                .into_any_element()
         }
         #[cfg(feature = "mermaid-render")]
         {

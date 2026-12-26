@@ -221,6 +221,42 @@ mod tui_impl {
             if let Some(prompt) = self.tui_path_prompt.as_mut() {
                 let key = keystroke.key.as_str();
                 match key {
+                    // 终端内纯键盘编辑路径：Emacs 风格行编辑键，避免鼠标或反复按方向键。
+                    "a" if control => {
+                        prompt.cursor = 0;
+                        changed = true;
+                    }
+                    "e" if control => {
+                        prompt.cursor = prompt.value.len();
+                        changed = true;
+                    }
+                    "u" if control => {
+                        prompt.value.drain(..prompt.cursor);
+                        prompt.cursor = 0;
+                        prompt.error = None;
+                        changed = true;
+                    }
+                    "k" if control => {
+                        prompt.value.truncate(prompt.cursor);
+                        prompt.error = None;
+                        changed = true;
+                    }
+                    "backspace" if alt => {
+                        let mut prev = prompt.cursor;
+                        while let Some(index) = prev_char_boundary(&prompt.value, prev) {
+                            let ch = prompt.value[index..prev].chars().next();
+                            if ch.is_some_and(|ch| ch == '/' || ch.is_whitespace()) {
+                                break;
+                            }
+                            prev = index;
+                        }
+                        if prev < prompt.cursor {
+                            prompt.value.replace_range(prev..prompt.cursor, "");
+                            prompt.cursor = prev;
+                            prompt.error = None;
+                            changed = true;
+                        }
+                    }
                     "backspace" if !control && !alt => {
                         if let Some(prev) = prev_char_boundary(&prompt.value, prompt.cursor) {
                             prompt.value.replace_range(prev..prompt.cursor, "");
@@ -303,7 +339,7 @@ mod tui_impl {
                 cx.notify();
                 return;
             }
-            let path = resolve_prompt_path(&raw);
+            let path = resolve_tui_path(&raw);
             let outcome: std::result::Result<(), String> = match &prompt.kind {
                 TuiPathPromptKind::Open { files, directories } => {
                     let display = path.display().to_string();
@@ -392,7 +428,8 @@ mod tui_impl {
             let cols = (f32::from(viewport.width) / cell_w).floor().max(1.0) as usize;
             let rows = (f32::from(viewport.height) / cell_h).floor().max(1.0) as usize;
             let panel_cols = cols.saturating_sub(4).clamp(1, 64);
-            let panel_rows = 7usize.min(rows.max(1));
+            // 输入区占两行字符格（首行文字 + 次行内边距），总高 8 格。
+            let panel_rows = 8usize.min(rows.max(1));
             let left = (cols.saturating_sub(panel_cols) / 2) as f32 * cell_w;
             let top = (rows.saturating_sub(panel_rows) / 2) as f32 * cell_h;
 
@@ -440,6 +477,8 @@ mod tui_impl {
                 (start, start + text_cap)
             };
             let cursor_at = cursor_idx.clamp(start, end);
+            // 字符格终端无法画半格宽的竖条，整格反色块在单行输入框里显得过高过长；
+            // 用下划线光标（Text 模式映射为 SGR 4）保持字符格对齐且视觉更轻盈。
             let cursor_cell = move |ch: String| {
                 div()
                     .w(px(cell_w))
@@ -448,8 +487,8 @@ mod tui_impl {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme.button_primary)
-                    .text_color(theme.button_primary_foreground)
+                    .text_color(theme.foreground)
+                    .underline()
                     .child(ch)
             };
             let field_content: AnyElement = if prompt.value.is_empty() {
@@ -507,13 +546,13 @@ mod tui_impl {
                         .child(title),
                 )
                 .child(
-                    row(cell_h).flex().items_center().px(px(cell_w)).child(
+                    row(cell_h * 2.0).flex().items_start().px(px(cell_w)).child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .h(px(cell_h))
+                            .h(px(cell_h * 2.0))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .px(px(cell_w))
                             .overflow_hidden()
                             .bg(theme.secondary)
@@ -662,7 +701,9 @@ mod tui_impl {
     }
 
     /// 解析输入框里的路径：去引号、展开 `~`、相对路径按当前目录补全。
-    fn resolve_prompt_path(raw: &str) -> PathBuf {
+    ///
+    /// TUI Vim 的 `:w <path>` / `:e <path>` 也复用同一套解析。
+    pub(crate) fn resolve_tui_path(raw: &str) -> PathBuf {
         let mut text = raw.trim();
         if text.len() >= 2
             && ((text.starts_with('"') && text.ends_with('"'))
@@ -695,7 +736,7 @@ mod tui_impl {
 }
 
 #[cfg(all(feature = "tui", not(target_os = "android")))]
-pub(crate) use tui_impl::TuiPathPrompt;
+pub(crate) use tui_impl::{TuiPathPrompt, resolve_tui_path};
 
 #[cfg(all(feature = "tui", not(target_os = "android")))]
 fn spawn_tui_prompt(

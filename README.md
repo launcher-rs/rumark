@@ -181,6 +181,7 @@ cargo test -p rumark
 
 - [`docs/ROADMAP.md`](./docs/ROADMAP.md)：功能路线图（现状对照与后续优先级）。
 - [`docs/TODO.md`](./docs/TODO.md)：开发进度与验收交接单。
+- [`docs/tui-vim.md`](./docs/tui-vim.md)：TUI Vim 模式使用说明（模态按键、命令行与纯键盘保存/退出）。
 
 块式编辑交互与界面设计参考了：
 

@@ -27,6 +27,24 @@ public final class RgpuiClipboard {
     }
 
     /**
+     * Copy rich HTML together with a plain-text fallback to the clipboard.
+     *
+     * <p>Pasting into editors such as WeChat Official Account / Zhihu keeps the
+     * formatted HTML; other targets fall back to the plain text.</p>
+     *
+     * @param activity The current Activity.
+     * @param html     The formatted HTML content.
+     * @param plainText The plain-text fallback (original Markdown).
+     */
+    public static void setHtml(Activity activity, String html, String plainText) {
+        ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            ClipData clip = ClipData.newHtmlText("html", plainText, html);
+            cm.setPrimaryClip(clip);
+        }
+    }
+
+    /**
      * Read text from the clipboard.
      *
      * @param activity The current Activity.

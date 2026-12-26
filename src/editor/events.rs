@@ -90,6 +90,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        if self.handle_vim_key(event, window, cx) {
+            return;
+        }
         if event.keystroke.key != "tab" {
             return;
         }
@@ -1906,6 +1910,81 @@ impl Editor {
         true
     }
 
+    /// 删除一个块并维持焦点、撤销与脏标记一致。
+    ///
+    /// 既供 `BlockEvent::RequestDelete` 复用，也供 TUI Vim 的 `dd` 直接调用
+    /// （避免从编辑器方法内向子块 `emit` 造成实体重入借用）。
+    pub(super) fn delete_block_via_request(
+        &mut self,
+        block: &Entity<super::Block>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_visible_index = self
+            .document
+            .visible_index_for_entity_id(block.entity_id())
+            .unwrap_or(0);
+        if self.downgrade_empty_callout_body_to_quote(block, cx) {
+            return;
+        }
+        let quote_related = self.block_is_quote_structure_related(block, cx);
+        let is_last_visible_leaf =
+            self.document.visible_blocks().len() == 1 && block.read(cx).children.is_empty();
+        if is_last_visible_leaf {
+            if block.read(cx).kind() == BlockKind::Paragraph {
+                Self::reset_block_cursor(block, 0, cx);
+            } else {
+                block.update(cx, |block, cx| block.make_paragraph(cx));
+            }
+            self.focus_block(block.entity_id());
+            cx.notify();
+            return;
+        }
+        self.prepare_undo_capture(crate::components::UndoKind::NonCoalescible, cx);
+
+        let visible_before_ids = self
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.entity_id())
+            .collect::<Vec<_>>();
+        let focus_candidate = if current_visible_index > 0 {
+            Some(visible_before_ids[current_visible_index - 1])
+        } else {
+            visible_before_ids.get(current_visible_index + 1).copied()
+        };
+
+        let adopted_children = super::tree::DocumentTree::take_children(block, cx);
+        let removed = self.document.with_structure_mutation(cx, |document, cx| {
+            let (_, location) = document.remove_block_by_id_raw(block.entity_id(), cx)?;
+            if !adopted_children.is_empty() {
+                document.insert_blocks_at_raw(
+                    location.parent.clone(),
+                    location.index,
+                    adopted_children.clone(),
+                    cx,
+                );
+            }
+            Some(location)
+        });
+
+        if removed.is_none() {
+            return;
+        }
+
+        if let Some(focus_id) = focus_candidate {
+            self.focus_block(focus_id);
+        } else if let Some(first_root) = self.document.first_root() {
+            self.focus_block(first_root.entity_id());
+        }
+
+        if quote_related {
+            self.normalize_rendered_quote_structure(cx);
+        }
+        self.mark_dirty(cx);
+        self.finalize_pending_undo_capture(cx);
+        cx.notify();
+    }
+
     /// 按当前可见顺序快照处理所有块来源的编辑器事件。
     pub(crate) fn on_block_event(
         &mut self,
@@ -2710,66 +2789,7 @@ impl Editor {
                 cx.notify();
             }
             BlockEvent::RequestDelete => {
-                if self.downgrade_empty_callout_body_to_quote(&block, cx) {
-                    return;
-                }
-                let quote_related = self.block_is_quote_structure_related(&block, cx);
-                let is_last_visible_leaf =
-                    self.document.visible_blocks().len() == 1 && block.read(cx).children.is_empty();
-                if is_last_visible_leaf {
-                    if block.read(cx).kind() == BlockKind::Paragraph {
-                        Self::reset_block_cursor(&block, 0, cx);
-                    } else {
-                        block.update(cx, |block, cx| block.make_paragraph(cx));
-                    }
-                    self.focus_block(block.entity_id());
-                    cx.notify();
-                    return;
-                }
-                self.prepare_undo_capture(crate::components::UndoKind::NonCoalescible, cx);
-
-                let visible_before_ids = self
-                    .document
-                    .visible_blocks()
-                    .iter()
-                    .map(|visible| visible.entity.entity_id())
-                    .collect::<Vec<_>>();
-                let focus_candidate = if current_visible_index > 0 {
-                    Some(visible_before_ids[current_visible_index - 1])
-                } else {
-                    visible_before_ids.get(current_visible_index + 1).copied()
-                };
-
-                let adopted_children = super::tree::DocumentTree::take_children(&block, cx);
-                let removed = self.document.with_structure_mutation(cx, |document, cx| {
-                    let (_, location) = document.remove_block_by_id_raw(block.entity_id(), cx)?;
-                    if !adopted_children.is_empty() {
-                        document.insert_blocks_at_raw(
-                            location.parent.clone(),
-                            location.index,
-                            adopted_children.clone(),
-                            cx,
-                        );
-                    }
-                    Some(location)
-                });
-
-                if removed.is_none() {
-                    return;
-                }
-
-                if let Some(focus_id) = focus_candidate {
-                    self.focus_block(focus_id);
-                } else if let Some(first_root) = self.document.first_root() {
-                    self.focus_block(first_root.entity_id());
-                }
-
-                if quote_related {
-                    self.normalize_rendered_quote_structure(cx);
-                }
-                self.mark_dirty(cx);
-                self.finalize_pending_undo_capture(cx);
-                cx.notify();
+                self.delete_block_via_request(&block, cx);
             }
             BlockEvent::RequestFocus => {
                 self.clear_table_axis_preview(cx);

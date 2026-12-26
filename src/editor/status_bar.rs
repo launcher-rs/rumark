@@ -72,6 +72,16 @@ impl Editor {
         let editor = cx.entity().downgrade();
 
         let mut left_items = Vec::new();
+        // TUI Vim 模式指示 / `:` 命令行回显放在状态栏最左侧，纯键盘即可感知当前状态。
+        #[cfg(all(feature = "tui", not(target_os = "android")))]
+        if let Some(label) = self
+            .vim
+            .as_ref()
+            .map(|vim| vim.status_label())
+            .filter(|s| !s.is_empty())
+        {
+            left_items.push(StatusBarItem::new(label).id("vim-mode").muted(true));
+        }
         if prefs.show_sidebar_toggle {
             let editor = editor.clone();
             let sidebar_label = i18n.t("workspace_tab_workspace", &[]);
