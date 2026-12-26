@@ -19,8 +19,9 @@ use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nSnapshot};
 
 /// Android 系统剪贴板的 `write_to_clipboard` 只写纯文本，这里直接调应用内
-/// `RgpuiClipboard.setHtml` 写入 `ClipData.newHtmlText`，让公众号/知乎等编辑器
-/// 粘贴时拿到排版好的 HTML。失败时返回 false，由调用方回退到框架剪贴板。
+/// `RgpuiClipboard.setHtml` 写入同时声明 `text/html` 与 `text/plain` 的 ClipData，
+/// 让公众号/知乎/头条等编辑器粘贴时拿到排版好的 HTML，同时兼容先检查纯文本 MIME
+/// 的粘贴入口。失败时返回 false，由调用方回退到框架剪贴板。
 #[cfg(target_os = "android")]
 fn write_android_html_clipboard(html: &str, plain_text: &str) -> bool {
     use jni::{jni_sig, jni_str, objects::JValue};

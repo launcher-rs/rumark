@@ -1857,7 +1857,6 @@ fn build_menus_with_tab_setting(
         }
     }
     menus.extend([
-        copy_rich_top_menu(i18n_manager),
         Menu {
             disabled: false,
             name: i18n_manager.t("menu_view", &[]).into(),
@@ -1873,6 +1872,7 @@ fn build_menus_with_tab_setting(
             name: i18n_manager.t("menu_theme", &[]).into(),
             items: theme_items,
         },
+        copy_rich_top_menu(i18n_manager),
         Menu {
             disabled: false,
             name: i18n_manager.t("menu_help", &[]).into(),
@@ -2693,28 +2693,28 @@ mod tests {
         );
     }
 
-    // macOS 下菜单栏为：[Rumark 应用菜单, 文件, 复制排版, 视图, 语言, 主题, 帮助]
-    // 其他平台为：      [文件, 复制排版, 视图, 语言, 主题, 帮助]
+    // macOS 下菜单栏为：[Rumark 应用菜单, 文件, 视图, 语言, 主题, 复制排版, 帮助]
+    // 其他平台为：      [文件, 视图, 语言, 主题, 复制排版, 帮助]
 
     #[cfg(target_os = "macos")]
-    const COPY_RICH_MENU_INDEX: usize = 2;
-    #[cfg(not(target_os = "macos"))]
-    const COPY_RICH_MENU_INDEX: usize = 1;
-
-    #[cfg(target_os = "macos")]
-    const VIEW_MENU_INDEX: usize = 3;
-    #[cfg(not(target_os = "macos"))]
     const VIEW_MENU_INDEX: usize = 2;
+    #[cfg(not(target_os = "macos"))]
+    const VIEW_MENU_INDEX: usize = 1;
 
     #[cfg(target_os = "macos")]
-    const LANGUAGE_MENU_INDEX: usize = 4;
-    #[cfg(not(target_os = "macos"))]
     const LANGUAGE_MENU_INDEX: usize = 3;
+    #[cfg(not(target_os = "macos"))]
+    const LANGUAGE_MENU_INDEX: usize = 2;
 
     #[cfg(target_os = "macos")]
-    const THEME_MENU_INDEX: usize = 5;
-    #[cfg(not(target_os = "macos"))]
     const THEME_MENU_INDEX: usize = 4;
+    #[cfg(not(target_os = "macos"))]
+    const THEME_MENU_INDEX: usize = 3;
+
+    #[cfg(target_os = "macos")]
+    const COPY_RICH_MENU_INDEX: usize = 5;
+    #[cfg(not(target_os = "macos"))]
+    const COPY_RICH_MENU_INDEX: usize = 4;
 
     #[cfg(target_os = "macos")]
     const HELP_MENU_INDEX: usize = 6;
@@ -2742,10 +2742,10 @@ mod tests {
             vec![
                 "Rumark",
                 "File",
-                "Copy Formatted",
                 "View",
                 "Language",
                 "Theme",
+                "Copy Formatted",
                 "Help"
             ]
         );
@@ -2754,10 +2754,10 @@ mod tests {
             menu_names,
             vec![
                 "File",
-                "Copy Formatted",
                 "View",
                 "Language",
                 "Theme",
+                "Copy Formatted",
                 "Help"
             ]
         );
@@ -2847,12 +2847,12 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["Rumark", "文件", "复制排版", "视图", "语言", "主题", "帮助"]
+            vec!["Rumark", "文件", "视图", "语言", "主题", "复制排版", "帮助"]
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
             menu_names,
-            vec!["文件", "复制排版", "视图", "语言", "主题", "帮助"]
+            vec!["文件", "视图", "语言", "主题", "复制排版", "帮助"]
         );
 
         #[cfg(target_os = "macos")]

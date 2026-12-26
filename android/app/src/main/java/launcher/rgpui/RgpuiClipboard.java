@@ -2,6 +2,7 @@ package launcher.rgpui;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 
@@ -29,8 +30,13 @@ public final class RgpuiClipboard {
     /**
      * Copy rich HTML together with a plain-text fallback to the clipboard.
      *
-     * <p>Pasting into editors such as WeChat Official Account / Zhihu keeps the
-     * formatted HTML; other targets fall back to the plain text.</p>
+     * <p>Unlike {@link ClipData#newHtmlText}, which only declares {@code text/html}
+     * in its {@link ClipDescription}, this explicitly declares both {@code text/html}
+     * and {@code text/plain}. Many Android editors (including WebView-based ones)
+     * first check {@code hasMimeType(MIMETYPE_TEXT_PLAIN)} to decide whether the
+     * paste action is available; declaring both MIME types keeps the HTML branch
+     * intact while remaining compatible with plain-text receivers such as
+     * Toutiao's mobile editor.</p>
      *
      * @param activity The current Activity.
      * @param html     The formatted HTML content.
@@ -39,7 +45,14 @@ public final class RgpuiClipboard {
     public static void setHtml(Activity activity, String html, String plainText) {
         ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            ClipData clip = ClipData.newHtmlText("html", plainText, html);
+            ClipData.Item item = new ClipData.Item(plainText, html);
+            ClipData clip = new ClipData(
+                    "html",
+                    new String[] {
+                            ClipDescription.MIMETYPE_TEXT_HTML,
+                            ClipDescription.MIMETYPE_TEXT_PLAIN
+                    },
+                    item);
             cm.setPrimaryClip(clip);
         }
     }
