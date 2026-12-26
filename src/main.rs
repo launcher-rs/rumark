@@ -485,6 +485,49 @@ fn main() {
         return;
     }
 
+    // 单实例模式（Typora 式）：已有实例在运行时，把本次要打开的文档路径写入激活请求，
+    // 唤醒首个实例后直接退出；避免第二个进程覆盖会话标记并把仍在编辑的草稿误判为异常退出。
+    #[cfg(all(
+        feature = "gui",
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    let single_instance = std::rc::Rc::new(
+        match SingleInstance::acquire(crate::app_identity::RUMARK_APP_ID) {
+            Ok(lock) => lock,
+            Err(_) => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let paths: Vec<String> = input_paths
+                    .iter()
+                    .map(|path| {
+                        let absolute = if path.is_absolute() {
+                            path.clone()
+                        } else {
+                            cwd.join(path)
+                        };
+                        absolute.to_string_lossy().into_owned()
+                    })
+                    .collect();
+                if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
+                    let _ = crate::atomic_file::write_text(
+                        &dirs.activate_request_file(),
+                        &serde_json::to_string(&paths).unwrap_or_default(),
+                    );
+                }
+                let _ = send_activate_to_existing(crate::app_identity::RUMARK_APP_ID);
+                return;
+            }
+        },
+    );
+    // app.run 要求 'static 闭包：传入 Arc 克隆，锁本体留到 main 返回才释放，
+    // 事件循环期间始终持有单实例锁。
+    #[cfg(all(
+        feature = "gui",
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    let single_instance_for_app = std::rc::Rc::clone(&single_instance);
+
     #[cfg(target_os = "macos")]
     let (open_file_tx, mut open_file_rx) = mpsc::unbounded::<PathBuf>();
     #[cfg(target_os = "macos")]
@@ -529,12 +572,42 @@ fn main() {
         if control_channel {
             automation::start_control_channel(cx);
         }
+        // 注册单实例激活回调：再次启动 rumark 时在当前实例中聚焦/打开文档。
+        #[cfg(all(
+            feature = "gui",
+            not(target_os = "android"),
+            not(target_family = "wasm")
+        ))]
+        single_instance_for_app.on_activate(cx, app_menu::handle_activate_request);
+
         // 启动会话标记：若上次未正常退出则保留草稿，供恢复提示使用。
         #[cfg(feature = "gui")]
-        if let Ok(dirs) = config::RumarkConfigDirs::from_system()
-            && let Err(err) = crate::editor::begin_session(&dirs)
+        let mut was_unclean_session = false;
+        #[cfg(feature = "gui")]
+        if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
+            match crate::editor::begin_session(&dirs) {
+                Ok(unclean) => was_unclean_session = unclean,
+                Err(err) => eprintln!("failed to start autosave session: {err:#}"),
+            }
+        }
+        // Windows 下关闭最后一个窗口时 app.run() 之后的代码未必执行，
+        // 因此退出回调与最后一个窗口关闭时都要同步清理会话标记与草稿。
+        #[cfg(feature = "gui")]
         {
-            eprintln!("failed to start autosave session: {err:#}");
+            cx.on_app_quit(|_cx| async {
+                if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
+                    crate::editor::end_session(&dirs);
+                }
+            })
+            .detach();
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty()
+                    && let Ok(dirs) = config::RumarkConfigDirs::from_system()
+                {
+                    crate::editor::end_session(&dirs);
+                }
+            })
+            .detach();
         }
 
         // 检查器（F12 调试面板）仅 GUI 构建启用；纯 TUI 不需要，连 action 一起裁掉。
@@ -573,7 +646,7 @@ fn main() {
                         let _ = cx.update(move |cx| {
                             open_startup_window(cx, startup_open);
                             #[cfg(feature = "gui")]
-                            app_menu::offer_draft_recovery(cx);
+                            app_menu::offer_draft_recovery(cx, was_unclean_session);
                         });
                     }
                 })
@@ -584,7 +657,7 @@ fn main() {
             {
                 open_startup_window(cx, preferences.startup_open);
                 #[cfg(feature = "gui")]
-                app_menu::offer_draft_recovery(cx);
+                app_menu::offer_draft_recovery(cx, was_unclean_session);
             }
 
             return;
@@ -610,7 +683,7 @@ fn main() {
         app_menu::install_menus(cx);
         cx.refresh_windows();
         #[cfg(feature = "gui")]
-        app_menu::offer_draft_recovery(cx);
+        app_menu::offer_draft_recovery(cx, was_unclean_session);
     });
 
     // 正常退出：清除会话标记与草稿，避免下次启动误提示恢复。

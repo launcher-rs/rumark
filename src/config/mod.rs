@@ -112,6 +112,15 @@ impl RumarkConfigDirs {
         self.root.join("session.json")
     }
 
+    /// 返回单实例激活请求文件路径（第二个实例写入待打开路径后唤醒首个实例）。
+    #[cfg_attr(
+        any(target_family = "wasm", not(feature = "gui"), target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn activate_request_file(&self) -> PathBuf {
+        self.root.join("activate-request.json")
+    }
+
     /// 返回保存点版本快照目录（按文档分桶）。
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn snapshots_dir(&self) -> PathBuf {

@@ -479,6 +479,16 @@ impl Editor {
 }
 
 impl Editor {
+    /// 当前文档对应的磁盘路径（单实例激活时用于查找已打开窗口）。
+    #[cfg(all(
+        feature = "gui",
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn document_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+
     const UNDO_LIMIT: usize = 200;
     /// 单条历史栈（撤销/重做各自）最多保留的源码字节总量。
     const HISTORY_BYTES_LIMIT: usize = 64 * 1024 * 1024;

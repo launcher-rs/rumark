@@ -435,14 +435,20 @@ fn show_pending_config_recovery(cx: &mut Context<Editor>, window: &mut Window) {
 
 /// 启动时检测异常退出留下的草稿，弹窗询问是否恢复。
 ///
-/// 由 `main.rs` 在创建首个启动窗口后调用；无论用户选择恢复还是丢弃，
-/// 都清空草稿目录，避免同批草稿反复提示。恢复的草稿标记为未保存，
-/// 提示用户重新保存到目标文件。
+/// 由 `main.rs` 在创建首个启动窗口后调用；`was_unclean` 来自 `begin_session`
+/// 对上次会话标记的判定，只有确实异常退出才提示。正常退出后若仍残留草稿
+/// （例如写盘与清理的竞态），静默清掉，避免莫名弹窗打扰用户。
+/// 无论用户选择恢复还是丢弃，都清空草稿目录，避免同批草稿反复提示。
+/// 恢复的草稿标记为未保存，提示用户重新保存到目标文件。
 #[cfg(feature = "gui")]
-pub(crate) fn offer_draft_recovery(cx: &mut App) {
+pub(crate) fn offer_draft_recovery(cx: &mut App, was_unclean: bool) {
     let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
         return;
     };
+    if !was_unclean {
+        crate::editor::clear_drafts(&dirs);
+        return;
+    }
     let drafts = crate::editor::read_drafts(&dirs);
     if drafts.is_empty() {
         return;
@@ -479,6 +485,57 @@ pub(crate) fn offer_draft_recovery(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// 处理单实例激活请求：已在某窗口打开的文档直接聚焦该窗口（Typora 式行为），
+/// 否则在已有实例中打开，不再启动第二个进程、也不触发草稿恢复判定。
+#[cfg(all(
+    feature = "gui",
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+pub(crate) fn handle_activate_request(cx: &mut App) {
+    let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
+        return;
+    };
+    let request_file = dirs.activate_request_file();
+    let paths: Vec<String> = match std::fs::read_to_string(&request_file) {
+        Ok(text) => {
+            let _ = std::fs::remove_file(&request_file);
+            serde_json::from_str(&text).unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    };
+    if paths.is_empty() {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+        return;
+    }
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        if focus_open_document(cx, &path) {
+            continue;
+        }
+        open_file_preferring_blank_window(cx, path, cx.active_window());
+    }
+}
+
+/// 指定文档已在某个窗口（含标签页）打开时激活该窗口并返回 true。
+#[cfg(all(
+    feature = "gui",
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+fn focus_open_document(cx: &mut App, path: &Path) -> bool {
+    for (window, entity) in all_open_editor_entities(cx) {
+        let matched = entity.read_with(cx, |editor, _| editor.document_path() == Some(path));
+        if matched {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+            return true;
+        }
+    }
+    false
 }
 
 /// 在新窗口中打开指定文件。
