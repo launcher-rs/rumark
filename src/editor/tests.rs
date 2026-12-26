@@ -23,6 +23,9 @@ pub(super) fn init_editor_test_app(cx: &mut TestAppContext) {
         crate::i18n::init_with_language_id(cx, "en-US");
         rgpui::theme::init(cx);
         crate::components::init(cx);
+        // 生产由 config::EditorSettings::init 注册，测试不读磁盘偏好；
+        // 桌面多标签相关路径依赖该 global，默认开启以覆盖标签行为。
+        crate::config::EditorSettings::set_multi_tab_enabled_for_test(cx, true);
         // 取消未保存对话框会经 `cancel_pending_application_quit` 访问该 global；
         // 生产由 app_menu::init 注册，测试只补这一项，避免装上退出应用的订阅。
         crate::app_menu::init_pending_application_quit_for_test(cx);
@@ -741,13 +744,7 @@ async fn view_actions_toggle_focus_and_typewriter_modes(cx: &mut TestAppContext)
     redraw(cx);
     editor.read_with(cx, |editor, _| assert!(editor.focus_mode));
     cx.update(|_, cx| {
-        assert!(
-            *cx.global::<crate::app_menu::ViewMenuState>()
-                == crate::app_menu::ViewMenuState {
-                    focus_mode: true,
-                    ..Default::default()
-                }
-        );
+        assert!(cx.global::<crate::app_menu::ViewMenuState>().focus_mode);
     });
 
     cx.dispatch_action(ToggleFocusMode);

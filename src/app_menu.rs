@@ -2589,6 +2589,8 @@ mod tests {
         OpenRecentFile, SelectLanguage, SelectTheme, ShowAbout, ToggleFocusMode,
         ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace,
     };
+    #[cfg(not(target_os = "android"))]
+    use crate::components::{ToggleMultiTabMode, ToggleSnapshotRecording};
     use crate::i18n::I18nManager;
     use crate::theme::{THEME_ID_DARK, THEME_ID_LIGHT};
     use rgpui::MenuItem;
@@ -2774,13 +2776,15 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(action_name(&menus[0].items[1]), "New Window");
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[4]), "Import HTML as Markdown");
+        assert_eq!(action_name(&menus[1].items[4]), "Open Folder…");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[4]), "Import HTML as Markdown");
+        assert_eq!(action_name(&menus[0].items[4]), "Open Folder…");
         #[cfg(target_os = "macos")]
-        assert_eq!(action_name(&menus[1].items[5]), "Import Word as Markdown");
+        let import_items = &submenu(&menus[1].items[5]).items;
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(action_name(&menus[0].items[5]), "Import Word as Markdown");
+        let import_items = &submenu(&menus[0].items[5]).items;
+        assert_eq!(action_name(&import_items[0]), "Import HTML as Markdown");
+        assert_eq!(action_name(&import_items[1]), "Import Word as Markdown");
 
         // 最近文件子菜单位置因平台而异。
         #[cfg(target_os = "macos")]
@@ -3130,7 +3134,10 @@ mod tests {
             &[],
         );
         let view_items = &menus[VIEW_MENU_INDEX].items;
+        #[cfg(target_os = "android")]
         assert_eq!(view_items.len(), 5);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(view_items.len(), 7);
         match &view_items[0] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ToggleViewMode>());
@@ -3143,14 +3150,34 @@ mod tests {
             }
             _ => panic!("expected toggle workspace item"),
         }
-        assert!(matches!(view_items[2], MenuItem::Separator));
-        match &view_items[3] {
+        // Android 单窗口且没有快照侧栏，不展示多标签与快照开关。
+        #[cfg(not(target_os = "android"))]
+        {
+            match &view_items[2] {
+                MenuItem::Action { action, .. } => {
+                    assert!(action.as_any().is::<ToggleMultiTabMode>());
+                }
+                _ => panic!("expected toggle multi tab item"),
+            }
+            match &view_items[3] {
+                MenuItem::Action { action, .. } => {
+                    assert!(action.as_any().is::<ToggleSnapshotRecording>());
+                }
+                _ => panic!("expected toggle snapshot recording item"),
+            }
+            assert!(matches!(view_items[4], MenuItem::Separator));
+        }
+        #[cfg(target_os = "android")]
+        let focus_index = 2;
+        #[cfg(not(target_os = "android"))]
+        let focus_index = 5;
+        match &view_items[focus_index] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ToggleFocusMode>());
             }
             _ => panic!("expected toggle focus mode item"),
         }
-        match &view_items[4] {
+        match &view_items[focus_index + 1] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ToggleTypewriterMode>());
             }

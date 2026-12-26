@@ -457,7 +457,9 @@ impl Block {
     pub(crate) fn sync_edit_mode_from_kind(&mut self) {
         // 源码文档模式是整篇视图级状态：文档就是一个纯文本块，块类型同步不得
         // 把它切回富文本，否则一编辑就变成渲染态、行号也消失。
-        if self.edit_mode == EditMode::SourceRaw {
+        // 行号开关才是源码文档模式的信号；普通 HTML 块按类型推导也为 SourceRaw，
+        // 若一并豁免，块类型改回 Paragraph 后会残留纯源码态、图片不再渲染。
+        if self.show_source_line_numbers {
             return;
         }
         if self.table_cell_position.is_some() {

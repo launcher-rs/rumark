@@ -1236,6 +1236,9 @@ mod tests {
                 editor.open_version_history(cx);
             })
             .expect("open version history with snapshots");
+        // 窗口创建前会先让出 UI 一帧（16ms 定时器），测试需推进虚拟时钟。
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(32));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 2);
         for window in cx.update(|cx| cx.windows()) {
