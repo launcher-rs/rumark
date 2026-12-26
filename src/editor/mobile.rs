@@ -548,6 +548,24 @@ impl Editor {
         }
     }
 
+    /// 顶栏「复制排版」直达入口：跳过根层分类，直接展开该一级菜单下的平台选项。
+    fn open_mobile_copy_rich_menu(&mut self, cx: &mut Context<Self>) {
+        let label = cx
+            .global::<crate::i18n::I18nManager>()
+            .snapshot()
+            .t("menu_copy_rich", &[]);
+        let Some(index) = mobile_menus(cx)
+            .iter()
+            .position(|menu| menu.name.as_ref() == label.as_str())
+        else {
+            return;
+        };
+        self.mobile_menu_path = vec![index];
+        self.mobile_sheet = Some(MobileSheetKind::Menu);
+        self.mobile_quick_bar = None;
+        cx.notify();
+    }
+
     /// 顶栏文档标题：文件名（无路径时显示「未命名」），未保存时带脏标记。
     ///
     /// AppBar 的标题区不裁剪文本，按视口宽度预留按钮空间后截断到可显示字数，
@@ -566,11 +584,11 @@ impl Editor {
         } else {
             base
         };
-        // 顶栏左右内边距 12×2 + 阅读模式/撤销/重做/保存四个 44pt 图标按钮 + 四个 12px 间距。
-        const RESERVED_WIDTH: f32 = 12.0 * 2.0 + 44.0 * 4.0 + 12.0 * 4.0;
+        // 顶栏左右内边距 12×2 + 阅读模式/撤销/重做/保存/复制排版五个 44pt 图标按钮 + 五个 12px 间距。
+        const RESERVED_WIDTH: f32 = 12.0 * 2.0 + 44.0 * 5.0 + 12.0 * 5.0;
         const TITLE_FONT_SIZE: f32 = 16.0;
         let max_chars =
-            (((viewport_width - RESERVED_WIDTH) / TITLE_FONT_SIZE).floor() as usize).clamp(6, 24);
+            (((viewport_width - RESERVED_WIDTH) / TITLE_FONT_SIZE).floor() as usize).clamp(3, 24);
         if title.chars().count() > max_chars {
             let mut truncated: String = title.chars().take(max_chars.saturating_sub(1)).collect();
             truncated.push('…');
@@ -580,7 +598,7 @@ impl Editor {
         }
     }
 
-    /// 渲染 Android 顶栏：文档标题 + 编辑/阅读切换/撤销/重做/保存图标按钮（菜单入口在底部工具条）。
+    /// 渲染 Android 顶栏：文档标题 + 编辑/阅读切换/撤销/重做/保存/复制排版图标按钮（菜单入口在底部工具条）。
     pub(super) fn render_mobile_top_bar(
         &self,
         theme: &Theme,
@@ -639,6 +657,18 @@ impl Editor {
                     .ghost()
                     .keep_soft_keyboard()
                     .on_click(mobile_action_click(editor.clone(), op_save)),
+            )
+            .action(
+                Button::new("mobile-copy-rich-button")
+                    .icon(IconName::Copy)
+                    .aria_label(i18n.t("menu_copy_rich", &[]))
+                    .tooltip(i18n.t("menu_copy_rich", &[]))
+                    .ghost()
+                    .keep_soft_keyboard()
+                    .on_click(mobile_action_click(
+                        editor.clone(),
+                        |editor, _window, cx| editor.open_mobile_copy_rich_menu(cx),
+                    )),
             )
             .into_any_element()
     }

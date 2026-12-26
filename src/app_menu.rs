@@ -1480,6 +1480,33 @@ fn build_menus_with_view_state(
     )
 }
 
+/// 一级「复制排版」菜单：把整篇文档排版为各平台富文本写入剪贴板。
+/// 挂在标题栏顶层，省去「文件 → 导出 → 复制排版」的多级下钻。
+fn copy_rich_top_menu(i18n_manager: &I18nManager) -> Menu {
+    Menu {
+        disabled: false,
+        name: i18n_manager.t("menu_copy_rich", &[]).into(),
+        items: vec![
+            MenuItem::action(
+                i18n_manager.t("menu_export_copy_rich_generic", &[]),
+                CopyRichGeneric,
+            ),
+            MenuItem::action(
+                i18n_manager.t("menu_export_copy_rich_wechat", &[]),
+                CopyRichWechat,
+            ),
+            MenuItem::action(
+                i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
+                CopyRichZhihu,
+            ),
+            MenuItem::action(
+                i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
+                CopyRichToutiao,
+            ),
+        ],
+    }
+}
+
 fn build_menus_with_tab_setting(
     active_theme_id: &str,
     theme_entries: &[crate::theme::ThemeCatalogEntry],
@@ -1668,28 +1695,6 @@ fn build_menus_with_tab_setting(
                                 i18n_manager.t("menu_export_copy_markdown", &[]),
                                 CopyMarkdown,
                             ),
-                            MenuItem::submenu(Menu {
-                                disabled: false,
-                                name: i18n_manager.t("menu_export_copy_rich", &[]).into(),
-                                items: vec![
-                                    MenuItem::action(
-                                        i18n_manager.t("menu_export_copy_rich_generic", &[]),
-                                        CopyRichGeneric,
-                                    ),
-                                    MenuItem::action(
-                                        i18n_manager.t("menu_export_copy_rich_wechat", &[]),
-                                        CopyRichWechat,
-                                    ),
-                                    MenuItem::action(
-                                        i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
-                                        CopyRichZhihu,
-                                    ),
-                                    MenuItem::action(
-                                        i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
-                                        CopyRichToutiao,
-                                    ),
-                                ],
-                            }),
                         ],
                     }),
                     #[cfg(not(target_os = "android"))]
@@ -1757,30 +1762,6 @@ fn build_menus_with_tab_setting(
                 MenuItem::separator(),
                 MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                 MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
-                // 移动端仍需要「复制排版」：把当前文档排版成各平台富文本写入系统剪贴板。
-                #[cfg(target_os = "android")]
-                MenuItem::submenu(Menu {
-                    disabled: false,
-                    name: i18n_manager.t("mobile_copy_rich", &[]).into(),
-                    items: vec![
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_copy_rich_generic", &[]),
-                            CopyRichGeneric,
-                        ),
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_copy_rich_wechat", &[]),
-                            CopyRichWechat,
-                        ),
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
-                            CopyRichZhihu,
-                        ),
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
-                            CopyRichToutiao,
-                        ),
-                    ],
-                }),
                 #[cfg(not(target_os = "android"))]
                 MenuItem::submenu(Menu {
                     disabled: false,
@@ -1802,28 +1783,6 @@ fn build_menus_with_tab_setting(
                             i18n_manager.t("menu_export_copy_markdown", &[]),
                             CopyMarkdown,
                         ),
-                        MenuItem::submenu(Menu {
-                            disabled: false,
-                            name: i18n_manager.t("menu_export_copy_rich", &[]).into(),
-                            items: vec![
-                                MenuItem::action(
-                                    i18n_manager.t("menu_export_copy_rich_generic", &[]),
-                                    CopyRichGeneric,
-                                ),
-                                MenuItem::action(
-                                    i18n_manager.t("menu_export_copy_rich_wechat", &[]),
-                                    CopyRichWechat,
-                                ),
-                                MenuItem::action(
-                                    i18n_manager.t("menu_export_copy_rich_zhihu", &[]),
-                                    CopyRichZhihu,
-                                ),
-                                MenuItem::action(
-                                    i18n_manager.t("menu_export_copy_rich_toutiao", &[]),
-                                    CopyRichToutiao,
-                                ),
-                            ],
-                        }),
                     ],
                 }),
                 #[cfg(not(target_os = "android"))]
@@ -1898,6 +1857,7 @@ fn build_menus_with_tab_setting(
         }
     }
     menus.extend([
+        copy_rich_top_menu(i18n_manager),
         Menu {
             disabled: false,
             name: i18n_manager.t("menu_view", &[]).into(),
@@ -2733,28 +2693,33 @@ mod tests {
         );
     }
 
-    // macOS 下菜单栏为：[Rumark 应用菜单, 文件, 语言, 主题, 帮助]
-    // 其他平台为：      [文件, 语言, 主题, 帮助]
+    // macOS 下菜单栏为：[Rumark 应用菜单, 文件, 复制排版, 视图, 语言, 主题, 帮助]
+    // 其他平台为：      [文件, 复制排版, 视图, 语言, 主题, 帮助]
 
     #[cfg(target_os = "macos")]
+    const COPY_RICH_MENU_INDEX: usize = 2;
+    #[cfg(not(target_os = "macos"))]
+    const COPY_RICH_MENU_INDEX: usize = 1;
+
+    #[cfg(target_os = "macos")]
+    const VIEW_MENU_INDEX: usize = 3;
+    #[cfg(not(target_os = "macos"))]
     const VIEW_MENU_INDEX: usize = 2;
-    #[cfg(not(target_os = "macos"))]
-    const VIEW_MENU_INDEX: usize = 1;
 
     #[cfg(target_os = "macos")]
+    const LANGUAGE_MENU_INDEX: usize = 4;
+    #[cfg(not(target_os = "macos"))]
     const LANGUAGE_MENU_INDEX: usize = 3;
-    #[cfg(not(target_os = "macos"))]
-    const LANGUAGE_MENU_INDEX: usize = 2;
 
     #[cfg(target_os = "macos")]
+    const THEME_MENU_INDEX: usize = 5;
+    #[cfg(not(target_os = "macos"))]
     const THEME_MENU_INDEX: usize = 4;
-    #[cfg(not(target_os = "macos"))]
-    const THEME_MENU_INDEX: usize = 3;
 
     #[cfg(target_os = "macos")]
-    const HELP_MENU_INDEX: usize = 5;
+    const HELP_MENU_INDEX: usize = 6;
     #[cfg(not(target_os = "macos"))]
-    const HELP_MENU_INDEX: usize = 4;
+    const HELP_MENU_INDEX: usize = 5;
 
     #[test]
     fn build_menus_uses_english_fallback_by_default() {
@@ -2774,12 +2739,27 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["Rumark", "File", "View", "Language", "Theme", "Help"]
+            vec![
+                "Rumark",
+                "File",
+                "Copy Formatted",
+                "View",
+                "Language",
+                "Theme",
+                "Help"
+            ]
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
             menu_names,
-            vec!["File", "View", "Language", "Theme", "Help"]
+            vec![
+                "File",
+                "Copy Formatted",
+                "View",
+                "Language",
+                "Theme",
+                "Help"
+            ]
         );
 
         // 桌面端新建标签居文件菜单首项（Android 为新建文档），新建窗口紧随其后。
@@ -2867,10 +2847,13 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(
             menu_names,
-            vec!["Rumark", "文件", "视图", "语言", "主题", "帮助"]
+            vec!["Rumark", "文件", "复制排版", "视图", "语言", "主题", "帮助"]
         );
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(menu_names, vec!["文件", "视图", "语言", "主题", "帮助"]);
+        assert_eq!(
+            menu_names,
+            vec!["文件", "复制排版", "视图", "语言", "主题", "帮助"]
+        );
 
         #[cfg(target_os = "macos")]
         assert_eq!(action_name(&menus[1].items[0]), "新建标签页");
@@ -2897,6 +2880,49 @@ mod tests {
             "✓ 简体中文"
         );
         assert_eq!(action_name(&menus[LANGUAGE_MENU_INDEX].items[1]), "English");
+    }
+
+    #[test]
+    fn copy_rich_is_top_level_menu() {
+        let i18n_manager = I18nManager::new_with_language_id("zh-CN");
+        let menus = build_menus(
+            THEME_ID_DARK,
+            &crate::theme::bundled_theme_catalog(),
+            &i18n_manager,
+            &[],
+        );
+        let copy_menu = &menus[COPY_RICH_MENU_INDEX];
+        assert_eq!(copy_menu.name.as_ref(), "复制排版");
+        let platforms = copy_menu.items.iter().map(action_name).collect::<Vec<_>>();
+        assert_eq!(
+            platforms,
+            vec![
+                "通用（掘金 / CSDN / 博客）",
+                "微信公众号",
+                "知乎",
+                "今日头条",
+            ]
+        );
+        // 旧的「文件 → 导出 → 复制排版」多级入口不再重复出现。
+        #[cfg(not(target_os = "android"))]
+        {
+            #[cfg(target_os = "macos")]
+            let file_menu = &menus[1];
+            #[cfg(not(target_os = "macos"))]
+            let file_menu = &menus[0];
+            let export_index = file_menu
+                .items
+                .iter()
+                .position(|item| matches!(item, MenuItem::Submenu(m) if m.name.as_ref() == "导出"))
+                .expect("桌面文件菜单应含导出子菜单");
+            let export_menu = submenu(&file_menu.items[export_index]);
+            assert!(
+                !export_menu.items.iter().any(
+                    |item| matches!(item, MenuItem::Submenu(m) if m.name.as_ref() == "复制排版")
+                ),
+                "复制排版不应再藏在导出子菜单中"
+            );
+        }
     }
 
     #[test]
