@@ -2074,14 +2074,10 @@ impl Render for Editor {
                 .children(menu_buttons);
             // 单行组件标题栏：开头应用名 + 左侧菜单按钮，右侧窗口控制按钮由组件自动追加。
             // 文档标题不在此显示（任务栏标题仍经 `set_window_title` 同步）。
-            // 有菜单时清零组件左内边距，改由内层菜单栏按框架左内边距对齐，
-            // 与无菜单分支的组件内边距同源（框架改动自动跟随）。
-            let titlebar = TitleBar::new();
-            let titlebar = if menus.is_none() {
-                titlebar
-            } else {
-                titlebar.pl(px(0.0))
-            };
+            // 组件的默认左内边距统一由内层 `titlebar_content` 的 `TITLE_BAR_LEFT_PADDING`
+            // 承担（macOS 为红绿灯预留 80px，其他平台 12px），因此必须无条件清零；
+            // 否则 macOS 没有窗内菜单时会叠加成 160px，把品牌图标推离交通灯。
+            let titlebar = TitleBar::new().pl(px(0.0));
             base.child(titlebar.child(titlebar_content))
         } else {
             // 专注模式下不绘制标题栏；用右上角「退出专注模式」按钮、Ctrl+Shift+F 或 Esc 退出。
