@@ -6,7 +6,7 @@
 //! 就提示用户恢复残留草稿。草稿只落私有目录，绝不覆盖用户原文件。
 
 // 会话标记与草稿枚举/清理只在 GUI 启动恢复流程调用；最小构建与 TUI 仅用写盘/删除。
-#![cfg_attr(not(feature = "gui"), allow(dead_code))]
+#![cfg_attr(any(not(feature = "gui"), target_os = "android"), allow(dead_code))]
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +43,18 @@ struct SessionMarker {
     started_at: u64,
 }
 
+/// 启动会话判定的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionStart {
+    /// 干净启动：上次正常退出，可静默清理残留草稿。
+    Clean,
+    /// 异常退出：标记对应的进程已不存在，且有草稿待提示恢复。
+    Unclean,
+    /// 已有实例仍在运行：单实例锁被绕过（权限级别/会话隔离等），
+    /// 既不能提示恢复，也不能清掉另一个实例正在编辑的草稿。
+    Concurrent,
+}
+
 /// 当前 Unix 秒时间戳；时钟异常早于纪元时取 0。
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -56,9 +68,61 @@ fn drafts_dir(dirs: &RumarkConfigDirs) -> PathBuf {
     dirs.drafts_dir()
 }
 
-/// 会话标记是否仍存在（用于判断草稿任务是否应写盘）。
+/// 当前进程是否持有活动会话标记（用于判断草稿任务是否应写盘）。
 fn session_active(dirs: &RumarkConfigDirs) -> bool {
-    session_file(dirs).exists()
+    read_session_marker(dirs).is_some_and(|marker| marker.pid == std::process::id())
+}
+
+/// 读取会话标记；格式损坏时视为不存在。
+fn read_session_marker(dirs: &RumarkConfigDirs) -> Option<SessionMarker> {
+    std::fs::read_to_string(session_file(dirs))
+        .ok()
+        .and_then(|text| serde_json::from_str::<SessionMarker>(&text).ok())
+}
+
+/// 判断标记里的进程是否仍在运行。
+///
+/// 单实例锁可能因权限级别、Windows 会话隔离等原因被绕过；此时不能仅凭
+/// `session.json` 存在就判断「上次异常退出」，必须核实 PID 确实已退出。
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE, WAIT_TIMEOUT,
+        };
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        };
+
+        // SAFETY: 仅以查询权限打开由 pid 指定的进程句柄，成功后立即关闭。
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            // 受保护进程（如 System 或更高完整性级别的另一实例）会返回拒绝访问，
+            // 说明进程确实存在；只有其它错误才视为已退出。
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        };
+        unsafe {
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok()
+                && code == STILL_ACTIVE.0 as u32
+                && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            let _ = CloseHandle(handle);
+            ok
+        }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(pid, 0) 只做存在性探测，不发送任何信号。
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
 }
 
 /// 会话标记文件路径。
@@ -144,23 +208,32 @@ pub(crate) fn clear_drafts(dirs: &RumarkConfigDirs) {
     }
 }
 
-/// 标记本次会话开始，返回上次是否没有正常退出。
+/// 标记本次会话开始，返回上次会话的状态。
 ///
-/// 上次正常退出会删除会话标记；因此启动时若标记仍在，说明上次崩溃或被强杀。
-/// 无论上次状态如何，这里都会写入本次会话的标记。
-pub(crate) fn begin_session(dirs: &RumarkConfigDirs) -> anyhow::Result<bool> {
-    let path = session_file(dirs);
-    let was_unclean = path.exists();
+/// 上次正常退出会删除会话标记；若标记仍在但对应 PID 已退出，说明上次崩溃或被强杀。
+/// 若标记对应 PID 仍活着，说明另一个实例仍在运行，此时不覆盖标记、也不碰草稿，
+/// 避免把并行实例误判成异常退出。
+pub(crate) fn begin_session(dirs: &RumarkConfigDirs) -> anyhow::Result<SessionStart> {
+    let start = match read_session_marker(dirs) {
+        Some(marker) if pid_is_alive(marker.pid) => return Ok(SessionStart::Concurrent),
+        Some(_) => SessionStart::Unclean,
+        None => SessionStart::Clean,
+    };
     let marker = SessionMarker {
         pid: std::process::id(),
         started_at: unix_now(),
     };
-    atomic_file::write_text(&path, &serde_json::to_string(&marker)?)?;
-    Ok(was_unclean)
+    atomic_file::write_text(&session_file(dirs), &serde_json::to_string(&marker)?)?;
+    Ok(start)
 }
 
-/// 正常退出：清除会话标记与全部草稿。
+/// 正常退出：只清除属于本进程的会话标记与草稿。
+///
+/// 若标记已被另一个实例接管，则不删除标记、也不清草稿，避免多实例互相干扰。
 pub(crate) fn end_session(dirs: &RumarkConfigDirs) {
+    if !session_active(dirs) {
+        return;
+    }
     let _ = std::fs::remove_file(session_file(dirs));
     clear_drafts(dirs);
 }
@@ -251,6 +324,18 @@ mod tests {
         }
     }
 
+    fn write_marker(dirs: &RumarkConfigDirs, pid: u32) {
+        atomic_file::write_text(
+            &session_file(dirs),
+            &serde_json::to_string(&SessionMarker {
+                pid,
+                started_at: unix_now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn draft_file_name_sanitizes_and_rejects_empty() {
         assert_eq!(
@@ -322,18 +407,28 @@ mod tests {
     fn session_marker_detects_unclean_exit_and_cleanup_clears_drafts() {
         let dirs = temp_dirs("session");
         // 首次启动：无残留标记。
-        assert!(!begin_session(&dirs).expect("first begin"));
+        assert_eq!(
+            begin_session(&dirs).expect("first begin"),
+            SessionStart::Clean
+        );
         write_draft(&dirs, "a", None, "草稿 A".into()).expect("draft a");
 
         // 正常退出：清标记与草稿，下次启动不提示恢复。
         end_session(&dirs);
         assert!(!session_file(&dirs).exists());
         assert!(read_drafts(&dirs).is_empty());
-        assert!(!begin_session(&dirs).expect("clean begin"));
+        assert_eq!(
+            begin_session(&dirs).expect("clean begin"),
+            SessionStart::Clean
+        );
 
-        // 异常退出（模拟进程崩溃：不调用 end_session）。
+        // 异常退出（模拟进程崩溃：标记残留且 PID 已失效）。
         write_draft(&dirs, "b", None, "草稿 B".into()).expect("draft b");
-        assert!(begin_session(&dirs).expect("unclean begin"));
+        write_marker(&dirs, 0);
+        assert_eq!(
+            begin_session(&dirs).expect("unclean begin"),
+            SessionStart::Unclean
+        );
         assert_eq!(
             read_draft_map(&dirs).get("b").map(String::as_str),
             Some("草稿 B")
@@ -341,6 +436,40 @@ mod tests {
 
         clear_drafts(&dirs);
         assert!(read_drafts(&dirs).is_empty());
+        cleanup(&dirs);
+    }
+
+    #[test]
+    fn concurrent_instance_does_not_steal_session_or_drafts() {
+        // Windows 上 PID 4 是 System 进程，Unix 上 PID 1 是 init，均恒定存活。
+        #[cfg(windows)]
+        let other_live_pid = 4;
+        #[cfg(unix)]
+        let other_live_pid = 1;
+
+        let dirs = temp_dirs("concurrent");
+        write_marker(&dirs, other_live_pid);
+        write_draft(&dirs, "live", None, "另一个实例的草稿".into()).expect("draft");
+
+        // 另一个进程仍持有标记时，既不覆盖标记，也不把草稿判成异常退出。
+        assert_eq!(
+            begin_session(&dirs).expect("concurrent begin"),
+            SessionStart::Concurrent
+        );
+        assert_eq!(
+            read_session_marker(&dirs).map(|m| m.pid),
+            Some(other_live_pid)
+        );
+        assert_eq!(
+            read_draft_map(&dirs).get("live").map(String::as_str),
+            Some("另一个实例的草稿")
+        );
+        assert!(!session_active(&dirs));
+
+        // 非本进程持有的标记，end_session 不得删除标记或清草稿。
+        end_session(&dirs);
+        assert!(session_file(&dirs).exists());
+        assert_eq!(read_drafts(&dirs).len(), 1);
         cleanup(&dirs);
     }
 

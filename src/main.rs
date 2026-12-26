@@ -401,6 +401,7 @@ fn run_cli_export(request: &ExportRequest) -> i32 {
 
 /// 选择应用后端：编译期由 `tui` feature 决定，启用时整份二进制是终端版，
 /// 否则是桌面 GUI 版。两种后端都没选时只编译校验用入口，不构建平台。
+/// Android 实际入口在 `lib.rs::android_main`，那里单独注入系统字体资产源。
 #[cfg(all(not(target_family = "wasm"), any(feature = "gui", feature = "tui")))]
 fn app_backend() -> Application {
     #[cfg(feature = "tui")]
@@ -510,7 +511,7 @@ fn main() {
                     .collect();
                 if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
                     let _ = crate::atomic_file::write_text(
-                        &dirs.activate_request_file(),
+                        &dirs.activate_request_file(std::process::id()),
                         &serde_json::to_string(&paths).unwrap_or_default(),
                     );
                 }
@@ -580,13 +581,13 @@ fn main() {
         ))]
         single_instance_for_app.on_activate(cx, app_menu::handle_activate_request);
 
-        // 启动会话标记：若上次未正常退出则保留草稿，供恢复提示使用。
+        // 启动会话标记：仅标记对应 PID 已退出时才判定异常退出并提示草稿恢复。
         #[cfg(feature = "gui")]
-        let mut was_unclean_session = false;
+        let mut session_start = crate::editor::SessionStart::Clean;
         #[cfg(feature = "gui")]
         if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
             match crate::editor::begin_session(&dirs) {
-                Ok(unclean) => was_unclean_session = unclean,
+                Ok(start) => session_start = start,
                 Err(err) => eprintln!("failed to start autosave session: {err:#}"),
             }
         }
@@ -646,7 +647,7 @@ fn main() {
                         let _ = cx.update(move |cx| {
                             open_startup_window(cx, startup_open);
                             #[cfg(feature = "gui")]
-                            app_menu::offer_draft_recovery(cx, was_unclean_session);
+                            app_menu::offer_draft_recovery(cx, session_start);
                         });
                     }
                 })
@@ -657,7 +658,7 @@ fn main() {
             {
                 open_startup_window(cx, preferences.startup_open);
                 #[cfg(feature = "gui")]
-                app_menu::offer_draft_recovery(cx, was_unclean_session);
+                app_menu::offer_draft_recovery(cx, session_start);
             }
 
             return;
@@ -683,7 +684,7 @@ fn main() {
         app_menu::install_menus(cx);
         cx.refresh_windows();
         #[cfg(feature = "gui")]
-        app_menu::offer_draft_recovery(cx, was_unclean_session);
+        app_menu::offer_draft_recovery(cx, session_start);
     });
 
     // 正常退出：清除会话标记与草稿，避免下次启动误提示恢复。

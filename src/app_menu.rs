@@ -25,6 +25,8 @@ use crate::config::{
 };
 #[cfg(not(target_os = "android"))]
 use crate::editor::EditorTabs;
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+use crate::editor::SessionStart;
 use crate::editor::{Editor, read_error_detail, read_markdown_file};
 use crate::i18n::I18nManager;
 #[cfg(any(target_os = "macos", test))]
@@ -435,19 +437,23 @@ fn show_pending_config_recovery(cx: &mut Context<Editor>, window: &mut Window) {
 
 /// 启动时检测异常退出留下的草稿，弹窗询问是否恢复。
 ///
-/// 由 `main.rs` 在创建首个启动窗口后调用；`was_unclean` 来自 `begin_session`
-/// 对上次会话标记的判定，只有确实异常退出才提示。正常退出后若仍残留草稿
-/// （例如写盘与清理的竞态），静默清掉，避免莫名弹窗打扰用户。
+/// 由 `main.rs` 在创建首个启动窗口后调用；`session_start` 来自 `begin_session`
+/// 对上次会话标记及 PID 存活状态的判定：只有标记对应进程已退出才提示恢复；
+/// 干净启动时静默清掉竞态残留草稿；若检测到另一个实例仍在运行，则完全不碰草稿。
 /// 无论用户选择恢复还是丢弃，都清空草稿目录，避免同批草稿反复提示。
 /// 恢复的草稿标记为未保存，提示用户重新保存到目标文件。
-#[cfg(feature = "gui")]
-pub(crate) fn offer_draft_recovery(cx: &mut App, was_unclean: bool) {
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+pub(crate) fn offer_draft_recovery(cx: &mut App, session_start: SessionStart) {
     let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
         return;
     };
-    if !was_unclean {
-        crate::editor::clear_drafts(&dirs);
-        return;
+    match session_start {
+        SessionStart::Clean => {
+            crate::editor::clear_drafts(&dirs);
+            return;
+        }
+        SessionStart::Concurrent => return,
+        SessionStart::Unclean => {}
     }
     let drafts = crate::editor::read_drafts(&dirs);
     if drafts.is_empty() {
@@ -498,14 +504,36 @@ pub(crate) fn handle_activate_request(cx: &mut App) {
     let Ok(dirs) = crate::config::RumarkConfigDirs::from_system() else {
         return;
     };
-    let request_file = dirs.activate_request_file();
-    let paths: Vec<String> = match std::fs::read_to_string(&request_file) {
-        Ok(text) => {
+    let mut request_files: Vec<PathBuf> = std::fs::read_dir(dirs.root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("activate-request-"))
+        })
+        .collect();
+    // 按文件名排序，保证快速连续启动时按发出顺序处理。
+    request_files.sort();
+    let mut had_request = false;
+    let mut paths: Vec<String> = Vec::new();
+    for request_file in request_files {
+        if let Ok(text) = std::fs::read_to_string(&request_file) {
+            had_request = true;
             let _ = std::fs::remove_file(&request_file);
-            serde_json::from_str(&text).unwrap_or_default()
+            paths.extend(serde_json::from_str::<Vec<String>>(&text).unwrap_or_default());
         }
-        Err(_) => Vec::new(),
-    };
+    }
+    if !had_request {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+        return;
+    }
     if paths.is_empty() {
         if let Some(window) = cx.active_window() {
             let _ = window.update(cx, |_, window, _| window.activate_window());

@@ -29,7 +29,7 @@ use crate::components::{
 mod attachments;
 mod autosave;
 #[cfg(all(feature = "gui", not(target_os = "android")))]
-pub(crate) use autosave::{begin_session, end_session};
+pub(crate) use autosave::{SessionStart, begin_session, end_session};
 #[cfg(feature = "gui")]
 pub(crate) use autosave::{clear_drafts, read_drafts};
 mod close;

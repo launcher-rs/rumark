@@ -6480,6 +6480,7 @@ dependencies = [
  "image",
  "jni",
  "js-sys",
+ "libc",
  "log",
  "mermaid-renderer",
  "printpdf",
@@ -6526,6 +6527,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "windows 0.62.2",
  "winreg",
  "zip 2.6.1",
 ]

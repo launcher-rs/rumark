@@ -112,13 +112,22 @@ impl RumarkConfigDirs {
         self.root.join("session.json")
     }
 
-    /// 返回单实例激活请求文件路径（第二个实例写入待打开路径后唤醒首个实例）。
+    /// 返回单实例激活请求文件路径（按进程 pid 命名，避免快速连续启动互相覆盖）。
     #[cfg_attr(
         any(target_family = "wasm", not(feature = "gui"), target_os = "android"),
         allow(dead_code)
     )]
-    pub(crate) fn activate_request_file(&self) -> PathBuf {
-        self.root.join("activate-request.json")
+    pub(crate) fn activate_request_file(&self, pid: u32) -> PathBuf {
+        self.root.join(format!("activate-request-{pid}.json"))
+    }
+
+    /// 返回配置根目录（用于枚举待处理的激活请求）。
+    #[cfg_attr(
+        any(target_family = "wasm", not(feature = "gui"), target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     /// 返回保存点版本快照目录（按文档分桶）。
