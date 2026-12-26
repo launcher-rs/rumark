@@ -1472,8 +1472,16 @@ async fn toc_entry_request_focuses_matching_heading(cx: &mut TestAppContext) {
 #[rgpui::test]
 async fn follow_wiki_link_opens_matching_document_in_same_directory(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
-    let current = temp_markdown_path("wiki-link-current");
-    let notes = temp_markdown_path("wiki-link-notes");
+    // 用独立目录做 wiki 根：直接放系统 TEMP 会被其它测试遗留的 .md 撑爆
+    // WikiLinkCache 的 MAX_SCAN_ENTRIES（2000），导致目标文档扫不到。
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rumark-wiki-link-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create wiki link test dir");
+    let current = dir.join("current.md");
+    let notes = dir.join("notes.md");
     let target = notes
         .file_stem()
         .expect("temp file has a stem")
@@ -1505,8 +1513,7 @@ async fn follow_wiki_link_opens_matching_document_in_same_directory(cx: &mut Tes
 
     let _ = crate::config::remove_recent_file(&current);
     let _ = crate::config::remove_recent_file(&notes);
-    let _ = fs::remove_file(&current);
-    let _ = fs::remove_file(&notes);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[rgpui::test]
@@ -5973,6 +5980,7 @@ fn update_dialog_overlay_renders_when_version_available() {
             notes: "line 1\nline 2".into(),
             asset: None,
             staged_version: None,
+            config: crate::update::updater_config(Vec::new(), false),
         });
         let overlay = editor.render_update_dialog_overlay(&i18n, cx);
         assert!(overlay.is_some(), "有新版时应渲染更新对话框覆盖层");

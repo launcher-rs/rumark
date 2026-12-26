@@ -24,10 +24,21 @@ const MERMAID_SCALE_PER_EXTRA_LINE: f32 = 0.035;
 #[cfg(feature = "mermaid-render")]
 const MERMAID_MAX_SCALE: f32 = 1.75;
 #[cfg(feature = "mermaid-render")]
+const MERMAID_RENDERER_CACHE_VERSION: u32 = 15;
+#[cfg(feature = "mermaid-render")]
+#[cfg(target_os = "android")]
+const MERMAID_FONT_FAMILY: &str =
+    "Noto Sans CJK SC, Noto Sans SC, Droid Sans Fallback, Roboto, sans-serif";
+#[cfg(feature = "mermaid-render")]
+#[cfg(not(target_os = "android"))]
 const MERMAID_FONT_FAMILY: &str =
     "Microsoft YaHei, PingFang SC, Noto Sans CJK SC, WenQuanYi Micro Hei, sans-serif";
+/// 窄屏（移动端）阈值：视口不超过该宽度时把超宽图表缩放到可用宽度内。
 #[cfg(feature = "mermaid-render")]
-const MERMAID_RENDERER_CACHE_VERSION: u32 = 15;
+const MERMAID_MOBILE_VIEWPORT_MAX: f32 = 900.0;
+/// 缩放下限：再小就没法读字了，剩余宽度交由横向滚动容器兜底。
+#[cfg(feature = "mermaid-render")]
+const MERMAID_MIN_FIT_SCALE: f32 = 0.4;
 
 /// Mermaid 围栏代码块的起始围栏元数据。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,8 +315,13 @@ pub(crate) fn mermaid_display_scale(
     viewport_width: f32,
 ) -> f32 {
     let line_count = semantic_mermaid_line_count(source);
+    // 简单图表在桌面上保持 1:1；窄屏 / Android 下仍需按可用宽度等比缩小。
     if line_count <= MERMAID_SIMPLE_LINE_LIMIT {
-        return 1.0;
+        return if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX || cfg!(target_os = "android") {
+            (available_width / intrinsic_width.max(1.0)).clamp(MERMAID_MIN_FIT_SCALE, 1.0)
+        } else {
+            1.0
+        };
     }
 
     let intrinsic_width = intrinsic_width.max(1.0);
@@ -330,9 +346,18 @@ pub(crate) fn mermaid_display_scale(
     let upper_scale = MERMAID_MAX_SCALE
         .min(viewport_limit_scale)
         .min(height_sanity_scale);
-    complexity_scale
+    let base_scale = complexity_scale
         .max(column_fit_scale)
-        .clamp(1.0, upper_scale)
+        .clamp(1.0, upper_scale);
+    // 桌面宽屏保持原行为；窄屏 / Android 下若图表超出可用宽度则等比缩小，
+    // 避免一打开就要左右拖动才能看全图。
+    if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX || cfg!(target_os = "android") {
+        let fit = (available_width / (intrinsic_width * base_scale).max(1.0))
+            .clamp(MERMAID_MIN_FIT_SCALE, 1.0);
+        base_scale * fit
+    } else {
+        base_scale
+    }
 }
 
 /// 去掉围栏行首缩进。
@@ -737,6 +762,25 @@ mod tests {
         let scale = mermaid_display_scale(&complex, 1400.0, 400.0, 720.0, 960.0);
 
         assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn display_scale_fits_wide_diagrams_on_narrow_viewports() {
+        let simple = "flowchart LR\nA --> B\nB --> C";
+        // 窄屏下 600px 宽的图缩放到 320px 可用宽度内，无需左右拖动。
+        let scale = mermaid_display_scale(simple, 600.0, 200.0, 320.0, 390.0);
+        assert!((scale - 320.0 / 600.0).abs() < 0.001, "scale={scale}");
+        assert!(600.0 * scale <= 320.0 + 0.5);
+
+        // 已经放得下的图不放大。
+        assert_eq!(
+            mermaid_display_scale(simple, 200.0, 120.0, 320.0, 390.0),
+            1.0
+        );
+
+        // 超宽图保留可读下限，剩余部分交给横向滚动。
+        let huge = mermaid_display_scale(simple, 2000.0, 200.0, 320.0, 390.0);
+        assert_eq!(huge, MERMAID_MIN_FIT_SCALE);
     }
 
     #[test]

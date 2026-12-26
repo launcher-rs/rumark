@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use anyhow::anyhow;
-use rgpui_extra::updater::{Config, Provider, ReleaseInfo, fetch_latest_release, mirror_url};
+use anyhow::{Context, anyhow};
+use rgpui_extra::updater::{Provider, ReleaseInfo};
+
+pub(crate) use rgpui_extra::updater::mirror_url;
 
 /// 当前程序版本（来自 Cargo.toml）。
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -45,8 +47,9 @@ pub(crate) fn recommended_mirrors() -> Vec<String> {
 }
 
 pub(crate) use rgpui_extra::updater::{
-    DownloadProgress, InstallOptions, ReleaseAsset, check, download_and_stage, load_staged_update,
-    open_release_page, run_blocking, spawn_install_helper,
+    Config, DownloadProgress, InstallOptions, ReleaseAsset, UpdateCheck, Version,
+    download_and_stage, fetch_latest_release, is_newer, load_staged_update, open_release_page,
+    parse_version, run_blocking, spawn_install_helper,
 };
 
 /// 构造 rumark 的更新配置。
@@ -57,6 +60,73 @@ pub(crate) fn updater_config(custom_mirrors: Vec<String>, use_mirrors: bool) -> 
     config.custom_mirrors = custom_mirrors;
     config.use_mirrors = use_mirrors;
     config
+}
+
+/// 按当前构建形态（GUI / TUI / Android）选择对应发布资产并检查更新。
+///
+/// 组件默认的 `asset_name()` 只认 GUI 桌面包：TUI 构建在 Windows 上会误选
+/// `rumark-windows-x86_64.zip` 把 GUI 版覆盖到 TUI 可执行文件上；Android 则
+/// 会得到 `rumark-unknown.zip`。这里按版本从 Release 资产列表里挑对应变体，
+/// 并把选定的资产名写回返回的 `Config`，供下载阶段保持同一口径。
+pub(crate) fn check_for_current_variant(
+    config: &Config,
+    current_version: &str,
+) -> anyhow::Result<(UpdateCheck, Config)> {
+    let (release, mirror) = fetch_latest_release(config)?;
+    let remote = parse_version(&release.tag_name)
+        .with_context(|| format!("无法解析版本号：{}", release.tag_name))?;
+    let current = parse_version(current_version).unwrap_or_else(|| Version::new(0, 0, 0));
+
+    let mut config = config.clone();
+    let asset = {
+        #[cfg(feature = "tui")]
+        {
+            // 仓库目前只发布 Linux x86_64 的 TUI 包；其它平台明确不选资产，
+            // 避免误下载 GUI 包覆盖当前程序，转而引导用户打开发布页。
+            #[cfg(target_os = "linux")]
+            let found = release.assets.iter().find(|asset| {
+                asset.name.starts_with("rumark-tui-linux-x86_64-")
+                    && asset.name.ends_with(".tar.gz")
+            });
+            #[cfg(not(target_os = "linux"))]
+            let found: Option<&ReleaseAsset> = None;
+            found
+        }
+        #[cfg(all(not(feature = "tui"), target_os = "android"))]
+        {
+            let prefix = format!("rumark-android-arm64-v8a-v{}", remote.version_string());
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name.starts_with(&prefix) && asset.name.ends_with(".apk"))
+        }
+        #[cfg(not(any(feature = "tui", target_os = "android")))]
+        {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name == config.asset_name())
+        }
+    }
+    .cloned();
+    if let Some(asset) = &asset {
+        config.asset_name = Some(asset.name.clone());
+    } else if cfg!(feature = "tui") || cfg!(target_os = "android") {
+        // 本变体无可用更新包，阻止下载阶段回落到默认 GUI 资产。
+        config.asset_name = Some("__rumark_no_matching_variant_asset__".into());
+    }
+
+    Ok((
+        UpdateCheck {
+            newer: is_newer(&remote, &current),
+            current,
+            remote,
+            release,
+            mirror,
+            asset,
+        },
+        config,
+    ))
 }
 
 /// 实际检查/下载用的候选配置：官方直连永远排第一；直连失败且用户开启镜像回退，

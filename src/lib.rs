@@ -47,6 +47,49 @@ mod wiki_link;
 use app_menu::{init as init_app_menu, open_editor_window, open_editor_window_loading};
 use components::init_with_keybindings as init_editor;
 
+/// Android 上 `fontdb::load_system_fonts()` 不扫描 `/system/fonts`，且 rgpui 1.9.2
+/// 未随包提供字体文件，导致 SVG 光栅化时字体库为空 —— Mermaid / 公式只剩图形、
+/// 所有文字都不可见。通过 `AssetSource` 把 Android 系统自带的 CJK + Latin 字体
+/// 提供给 SVG 渲染器，不修改框架代码。
+#[cfg(target_os = "android")]
+struct AndroidSvgFontAssetSource;
+
+#[cfg(target_os = "android")]
+impl rgpui::AssetSource for AndroidSvgFontAssetSource {
+    fn load(&self, path: &str) -> rgpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        static FONT_BYTES: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+        // rgpui 的 load_bundled_fonts 只会请求这两个路径；只喂第一个，避免重复加载大字体。
+        if path != "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" {
+            return Ok(None);
+        }
+        let bytes = FONT_BYTES.get_or_init(|| {
+            const CANDIDATES: &[&str] = &[
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/NotoSansSC-Regular.otf",
+                "/system/fonts/NotoSansCJKsc-Regular.otf",
+                "/system/fonts/DroidSansFallbackFull.ttf",
+                "/system/fonts/NotoSans-Regular.ttf",
+                "/system/fonts/Roboto-Regular.ttf",
+            ];
+            for candidate in CANDIDATES {
+                if let Ok(data) = std::fs::read(candidate)
+                    && !data.is_empty()
+                {
+                    return Some(data);
+                }
+            }
+            None
+        });
+        Ok(bytes
+            .as_ref()
+            .map(|data| std::borrow::Cow::Owned(data.clone())))
+    }
+
+    fn list(&self, _path: &str) -> rgpui::Result<Vec<rgpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
 /// Android NativeActivity 入口：初始化平台后复用桌面的全局注册与首窗口。
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
@@ -68,30 +111,32 @@ fn android_main(app: android_activity::AndroidApp) {
         return;
     };
 
-    Application::with_platform(shared.into_rc()).run(|cx: &mut App| {
-        let (preferences, recovery) =
-            config::load_or_create_app_preferences().unwrap_or_else(|_| (Default::default(), None));
-        if let Some(recovery) = recovery {
-            config::PendingConfigRecovery::set(cx, recovery);
-        }
-        i18n::init_with_language_id(cx, &preferences.default_language_id);
-        theme::init(cx, &preferences.default_theme_id);
-        config::EditorSettings::init(cx, preferences.table_headers_visible);
-        net::install_http_client(cx);
-        cx.set_global(wiki_link::WikiLinkCache::default());
-        rgpui::input_ui::init(cx);
-        init_editor(cx, &preferences.keybindings);
-        rgpui::tree::init(cx);
-        init_app_menu(cx);
+    Application::with_platform(shared.into_rc())
+        .with_assets(AndroidSvgFontAssetSource)
+        .run(|cx: &mut App| {
+            let (preferences, recovery) = config::load_or_create_app_preferences()
+                .unwrap_or_else(|_| (Default::default(), None));
+            if let Some(recovery) = recovery {
+                config::PendingConfigRecovery::set(cx, recovery);
+            }
+            i18n::init_with_language_id(cx, &preferences.default_language_id);
+            theme::init(cx, &preferences.default_theme_id);
+            config::EditorSettings::init(cx, preferences.table_headers_visible);
+            net::install_http_client(cx);
+            cx.set_global(wiki_link::WikiLinkCache::default());
+            rgpui::input_ui::init(cx);
+            init_editor(cx, &preferences.keybindings);
+            rgpui::tree::init(cx);
+            init_app_menu(cx);
 
-        // Android 没有命令行参数：优先恢复上次编辑/保存的最近文档；
-        // 首次启动或上次文件已不存在时打开空文档。
-        if let Some(path) = config::first_existing_recent_markdown_file() {
-            open_editor_window_loading(cx, path);
-        } else {
-            open_editor_window(cx, String::new(), None);
-        }
-    });
+            // Android 没有命令行参数：优先恢复上次编辑/保存的最近文档；
+            // 首次启动或上次文件已不存在时打开空文档。
+            if let Some(path) = config::first_existing_recent_markdown_file() {
+                open_editor_window_loading(cx, path);
+            } else {
+                open_editor_window(cx, String::new(), None);
+            }
+        });
 
     // 最近文件写入按防抖合并到后台：进程退出前把仍在防抖窗口内的记录落盘。
     config::flush_recent_files();

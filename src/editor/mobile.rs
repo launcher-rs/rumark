@@ -12,10 +12,10 @@ use rgpui::*;
 use super::Editor;
 use super::context_menu::can_convert_paragraph_kind;
 use crate::components::{
-    BlockKind, CheckForUpdates, CloseWindow, ConvertParagraph, InlineFormat, InsertBulletedList,
-    InsertCodeBlock, InsertImage, InsertLink, InsertMathBlock, InsertNumberedList,
-    InsertParagraphAbove, InsertParagraphBelow, InsertQuote, InsertSeparator, InsertTable,
-    InsertTaskList, NewWindow, NoRecentFiles, OpenPreferences,
+    BlockKind, CloseWindow, ConvertParagraph, InlineFormat, InsertBulletedList, InsertCodeBlock,
+    InsertImage, InsertLink, InsertMathBlock, InsertNumberedList, InsertParagraphAbove,
+    InsertParagraphBelow, InsertQuote, InsertSeparator, InsertTable, InsertTaskList, NewWindow,
+    NoRecentFiles, OpenPreferences,
 };
 use crate::i18n::I18nSnapshot;
 use crate::theme::ThemeDimensions;
@@ -349,17 +349,15 @@ fn sheet_divider(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// 桌面专属菜单动作：Android 只有单窗口且没有桌面更新器/独立偏好窗口，
+/// 桌面专属菜单动作：Android 只有单窗口且没有独立偏好窗口，
 /// 这些项在移动端菜单弹层里隐藏，避免点了无效或打开第二个窗口。
+/// 检查更新在 Android 走 APK 下载 + 系统安装器，因此保留。
 ///
 /// 退出应用不在此列：Android 退出会先走未保存确认，结束后由平台层调用
 /// `ANativeActivity_finish` 真正结束 Activity（而非只把任务退到后台）。
 fn is_desktop_only_menu_action(action: &dyn Action) -> bool {
     let any = action.as_any();
-    any.is::<NewWindow>()
-        || any.is::<CloseWindow>()
-        || any.is::<OpenPreferences>()
-        || any.is::<CheckForUpdates>()
+    any.is::<NewWindow>() || any.is::<CloseWindow>() || any.is::<OpenPreferences>()
 }
 
 /// 读取 Android 自绘菜单的数据源；未登记时返回空列表。

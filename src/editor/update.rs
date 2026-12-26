@@ -27,6 +27,8 @@ pub(crate) struct UpdateDialogState {
     pub(crate) asset: Option<updater::ReleaseAsset>,
     /// 本地已暂存且版本匹配的更新版本号；`Some` 时可直接安装，无需重新下载。
     pub(crate) staged_version: Option<String>,
+    /// 检查阶段选定的配置（含按 GUI/TUI 变体确定的资产名），下载必须沿用。
+    pub(crate) config: updater::Config,
 }
 
 impl super::Editor {
@@ -35,7 +37,19 @@ impl super::Editor {
         self.file_path.clone()
     }
 
-    /// 从菜单 / 偏好设置触发的手动检查更新。
+    /// 从菜单 / 偏好设置触发的手动检查更新（Android 走 APK 安装流程）。
+    #[cfg(target_os = "android")]
+    pub(crate) fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_status.phase != UpdatePhase::Idle {
+            return;
+        }
+        self.update_status = UpdateStatus::checking();
+        cx.notify();
+        android_check_for_updates(cx, window.window_handle());
+    }
+
+    /// 从菜单 / 偏好设置触发的手动检查更新（桌面 / TUI）。
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_status.phase != UpdatePhase::Idle {
             return;
@@ -51,7 +65,7 @@ impl super::Editor {
         cx.spawn(async move |_this, cx: &mut AsyncApp| {
             let result = updater::run_blocking(move || {
                 updater::try_configs(configs, |config| {
-                    updater::check(config, updater::CURRENT_VERSION)
+                    updater::check_for_current_variant(config, updater::CURRENT_VERSION)
                 })
             })
             .await;
@@ -65,7 +79,23 @@ impl super::Editor {
             let ok_label = i18n.t("dialog_ok", &[]);
 
             match result {
-                Ok(check) if check.newer => {
+                Ok((check, chosen_config)) if check.newer => {
+                    // TUI 在未发布对应变体包的平台上不提供下载按钮，避免误装 GUI 包。
+                    if cfg!(feature = "tui") && check.asset.is_none() {
+                        let title = i18n.t("update_available_title", &[]);
+                        let detail = i18n.t("update_tui_no_asset", &[]);
+                        let later = i18n.t("update_later", &[]);
+                        let open = i18n.t("update_open_release", &[]);
+                        let answer =
+                            show_prompt(cx, window_handle, &title, &detail, &[&later, &open]).await;
+                        if answer == 1 {
+                            let _ = updater::run_blocking(move || {
+                                updater::open_release_page(&chosen_config)
+                            })
+                            .await;
+                        }
+                        return;
+                    }
                     let remote_version = check.remote.version_string();
                     // 若上次下载后点了「稍后」，本地仍留着对应版本的暂存文件。
                     // 检测到就直接提供「安装已下载」入口，避免重复下载。
@@ -89,6 +119,7 @@ impl super::Editor {
                         notes: check.release.body.clone(),
                         asset: check.asset,
                         staged_version,
+                        config: chosen_config,
                     };
                     let _ = weak.update(cx, |editor, cx| {
                         editor.update_dialog = Some(state);
@@ -139,10 +170,9 @@ impl super::Editor {
                 // 直接走安装确认，跳过下载，避免重复下载浪费时间。
                 let staged = dialog.staged_version.as_deref().and_then(|version| {
                     let dirs = RumarkConfigDirs::from_system().ok()?;
-                    let config = updater::updater_config(Vec::new(), false);
                     updater::load_staged_update(
                         &dirs.updates_dir(),
-                        &config.executable_name,
+                        &dialog.config.executable_name,
                         version,
                     )
                 });
@@ -177,7 +207,13 @@ impl super::Editor {
                     return;
                 };
 
-                self.start_download(asset, dialog.remote.clone(), window, cx);
+                self.start_download(
+                    dialog.config.clone(),
+                    asset,
+                    dialog.remote.clone(),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -185,6 +221,7 @@ impl super::Editor {
     /// 后台下载，并把进度回传给状态栏。
     fn start_download(
         &mut self,
+        config: updater::Config,
         asset: updater::ReleaseAsset,
         version: String,
         window: &mut Window,
@@ -193,7 +230,7 @@ impl super::Editor {
         self.update_status = UpdateStatus::downloading();
         cx.notify();
 
-        let configs = update_configs(cx);
+        let configs = vec![config];
         let (tx, rx) = mpsc::channel::<updater::DownloadProgress>();
 
         // 进度泵：后台线程只做 mpsc::send，这里定时切回 UI 线程更新实体。
@@ -363,8 +400,18 @@ async fn confirm_and_install(
 ) -> bool {
     let i18n = cx.update(|cx| cx.global::<I18nManager>().snapshot());
     let title = i18n.t("update_install_title", &[]);
-    let detail = i18n.t("update_install_confirm", &[]);
-    let install = i18n.t("update_install_now", &[]);
+    // TUI 弹窗宽度很窄，长文案会被截断；用精简文案并把安装按钮加醒目前后缀。
+    let detail = if cfg!(feature = "tui") {
+        i18n.t("update_install_confirm_tui", &[])
+    } else {
+        i18n.t("update_install_confirm", &[])
+    };
+    let install_base = i18n.t("update_install_now", &[]);
+    let install = if cfg!(feature = "tui") {
+        format!(">>> {install_base} <<<")
+    } else {
+        install_base
+    };
     let cancel = i18n.t("update_install_cancel", &[]);
     // 把"稍后"放在索引 0：show_prompt 在对话框被关闭/异常时兜底返回 0，
     // 这样默认行为是"不安装"，避免误替换正在运行的程序。
@@ -443,6 +490,119 @@ fn restart_args_after_update(
             .map(|path| vec![path.to_string_lossy().into_owned()])
             .unwrap_or_default()
     }
+}
+
+/// Android 端更新检查：桌面版的安装器/暂存复用依赖替换运行中可执行文件，
+/// 在 Android 上不可用；这里改为检查 APK 资产、下载后交给系统安装器完成升级。
+#[cfg(target_os = "android")]
+fn android_check_for_updates(cx: &mut Context<super::Editor>, window_handle: AnyWindowHandle) {
+    let weak = cx.entity().downgrade();
+    let configs = update_configs(cx);
+    cx.spawn(async move |_this, cx: &mut AsyncApp| {
+        let result = updater::run_blocking(move || {
+            updater::try_configs(configs, |config| {
+                updater::check_for_current_variant(config, updater::CURRENT_VERSION)
+            })
+        })
+        .await;
+        let _ = weak.update(cx, |editor, cx| {
+            editor.update_status = UpdateStatus::default();
+            cx.notify();
+        });
+        let i18n = cx.update(|cx| cx.global::<I18nManager>().snapshot());
+        let ok = i18n.t("dialog_ok", &[]);
+        let later = i18n.t("update_later", &[]);
+        match result {
+            Ok((check, config)) if check.newer => {
+                let Some(asset) = check.asset else {
+                    let title = i18n.t("update_error", &[]);
+                    let detail = i18n.t("update_tui_no_asset", &[]);
+                    show_prompt(cx, window_handle, &title, &detail, &[&ok]).await;
+                    return;
+                };
+                let title = i18n.t("update_available_title", &[]);
+                let detail = i18n.t(
+                    "update_android_available_detail",
+                    &[("version", &check.remote.version_string())],
+                );
+                let install = i18n.t("update_android_download_install", &[]);
+                let answer =
+                    show_prompt(cx, window_handle, &title, &detail, &[&later, &install]).await;
+                if answer != 1 {
+                    return;
+                }
+                let version = check.remote.version_string();
+                let downloaded = updater::run_blocking(move || {
+                    android_download_and_install(&config, &check.mirror, &asset, &version)
+                })
+                .await;
+                let title = i18n.t("update_download_failed", &[]);
+                if let Err(err) = downloaded {
+                    show_prompt(cx, window_handle, &title, &err.to_string(), &[&ok]).await;
+                }
+            }
+            Ok(_) => {
+                let title = i18n.t("update_none_message", &[]);
+                let detail = i18n.t(
+                    "update_current_version",
+                    &[("version", updater::CURRENT_VERSION)],
+                );
+                show_prompt(cx, window_handle, &title, &detail, &[&ok]).await;
+            }
+            Err(err) => {
+                let title = i18n.t("update_error", &[]);
+                show_prompt(cx, window_handle, &title, &err.to_string(), &[&ok]).await;
+            }
+        }
+    })
+    .detach();
+}
+
+/// 下载 APK 到应用更新目录并调起系统安装器。
+#[cfg(target_os = "android")]
+fn android_download_and_install(
+    config: &updater::Config,
+    mirror: &str,
+    asset: &updater::ReleaseAsset,
+    version: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    let url = updater::mirror_url(mirror, &asset.browser_download_url);
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .user_agent(&config.user_agent)
+        .build()?;
+    let bytes = client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.bytes())
+        .with_context(|| format!("下载 APK 失败：{url}"))?;
+    let dirs = RumarkConfigDirs::from_system()?;
+    let dest = dirs.updates_dir().join(format!("rumark-{version}.apk"));
+    std::fs::create_dir_all(dest.parent().expect("apk path has parent"))?;
+    std::fs::write(&dest, &bytes)?;
+    let path = dest.to_string_lossy().into_owned();
+
+    rgpui_android::bridge::with_env(|env| {
+        let activity = rgpui_android::bridge::activity(env)?;
+        let path = env.new_string(&path).map_err(|err| err.to_string())?;
+        env.call_static_method(
+            jni_str!("launcher/rgpui/RgpuiUpdater"),
+            jni_str!("installApk"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&path)],
+        )
+        .map_err(|err| {
+            env.exception_clear();
+            err.to_string()
+        })?;
+        Ok(())
+    })
+    .map_err(|err| anyhow::anyhow!("调起系统安装器失败：{err}"))
 }
 
 #[cfg(test)]
