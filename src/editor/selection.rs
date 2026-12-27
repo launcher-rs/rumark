@@ -141,6 +141,9 @@ impl Editor {
             return;
         }
 
+        // 新触摸落下立即停住惯性滚动，并把当前偏移作为新的速度采样基线。
+        self.begin_touch_scroll(cx);
+
         if self.view_mode != ViewMode::Rendered {
             cx.propagate();
             return;
@@ -642,7 +645,7 @@ impl Editor {
     /// 编辑器鼠标松开：结束跨块拖拽、自动滚动与块内指针选区。
     pub(super) fn on_editor_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -650,6 +653,8 @@ impl Editor {
         self.drag_pointer = None;
         self.drag_autoscroll_task = None;
         self.end_block_pointer_selection_sessions(cx);
+        // 触摸拖动抬手（框架置 click_count=0）后按手指速度继续惯性滚动。
+        self.maybe_start_scroll_fling(event.click_count, cx);
     }
 
     /// 复制捕获：有选区时同时写 `text/html` 与 Markdown 纯文本，

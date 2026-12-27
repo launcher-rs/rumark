@@ -1520,8 +1520,15 @@ impl Render for Editor {
             // 聚焦它不会弹出软键盘。否则返回键未命中动作会被系统当成退出应用。
             window.focus(&self.root_focus, cx);
         }
+        // 惯性滚动按渲染帧推进（上一帧已请求下一帧时在此继续）。
+        self.step_scroll_fling_frame(window, cx);
         self.sync_window_viewport(window, cx);
+        let scroll_y_before_pending = self.scroll_handle.offset().y;
         self.apply_pending_scroll_into_view(window, cx);
+        if self.scroll_handle.offset().y != scroll_y_before_pending {
+            // 程序化滚动（聚焦块进入视口等）不是手指惯性，立即停住。
+            self.cancel_scroll_fling();
+        }
         if self.should_defer_large_document_refresh() {
             self.stable_snapshot_stale = true;
             // 排期空闲刷新：输入停顿后由定时器统一计算，不占下一次按键。
@@ -1959,6 +1966,11 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_table_align_column_right_action))
             .on_action(cx.listener(Self::on_toggle_table_headers_action))
             .on_action(cx.listener(Self::on_find_action));
+        // 触摸输入桥接：零尺寸元素，绘制阶段注册窗口级 Capture 监听。
+        // 作为第一个子节点绘制，保证先于正文的滚动遮罩与块监听拿到事件。
+        let base = base.child(super::touch_input::TouchInputBridge::new(
+            cx.entity().downgrade(),
+        ));
         // Android 状态栏/刘海/导航栏安全区：左右让位，上下由顶栏与状态栏包裹处理。
         #[cfg(target_os = "android")]
         let safe_area = window.safe_area_insets();

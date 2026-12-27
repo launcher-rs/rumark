@@ -55,6 +55,7 @@ pub(crate) use persistence::{read_error_detail, read_markdown_file};
 #[cfg(test)]
 mod perf;
 mod render;
+mod scroll_fling;
 mod selection;
 mod source_map;
 mod status_bar;
@@ -67,6 +68,7 @@ pub(crate) use tabs::EditorTabs;
 mod table_edit;
 #[cfg(not(target_os = "android"))]
 mod titlebar_menu;
+mod touch_input;
 #[cfg(not(target_family = "wasm"))]
 mod update;
 /// TUI 终端下的 Vim 模态编辑层（仅 TUI 构建启用）。
@@ -250,6 +252,10 @@ pub struct Editor {
     drag_pointer: Option<Point<Pixels>>,
     /// 拖拽期间的自动滚动循环任务（拖拽结束后释放）。
     drag_autoscroll_task: Option<Task<()>>,
+    /// 触摸快速滑动（fling）的速度采样与惯性状态。
+    scroll_fling: scroll_fling::ScrollFlingState,
+    /// 触摸编辑门控：浏览态单击不聚焦、双击进入编辑，聚焦延后到轻点抬手应用。
+    touch_edit: touch_input::TouchEditState,
     scrollbar_hovered: bool,
     scrollbar_visible_until: Instant,
     scrollbar_fade_task: Option<Task<()>>,
@@ -608,6 +614,8 @@ impl Editor {
             cross_block_drag: None,
             drag_pointer: None,
             drag_autoscroll_task: None,
+            scroll_fling: scroll_fling::ScrollFlingState::default(),
+            touch_edit: touch_input::TouchEditState::default(),
             scrollbar_hovered: false,
             scrollbar_visible_until: Instant::now(),
             scrollbar_fade_task: None,

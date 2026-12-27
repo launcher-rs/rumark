@@ -512,6 +512,299 @@ async fn scrolling_full_fixture_renders_every_window(cx: &mut TestAppContext) {
     assert!(bottom_reached, "滚动应触达文档底部行");
 }
 
+/// 触摸快速滑动：抬手后应继续惯性滚动一段距离，新触摸按下立即停住。
+#[rgpui::test]
+async fn touch_flick_keeps_scrolling_after_release(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _fling_guard = super::scroll_fling::enable_touch_fling_for_test();
+    init_editor_test_app(cx);
+    let markdown = (0..160)
+        .map(|i| format!("第 {i} 段用于滚动测试的正文内容。\n\n"))
+        .collect::<String>();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    redraw(cx);
+
+    let max = editor.read_with(cx, |editor, _cx| {
+        editor.scroll_handle.max_offset().y.as_f32()
+    });
+    assert!(max > 400.0, "文档应足够长以测试惯性滚动，max={max}");
+    let start = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert_eq!(start, px(0.0));
+
+    // 手指按下后连续向上拖动 4 帧，每帧 25px（约 1560 px/s）。
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: point(px(200.), px(300.)),
+        force: None,
+    });
+    redraw(cx);
+    for step in 1..=4 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(px(200.), px(300. - step as f32 * 25.)),
+            force: None,
+        });
+        redraw(cx);
+    }
+    let at_release = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert!(
+        at_release < start - px(50.0),
+        "触摸拖动应已滚动一段距离，实际 {at_release:?}"
+    );
+
+    // 抬手后惯性应继续滚动一段可观距离。
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: point(px(200.), px(200.)),
+        force: None,
+    });
+    let after_release = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    for _ in 0..10 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        redraw(cx);
+    }
+    let after_fling = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert!(
+        after_fling < after_release - px(30.0),
+        "抬手后应继续惯性滚动（{after_release:?} → {after_fling:?}）"
+    );
+
+    // 新触摸按下立即停住惯性。
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Started,
+        position: point(px(200.), px(200.)),
+        force: None,
+    });
+    assert!(!editor.read_with(cx, |editor, _cx| editor.scroll_fling.is_active()));
+    let stopped = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    for _ in 0..6 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        redraw(cx);
+    }
+    let still_stopped = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert_eq!(still_stopped, stopped, "新触摸按下后惯性应立即停止");
+}
+
+/// 让编辑器进入移动端浏览态：清掉启动自动聚焦并失焦（桌面测试默认会聚焦首块）。
+fn enter_touch_browse_state(editor: &rgpui::Entity<Editor>, cx: &mut VisualTestContext) {
+    editor.update(cx, |editor, cx| {
+        editor.pending_focus = None;
+        editor.active_entity_id = None;
+        cx.notify();
+    });
+    cx.update(|window, _cx| window.blur());
+    redraw(cx);
+}
+
+/// 触摸轻点辅助：同点按下并抬起（不移动，框架判定为轻点）。
+fn touch_tap(cx: &mut VisualTestContext, position: rgpui::Point<rgpui::Pixels>) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase};
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position,
+        force: None,
+    });
+}
+
+/// 触摸双击进入编辑、之后单击移动光标；拖动滚动不抢焦点、不误插光标。
+#[rgpui::test]
+async fn touch_double_tap_enters_editing_then_single_tap_moves_caret(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _edit_guard = super::touch_input::enable_touch_edit_for_test();
+    init_editor_test_app(cx);
+    let mut markdown =
+        String::from("第一段正文内容用于触摸测试。\n\n第二段正文内容用于触摸测试。\n\n");
+    for i in 0..30 {
+        markdown.push_str(&format!("第 {i} 段用于滚动测试的正文内容。\n\n"));
+    }
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    enter_touch_browse_state(&editor, cx);
+    let (first, second, first_point, second_point, drag_point) =
+        editor.read_with(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            let first = visible[0].entity.clone();
+            let second = visible[1].entity.clone();
+            let first_bounds = first.read(cx).last_bounds.expect("第一段边界");
+            let second_bounds = second.read(cx).last_bounds.expect("第二段边界");
+            // 取一个位于视口中下部的块作为拖动手势起点，保证手指上移不越过窗口顶边。
+            let drag_bounds = visible[3].entity.read(cx).last_bounds.expect("第四段边界");
+            (
+                first,
+                second,
+                point(first_bounds.left() + px(24.0), first_bounds.top() + px(8.0)),
+                point(
+                    second_bounds.left() + px(24.0),
+                    second_bounds.top() + px(8.0),
+                ),
+                point(drag_bounds.left() + px(24.0), drag_bounds.top() + px(8.0)),
+            )
+        });
+
+    // 1. 浏览态（无块聚焦）单击：不聚焦、不挂起聚焦（不插光标、不弹键盘）。
+    touch_tap(cx, first_point);
+    redraw(cx);
+    cx.update(|window, cx| {
+        assert!(
+            !first.read(cx).focus_handle.is_focused(window),
+            "浏览态单击不应聚焦块"
+        );
+        assert!(
+            !second.read(cx).focus_handle.is_focused(window),
+            "浏览态单击不应聚焦其它块"
+        );
+    });
+    assert!(
+        editor.read_with(cx, |editor, _cx| editor.pending_focus.is_none()),
+        "浏览态单击不应挂起块聚焦"
+    );
+
+    // 2. 短时间内再次轻点同一位置（双击）：进入编辑态并聚焦该块。
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    touch_tap(cx, first_point);
+    redraw(cx);
+    cx.update(|window, cx| {
+        assert!(
+            first.read(cx).focus_handle.is_focused(window),
+            "双击应聚焦块进入编辑态"
+        );
+    });
+
+    // 3. 已在编辑态：单击另一块即可切换焦点/移动光标。
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    touch_tap(cx, second_point);
+    redraw(cx);
+    cx.update(|window, cx| {
+        assert!(
+            second.read(cx).focus_handle.is_focused(window),
+            "编辑态单击另一块应直接切换焦点"
+        );
+        assert!(
+            !first.read(cx).focus_handle.is_focused(window),
+            "原聚焦块应失焦"
+        );
+    });
+
+    // 4. 编辑态从另一块起手拖动滚动：焦点保持不变（待定聚焦被丢弃）。
+    let start_offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Started,
+        position: drag_point,
+        force: None,
+    });
+    for step in 1..=5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.simulate_event(TouchEvent {
+            id: TouchId(2),
+            phase: TouchPhase::Moved,
+            position: point(drag_point.x, drag_point.y - px(step as f32 * 20.0)),
+            force: None,
+        });
+    }
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Ended,
+        position: point(drag_point.x, drag_point.y - px(100.0)),
+        force: None,
+    });
+    redraw(cx);
+    let end_offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert!(
+        end_offset < start_offset - px(40.0),
+        "拖动应滚动正文（{start_offset:?} → {end_offset:?}）"
+    );
+    cx.update(|window, cx| {
+        assert!(
+            second.read(cx).focus_handle.is_focused(window),
+            "拖动滚动不应把焦点切到起手处的块"
+        );
+        assert!(
+            !first.read(cx).focus_handle.is_focused(window),
+            "拖动滚动不应聚焦起手处的块"
+        );
+    });
+}
+
+/// 浏览态拖动滚动不聚焦、不挂起聚焦（不弹软键盘）。
+#[rgpui::test]
+async fn touch_drag_scroll_does_not_focus_block(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _edit_guard = super::touch_input::enable_touch_edit_for_test();
+    init_editor_test_app(cx);
+    let markdown = (0..80)
+        .map(|i| format!("第 {i} 段用于滚动测试的正文内容。\n\n"))
+        .collect::<String>();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    enter_touch_browse_state(&editor, cx);
+    let start_offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert_eq!(start_offset, px(0.0));
+
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: point(px(200.), px(300.)),
+        force: None,
+    });
+    for step in 1..=4 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(px(200.), px(300. - step as f32 * 25.0)),
+            force: None,
+        });
+    }
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: point(px(200.), px(200.)),
+        force: None,
+    });
+    redraw(cx);
+    let end_offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert!(
+        end_offset < start_offset - px(50.0),
+        "拖动应滚动正文（{start_offset:?} → {end_offset:?}）"
+    );
+    assert!(
+        editor.read_with(cx, |editor, _cx| editor.pending_focus.is_none()),
+        "拖动滚动不应挂起块聚焦"
+    );
+    cx.update(|window, cx| {
+        assert!(
+            editor.read(cx).focused_edit_target(window, cx).is_none(),
+            "拖动滚动后不应有块聚焦"
+        );
+    });
+}
+
 /// 深嵌套渲染回归（主线程栈耗尽崩溃）。
 ///
 /// 背景：Windows 主线程栈仅 1MB，深文档滚动时元素树层数多

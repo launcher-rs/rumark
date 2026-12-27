@@ -301,6 +301,21 @@ impl Editor {
         self.pending_scroll_recheck_after_layout = true;
     }
 
+    /// 应用块发出的聚焦请求：清掉表格轴预览/选中并聚焦块，通知可见块刷新。
+    pub(super) fn apply_block_focus_request(
+        &mut self,
+        entity_id: EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_table_axis_preview(cx);
+        self.clear_table_axis_selection(cx);
+        self.focus_block(entity_id);
+        for visible in self.document.visible_blocks() {
+            visible.entity.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
     /// 重置块光标到指定偏移并清除选区状态。
     fn reset_block_cursor(block: &Entity<super::Block>, cursor: usize, cx: &mut Context<Self>) {
         block.update(cx, move |block, cx| {
@@ -1280,7 +1295,11 @@ impl Editor {
         self.clear_table_axis_preview(cx);
         self.clear_table_axis_selection(cx);
         if event.button == MouseButton::Left && !event.modifiers.shift {
-            self.focus_document_end_from_blank_click(event.position, cx);
+            // 移动端浏览态单击空白处同样不聚焦（双击或编辑态才把光标落到文末）。
+            let touch_blocked = Self::touch_edit_enabled() && !self.touch_edit.allow_focus;
+            if !touch_blocked {
+                self.focus_document_end_from_blank_click(event.position, cx);
+            }
         }
     }
 
@@ -1398,6 +1417,8 @@ impl Editor {
     /// 应用绝对纵向滚动偏移并夹取到可滚动范围。
     /// 偏移顶部为 0，底部为 `-max_offset`。
     pub(super) fn set_vertical_scroll_offset(&mut self, target_y: Pixels, cx: &mut Context<Self>) {
+        // 程序化滚动（翻页/跳转/拖拽自动滚动等）先停住触摸惯性。
+        self.cancel_scroll_fling();
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         let mut offset = self.scroll_handle.offset();
         offset.y = target_y.min(px(0.0)).max(-max_offset_y);
@@ -1419,6 +1440,8 @@ impl Editor {
         max_scroll_y: f32,
         cx: &mut Context<Self>,
     ) {
+        // 拖动滚动条前先停住触摸惯性，避免与惯性滚动抢偏移。
+        self.cancel_scroll_fling();
         self.scrollbar_drag = Some(super::ScrollbarDrag {
             pointer_offset_y: pointer_offset_y.clamp(0.0, thumb_height.max(0.0)),
             track_height,
@@ -1703,10 +1726,7 @@ impl Editor {
                 cx.notify();
             }
             BlockEvent::RequestFocus => {
-                self.clear_table_axis_preview(cx);
-                self.clear_table_axis_selection(cx);
-                self.focus_block(binding.cell.entity_id());
-                cx.notify();
+                self.apply_block_focus_request(binding.cell.entity_id(), cx);
             }
             BlockEvent::RequestFocusPrev { .. } => {
                 self.focus_table_cell_vertical_neighbor(
@@ -2005,6 +2025,15 @@ impl Editor {
                     | BlockEvent::RequestJumpToFootnoteBackref { .. }
             )
         {
+            return;
+        }
+        // 移动端触摸：块聚焦延后到轻点抬手时决定（见 touch_input.rs）——
+        // 浏览态单击不聚焦、不插光标/弹键盘，双击或编辑态单击才放行；
+        // 拖动滚动时抬手会丢弃待定聚焦，不会误进入编辑。
+        if matches!(event, BlockEvent::RequestFocus) && Self::touch_edit_enabled() {
+            if self.touch_edit.allow_focus {
+                self.touch_edit.pending_focus = Some(block.entity_id());
+            }
             return;
         }
         if let BlockEvent::PrepareUndo { kind } = event {
@@ -2792,13 +2821,7 @@ impl Editor {
                 self.delete_block_via_request(&block, cx);
             }
             BlockEvent::RequestFocus => {
-                self.clear_table_axis_preview(cx);
-                self.clear_table_axis_selection(cx);
-                self.focus_block(block.entity_id());
-                for visible in self.document.visible_blocks() {
-                    visible.entity.update(cx, |_, cx| cx.notify());
-                }
-                cx.notify();
+                self.apply_block_focus_request(block.entity_id(), cx);
             }
             BlockEvent::RequestRenderedSelectAll => {}
             BlockEvent::PrepareUndo { .. } => {}
