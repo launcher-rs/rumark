@@ -27,6 +27,10 @@ const FLING_DECELERATION: f32 = 0.97;
 /// 采样队列上限（约覆盖 60fps 下 250ms 的样本）。
 const MAX_SAMPLES: usize = 24;
 
+/// 惯性物理模型的虚拟边界：物理模型本身不做边界钳制，滚动范围由
+/// `tick_fling` 按「不反向移动」原则处理，避免虚拟列表实测高度波动把位置拉回。
+const PHYSICS_UNBOUNDED: f32 = 1.0e9;
+
 #[cfg(test)]
 thread_local! {
     /// 测试用开关：宿主平台默认不启用触摸惯性，由测试显式打开。
@@ -154,7 +158,7 @@ impl ScrollFlingState {
             return false;
         }
         let mut physics = ScrollPhysics::new()
-            .with_bounds(-max_offset_y.as_f32(), 0.0)
+            .with_bounds(-PHYSICS_UNBOUNDED, PHYSICS_UNBOUNDED)
             .with_deceleration(FLING_DECELERATION)
             .overscroll(false);
         physics.set_position(offset_y.as_f32());
@@ -169,7 +173,20 @@ impl ScrollFlingState {
         true
     }
 
+    /// 把物理模型的位置对齐到实际滚动偏移：滚动容器夹取或外部修正偏移后，
+    /// 下一帧从实际位置继续推进，避免按过期位置反复写回造成跳动。
+    pub(super) fn sync_position(&mut self, offset_y: Pixels) {
+        if let Some(physics) = self.physics.as_mut()
+            && (physics.position() - offset_y.as_f32()).abs() > 0.01
+        {
+            physics.set_position(offset_y.as_f32());
+        }
+    }
+
     /// 推进一帧惯性：返回 `(目标偏移, 是否仍在运动)`；未运行时返回 None。
+    ///
+    /// 到达边界时只把目标夹到边界并停住，绝不因边界收缩把位置向反方向拉回
+    /// （虚拟列表实测行高变化会让可滚动范围短暂缩小，硬夹取会表现为突然回退）。
     pub(super) fn tick_fling(
         &mut self,
         now: Instant,
@@ -183,10 +200,26 @@ impl ScrollFlingState {
         let dt = now.saturating_duration_since(last).as_secs_f32();
         let max = max_offset_y.max(px(0.0)).as_f32();
         let physics = self.physics.as_mut()?;
-        physics.set_bounds(-max, 0.0);
+        let previous = physics.position();
+        let velocity = physics.velocity();
         let moving = physics.tick(dt);
-        let target = px(physics.position().clamp(-max, 0.0));
-        Some((target, moving))
+        let raw = physics.position();
+        let (target, still_moving) = if velocity < 0.0 && raw <= -max {
+            // 向下越过底部：只在本次确实从界内向外越过时停到边界；
+            // 若起点已在边界外（范围收缩），保持原位不反向回拉。
+            let target = if previous > -max { -max } else { previous };
+            physics.set_position(target);
+            physics.stop();
+            (target, false)
+        } else if velocity > 0.0 && raw >= 0.0 {
+            let target = if previous < 0.0 { 0.0 } else { previous };
+            physics.set_position(target);
+            physics.stop();
+            (target, false)
+        } else {
+            (raw, moving)
+        };
+        Some((px(target), still_moving))
     }
 
     /// 惯性自然结束：清掉物理模型，等待下一次触摸重新采样。
@@ -245,6 +278,7 @@ impl Editor {
             || click_count != 0
             || cx.reduce_motion()
             || self.scroll_fling.is_active()
+            || self.scrollbar_drag.is_some()
         {
             return;
         }
@@ -268,12 +302,14 @@ impl Editor {
             return;
         }
         let now = cx.background_executor().now();
+        let actual_offset = self.scroll_handle.offset();
+        self.scroll_fling.sync_position(actual_offset.y);
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         let Some((target, moving)) = self.scroll_fling.tick_fling(now, max_offset_y) else {
             self.scroll_fling.finish_fling();
             return;
         };
-        let mut offset = self.scroll_handle.offset();
+        let mut offset = actual_offset;
         if offset.y != target {
             offset.y = target;
             // 在本帧 render 内直接写共享偏移，随后按新偏移挂载行，避免闪屏。
@@ -410,5 +446,38 @@ mod tests {
             }
         }
         assert_eq!(last, px(-100.0), "应停在可滚动底部边界");
+    }
+
+    #[test]
+    fn shrinking_scroll_range_never_moves_fling_backward() {
+        let now = Instant::now();
+        let mut state = ScrollFlingState::default();
+        assert!(state.start_fling(px(-80.0), px(500.0), -3000.0, now));
+        // 模拟虚拟列表实测高度变化让可滚动范围短暂收缩到 60px。
+        let (target, moving) = state
+            .tick_fling(now + Duration::from_millis(16), px(60.0))
+            .expect("惯性应仍在运行");
+        assert!(
+            target <= px(-80.0),
+            "范围收缩不应把偏移向反方向拉回，实际 {target:?}"
+        );
+        assert!(!moving, "越过新边界后应停住而不是来回弹");
+    }
+
+    #[test]
+    fn sync_position_resumes_from_actual_scroll_offset() {
+        let now = Instant::now();
+        let mut state = ScrollFlingState::default();
+        assert!(state.start_fling(px(-100.0), px(500.0), -3000.0, now));
+        state.sync_position(px(-160.0));
+        let (target, moving) = state
+            .tick_fling(now + Duration::from_millis(16), px(500.0))
+            .expect("惯性应仍在运行");
+        assert!(moving);
+        assert!(
+            target < px(-160.0),
+            "同步后应从实际偏移继续向前推进，实际 {target:?}"
+        );
+        assert!(target > px(-260.0), "单帧推进距离应合理，实际 {target:?}");
     }
 }

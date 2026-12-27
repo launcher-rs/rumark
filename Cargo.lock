@@ -5933,8 +5933,6 @@ dependencies = [
 [[package]]
 name = "rgpui"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0732337225e62b50b2ad7cbf9e87b1bb64c0f4d8b65677017f8a181285ea7f54"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -6055,8 +6053,6 @@ dependencies = [
 [[package]]
 name = "rgpui-android"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e022e55c1bab457b60f0f0e38527f54328e5e0fbaf4c50461826b6a88582816"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -6070,6 +6066,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "parking_lot 0.13.0",
+ "quick-xml",
  "raw-window-handle",
  "rgpui",
  "rgpui-wgpu",
@@ -6080,8 +6077,6 @@ dependencies = [
 [[package]]
 name = "rgpui-dom"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d83be520fb26562258274a2ee81f978553741951f7fb2f99db5eb2029af8adf"
 dependencies = [
  "js-sys",
  "rgpui",
@@ -6134,8 +6129,6 @@ dependencies = [
 [[package]]
 name = "rgpui-linux"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c620304c9a1366866d34bdef756c1c687fb671c9ec9640cac0d63bd0312b6b6a"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -6182,8 +6175,6 @@ dependencies = [
 [[package]]
 name = "rgpui-macos"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8280203a03352e3625fa02c983ad3aec8365bfcf12a1b09541398fa90433a907"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -6229,8 +6220,6 @@ dependencies = [
 [[package]]
 name = "rgpui-macros"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97981a8c469485495a91529081c13848f6a2a21dae9cb0c3b2678d85dd82a2de"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -6241,8 +6230,6 @@ dependencies = [
 [[package]]
 name = "rgpui-platform"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4ce8dee428ad856dc044ff1361664d7e4e9ce46468e0143e52e4569d1bef23"
 dependencies = [
  "console_error_panic_hook",
  "rgpui",
@@ -6257,8 +6244,6 @@ dependencies = [
 [[package]]
 name = "rgpui-render"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d25a8d47a35a2e6b4795d928eb497f92f97e17fc9f2d629f13c6dd99aa61f5f3"
 dependencies = [
  "flate2",
  "ktx2",
@@ -6277,8 +6262,6 @@ dependencies = [
 [[package]]
 name = "rgpui-tui"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d865b1ff4d5a23a19ed6de57d6f3adbb7e51425a859befe7bf46a4dbf1d221c"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -6303,8 +6286,6 @@ dependencies = [
 [[package]]
 name = "rgpui-web"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77bfb0961fe2c2e737969c081090d38544d3d58abbae66f321a0a98879395a92"
 dependencies = [
  "anyhow",
  "futures",
@@ -6326,8 +6307,6 @@ dependencies = [
 [[package]]
 name = "rgpui-wgpu"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "becd069884c67e49dadee2053991c73ed47bae88e7fa191ad5b56f34eaa5b8e5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6358,8 +6337,6 @@ dependencies = [
 [[package]]
 name = "rgpui-windows"
 version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13b7d8bb11179dec2921004a800aa67e0f2567d053b5d9dc941addf3f38dc92"
 dependencies = [
  "accesskit",
  "accesskit_windows",

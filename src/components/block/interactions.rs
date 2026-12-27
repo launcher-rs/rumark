@@ -1467,6 +1467,10 @@ impl Block {
         cx: &mut Context<Self>,
     ) {
         if self.code_language_is_selecting {
+            // 触摸拖动用于滚动正文，手指滑动时不应扩展语言框选区。
+            if rgpui::mobile::last_input_modality() == rgpui::mobile::InputModality::Touch {
+                return;
+            }
             // 漏掉鼠标松开会残留选中标记，仅平台仍报告拖拽时才扩展选区。
             if !event.dragging() {
                 self.code_language_is_selecting = false;
@@ -1529,16 +1533,20 @@ impl Block {
             return;
         }
 
+        // 触摸端的双击用于进入编辑（框架现在会合成 click_count=2），
+        // 保留原有的“双击只聚焦不选词”交互，多击选词/选行仍由鼠标承担。
+        let multi_click_selection =
+            rgpui::mobile::last_input_modality() != rgpui::mobile::InputModality::Touch;
         if was_focused {
             self.is_selecting = true;
             if event.modifiers.shift {
                 self.select_extend_mode = SelectExtendMode::Char;
                 self.select_to(offset, cx);
-            } else if event.click_count == 2 {
+            } else if multi_click_selection && event.click_count == 2 {
                 // 双击选词；拖拽延续按词扩展。
                 self.select_extend_mode = SelectExtendMode::Word;
                 self.select_word_at_offset(offset, cx);
-            } else if event.click_count >= 3 {
+            } else if multi_click_selection && event.click_count >= 3 {
                 // 三击选整行；拖拽延续按行扩展。
                 self.select_extend_mode = SelectExtendMode::Line;
                 self.select_line_at_offset(offset, cx);
@@ -1555,10 +1563,10 @@ impl Block {
             cx.emit(BlockEvent::RequestFocus);
             // 未聚焦时的多击：先聚焦，再补上同样的词/行选择，
             // 保证双击永远选词、三击永远选行。
-            if !event.modifiers.shift && event.click_count == 2 {
+            if !event.modifiers.shift && multi_click_selection && event.click_count == 2 {
                 self.select_extend_mode = SelectExtendMode::Word;
                 self.select_word_at_offset(offset, cx);
-            } else if !event.modifiers.shift && event.click_count >= 3 {
+            } else if !event.modifiers.shift && multi_click_selection && event.click_count >= 3 {
                 self.select_extend_mode = SelectExtendMode::Line;
                 self.select_line_at_offset(offset, cx);
             }
@@ -1626,7 +1634,9 @@ impl Block {
             return;
         }
 
-        if event.click_count >= 2 {
+        if event.click_count >= 2
+            && rgpui::mobile::last_input_modality() != rgpui::mobile::InputModality::Touch
+        {
             let footnote = self
                 .last_layout
                 .as_ref()
@@ -1688,6 +1698,10 @@ impl Block {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
+            // 触摸拖动用于滚动正文，手指滑动时不应扩展块内文本选区。
+            if rgpui::mobile::last_input_modality() == rgpui::mobile::InputModality::Touch {
+                return;
+            }
             // 漏掉鼠标松开会残留选中标记，仅平台仍报告拖拽时才扩展选区。
             if !event.dragging() {
                 self.is_selecting = false;

@@ -149,6 +149,15 @@ impl Editor {
             return;
         }
 
+        // 滚动条热区内的按下属于滑块拖拽，不建立跨块选区/自动滚动。
+        if self
+            .scrollbar_hit_bounds
+            .is_some_and(|bounds| bounds.contains(&event.position))
+        {
+            cx.propagate();
+            return;
+        }
+
         // 上一轮拖拽若漏掉松开（如窗口失焦），丢弃残留的自动滚动循环。
         self.drag_autoscroll_task = None;
         self.drag_pointer = Some(event.position);
@@ -504,6 +513,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if !event.dragging() || self.cross_block_drag.is_none() {
+            return;
+        }
+        // 触摸拖动用于滚动正文（核心现在会同时派发拖动 MouseMove），
+        // 不能在手指滑动时顺带扩展跨块选区；选区拖拽仍由鼠标/触控板承担。
+        if rgpui::mobile::last_input_modality() == rgpui::mobile::InputModality::Touch {
             return;
         }
 

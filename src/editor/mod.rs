@@ -262,6 +262,9 @@ pub struct Editor {
     /// 挂起的滚动进入视口重试完成后短暂强制重绘（目标块尚无实测
     /// 边界时），让滚动在下一帧落定，而不必等光标闪烁。
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// 最近一帧滚动条滑块的触摸命中区（窗口坐标，移动端放宽后的热区），
+    /// 用于让触摸落在这里时不参与正文轻点/双击判定。
+    scrollbar_hit_bounds: Option<Bounds<Pixels>>,
     undo_history: Vec<UndoEntry>,
     redo_history: Vec<UndoEntry>,
     pending_undo_capture: Option<UndoCapture>,
@@ -620,6 +623,7 @@ impl Editor {
             scrollbar_visible_until: Instant::now(),
             scrollbar_fade_task: None,
             scrollbar_drag: None,
+            scrollbar_hit_bounds: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             pending_undo_capture: None,

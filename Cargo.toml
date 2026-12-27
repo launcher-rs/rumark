@@ -243,3 +243,17 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 jni = "0.22"
 log = "0.4"
+
+# 临时：使用本地 rgpui 源码验证触摸模型修复，发布新版本后移除。
+[patch.crates-io]
+rgpui = { path = "C:/code/rgpui/crates/rgpui" }
+rgpui-android = { path = "C:/code/rgpui/crates/rgpui-android" }
+rgpui-dom = { path = "C:/code/rgpui/crates/rgpui-dom" }
+rgpui-linux = { path = "C:/code/rgpui/crates/rgpui-linux" }
+rgpui-macos = { path = "C:/code/rgpui/crates/rgpui-macos" }
+rgpui-macros = { path = "C:/code/rgpui/crates/rgpui-macros" }
+rgpui-platform = { path = "C:/code/rgpui/crates/rgpui-platform" }
+rgpui-render = { path = "C:/code/rgpui/crates/rgpui-render" }
+rgpui-web = { path = "C:/code/rgpui/crates/rgpui-web" }
+rgpui-wgpu = { path = "C:/code/rgpui/crates/rgpui-wgpu" }
+rgpui-windows = { path = "C:/code/rgpui/crates/rgpui-windows" }

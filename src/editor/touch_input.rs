@@ -115,6 +115,16 @@ impl Editor {
         if !Self::touch_edit_enabled() {
             return;
         }
+        // 落在滚动条滑块热区：交给滚动条拖拽处理，不参与正文轻点/双击判定，
+        // 也不压掉默认行为（滑块自身不抢焦点）。
+        if self
+            .scrollbar_hit_bounds
+            .is_some_and(|bounds| bounds.contains(&event.position))
+        {
+            self.touch_edit.clear_press();
+            self.touch_edit.last_tap = None;
+            return;
+        }
         let now = cx.background_executor().now();
         // 底部弹层盖在正文之上：弹层内的点按不参与正文轻点/双击判定。
         let in_content =
@@ -155,6 +165,14 @@ impl Editor {
     /// 触摸抬手（窗口级 Capture）：拖动抬手启动惯性；轻点抬手才应用待定的块聚焦。
     pub(super) fn on_touch_pointer_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         if event.button != MouseButton::Left {
+            return;
+        }
+        if self.scrollbar_drag.is_some() {
+            // 触摸拖动滚动条抬手：框架把指针移出内容区，滑块元素的冒泡监听收不到
+            // MouseUp，必须在窗口级 Capture 收尾；也不能因此启动惯性滚动。
+            self.end_scrollbar_drag(cx);
+            self.touch_edit.clear_press();
+            self.touch_edit.last_tap = None;
             return;
         }
         if Self::touch_fling_enabled() {
@@ -270,14 +288,22 @@ impl Element for TouchInputBridge {
                 return;
             }
             let delta = event.delta.pixel_delta(window.line_height());
-            if delta.y == px(0.0) {
-                return;
+            // 正在拖动滚动条：触摸移动按绝对位置驱动滑块，并拦下事件避免正文同时滚动。
+            let handled_by_drag = host
+                .update(cx, |editor, cx| {
+                    if editor.scrollbar_drag.is_some() {
+                        editor.update_scrollbar_drag_from_screen_y(f32::from(event.position.y), cx);
+                        return true;
+                    }
+                    if delta.y != px(0.0) && editor.touch_scroll_sampling_active(event.position) {
+                        editor.sample_touch_scroll(delta.y, cx);
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if handled_by_drag {
+                cx.stop_propagation();
             }
-            let _ = host.update(cx, |editor, cx| {
-                if editor.touch_scroll_sampling_active(event.position) {
-                    editor.sample_touch_scroll(delta.y, cx);
-                }
-            });
         });
     }
 }

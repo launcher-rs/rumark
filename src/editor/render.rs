@@ -1627,6 +1627,9 @@ impl Render for Editor {
 
         // 滚动容器记录每个挂载子项的布局边界，相邻顶部差恰为一行足迹，
         // 缓存差值而非原始位置可保持滚动时窗口稳定。
+        // 只测量区间内部的相邻两行：区间最后一行后面紧跟的是底部占位或
+        // 聚焦孤岛，不是下一行，按它测出的步幅会漏掉下一行的顶部间距；
+        // 末行保持旧缓存/估计值，等它进入区间内部再实测。
         if !structural_change
             && !width_changed
             && let Some(prev) = self
@@ -1661,13 +1664,28 @@ impl Render for Editor {
             self.row_stride_cache.retain(|id, _| live.contains(id));
         }
 
-        let render_window = Self::rendered_window_indexed(
+        let mut render_window = Self::rendered_window_indexed(
             &self.row_stride_index,
             current_scroll_y,
             viewport_height,
             OVERDRAW_PX,
             focus_row,
         );
+        // 聚焦行独立成岛时，行高步幅按「高度 + 下一行顶部间距」计；孤岛布局
+        // 只含行自身高度，不消费下一行的间距，占位需要补回这段间距，否则正文
+        // 会整体上移/内容高度缩水，滚动时出现跳变。
+        if let Some(island) = render_window.focus_island {
+            let gap_after_focus = row_top_gaps
+                .get(island.row + 1)
+                .copied()
+                .unwrap_or(0.0)
+                .max(0.0);
+            if island.row < render_window.run_start {
+                render_window.top_h += gap_after_focus;
+            } else {
+                render_window.bottom_h += gap_after_focus;
+            }
+        }
 
         let island = render_window.focus_island;
         let island_before_run = island.is_some_and(|island| island.row < render_window.run_start);
@@ -1798,21 +1816,42 @@ impl Render for Editor {
             content_area
         };
 
+        // 移动端滚动条热区：视觉滑块仍保持细条，触摸命中区向左/上下放宽，
+        // 否则 6px 宽的滑块在手机上几乎点不到。
+        let touch_scrollbar = Self::touch_fling_enabled();
+        let scrollbar_pad_y = if touch_scrollbar { 12.0_f32 } else { 0.0 };
+        let scrollbar_pad_x = if touch_scrollbar { 26.0_f32 } else { 0.0 };
+        let scrollbar_hit_width = d.scrollbar_width + scrollbar_pad_x;
+        let scrollbar_wrapper_top = (thumb_top - scrollbar_pad_y).max(0.0);
+        let scrollbar_wrapper_height = (thumb_height + scrollbar_pad_y * 2.0)
+            .min((viewport_height - scrollbar_wrapper_top).max(thumb_height));
+        self.scrollbar_hit_bounds = show_custom_scrollbar.then(|| {
+            Bounds::new(
+                point(
+                    viewport_bounds.origin.x
+                        + px(viewport_width - d.scrollbar_right - scrollbar_hit_width),
+                    viewport_bounds.origin.y + px(scrollbar_wrapper_top),
+                ),
+                size(px(scrollbar_hit_width), px(scrollbar_wrapper_height)),
+            )
+        });
+
         let content_area = if show_custom_scrollbar {
             let scrollbar_editor = editor.clone();
             let track_origin_y = f32::from(viewport_bounds.origin.y);
+            let visual_top = thumb_top - scrollbar_wrapper_top;
             content_area.child(
                 div()
                     .id("editor-scrollbar-thumb")
                     .debug_selector(|| "editor-scrollbar-thumb".to_string())
                     .absolute()
                     .occlude()
-                    .top(px(thumb_top))
+                    // 拖滚动条时保持当前焦点与软键盘，不因点中滑块收起键盘。
+                    .keep_soft_keyboard()
+                    .top(px(scrollbar_wrapper_top))
                     .right(px(d.scrollbar_right))
-                    .w(px(d.scrollbar_width))
-                    .h(px(thumb_height))
-                    .rounded(px(999.0))
-                    .bg(theme.scrollbar_thumb)
+                    .w(px(scrollbar_hit_width))
+                    .h(px(scrollbar_wrapper_height))
                     .cursor_pointer()
                     .on_hover(cx.listener(Self::on_editor_hover))
                     .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
@@ -1829,6 +1868,16 @@ impl Render for Editor {
                             );
                         });
                     })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(visual_top))
+                            .right(px(0.0))
+                            .w(px(d.scrollbar_width))
+                            .h(px(thumb_height))
+                            .rounded(px(999.0))
+                            .bg(theme.scrollbar_thumb),
+                    )
                     .child(
                         canvas(
                             |_, _, _| (),

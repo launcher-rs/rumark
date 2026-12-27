@@ -1249,7 +1249,12 @@ impl Editor {
 
     /// 点亮滚动条并排队短暂后自动淡出。
     pub(crate) fn reveal_scrollbar(&mut self, cx: &mut Context<Self>) {
-        let duration = Duration::from_millis(900);
+        // 移动端没有悬停，淡出前要留出足够时间让手指能摸到并拖动滑块。
+        let duration = if Self::touch_fling_enabled() {
+            Duration::from_millis(2200)
+        } else {
+            Duration::from_millis(900)
+        };
         self.scrollbar_visible_until = Instant::now() + duration;
 
         let weak_editor = cx.entity().downgrade();
@@ -1452,6 +1457,16 @@ impl Editor {
         self.pending_scroll_recheck_after_layout = false;
         self.reveal_scrollbar(cx);
         cx.notify();
+    }
+
+    /// 触摸拖动滚动条：按窗口纵坐标换算到滚动轨道坐标并更新滑块位置。
+    pub(crate) fn update_scrollbar_drag_from_screen_y(
+        &mut self,
+        screen_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let track_origin_y = f32::from(self.scroll_handle.bounds().origin.y);
+        self.update_scrollbar_drag(screen_y - track_origin_y, cx);
     }
 
     /// 更新滚动条拖拽位置并同步视口偏移。

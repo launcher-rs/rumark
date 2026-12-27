@@ -736,6 +736,19 @@ async fn touch_double_tap_enters_editing_then_single_tap_moves_caret(cx: &mut Te
         end_offset < start_offset - px(40.0),
         "拖动应滚动正文（{start_offset:?} → {end_offset:?}）"
     );
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "编辑态拖动滚动不应产生跨块选区"
+        );
+        for (index, visible_block) in editor.document.visible_blocks().iter().enumerate() {
+            let range = visible_block.entity.read(cx).selected_range.clone();
+            assert!(
+                range.is_empty(),
+                "编辑态拖动滚动不应在块内扩展文本选区：block {index} range {range:?}"
+            );
+        }
+    });
     cx.update(|window, cx| {
         assert!(
             second.read(cx).focus_handle.is_focused(window),
@@ -802,6 +815,60 @@ async fn touch_drag_scroll_does_not_focus_block(cx: &mut TestAppContext) {
             editor.read(cx).focused_edit_target(window, cx).is_none(),
             "拖动滚动后不应有块聚焦"
         );
+    });
+}
+
+/// 触摸拖动用于滚动正文，不应在拖动过程中扩展文本/跨块选区。
+#[rgpui::test]
+async fn touch_drag_scroll_does_not_select_text(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _edit_guard = super::touch_input::enable_touch_edit_for_test();
+    let _fling_guard = super::scroll_fling::enable_touch_fling_for_test();
+    init_editor_test_app(cx);
+    let markdown = (0..80)
+        .map(|i| format!("第 {i} 段用于滚动选词回归的正文内容，需要足够长以便检测选区变化。\n\n"))
+        .collect::<String>();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    enter_touch_browse_state(&editor, cx);
+
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: point(px(200.), px(300.)),
+        force: None,
+    });
+    for step in 1..=4 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(px(200.), px(300. - step as f32 * 25.0)),
+            force: None,
+        });
+    }
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: point(px(200.), px(200.)),
+        force: None,
+    });
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "触摸拖动滚动不应产生跨块选区"
+        );
+        for visible_block in editor.document.visible_blocks() {
+            assert!(
+                visible_block.entity.read(cx).selected_range.is_empty(),
+                "触摸拖动滚动不应在块内扩展文本选区"
+            );
+        }
     });
 }
 
@@ -6312,4 +6379,224 @@ async fn source_mode_editing_stays_raw_with_line_numbers(cx: &mut TestAppContext
         assert_eq!(source.kind(), BlockKind::Paragraph);
         assert_eq!(source.rendered_text(), "x\ny*aalpha\n\nbeta");
     });
+}
+
+/// 移动端触摸拖动滚动条：滑块热区可命中、拖动更新偏移、松手不触发惯性。
+#[rgpui::test]
+async fn touch_scrollbar_drag_scrolls_and_does_not_fling(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _fling_guard = super::scroll_fling::enable_touch_fling_for_test();
+    init_editor_test_app(cx);
+    let markdown = (0..120)
+        .map(|i| format!("第 {i} 段用于滚动条拖动测试的正文内容。\n\n"))
+        .collect::<String>();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    redraw(cx);
+    editor.update(cx, |editor, cx| editor.reveal_scrollbar(cx));
+    redraw(cx);
+    let thumb = cx
+        .debug_bounds("editor-scrollbar-thumb")
+        .expect("滚动条滑块应可见");
+    assert!(
+        f32::from(thumb.size.width) >= 28.0,
+        "移动端滑块热区应放宽到可触摸宽度，实际 {:?}",
+        thumb.size.width
+    );
+    let start = thumb.center();
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: start,
+        force: None,
+    });
+    redraw(cx);
+    assert!(
+        editor.read_with(cx, |editor, _cx| editor.scrollbar_drag.is_some()),
+        "触摸滑块应开始拖拽会话"
+    );
+    for step in 1..=3 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(start.x, start.y + px(step as f32 * 30.0)),
+            force: None,
+        });
+        redraw(cx);
+    }
+    let offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    assert!(
+        offset < px(-20.0),
+        "向下拖动滑块应滚动正文，实际偏移 {offset:?}"
+    );
+    assert!(
+        editor.read_with(cx, |editor, _cx| editor.scrollbar_drag.is_some()),
+        "拖动过程中应保持拖拽会话"
+    );
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: point(start.x, start.y + px(90.0)),
+        force: None,
+    });
+    redraw(cx);
+    assert!(
+        editor.read_with(cx, |editor, _cx| editor.scrollbar_drag.is_none()),
+        "抬手应结束滚动条拖拽"
+    );
+    assert!(
+        !editor.read_with(cx, |editor, _cx| editor.scroll_fling.is_active()),
+        "拖动滚动条松手不应触发惯性滚动"
+    );
+}
+
+/// 聚焦块滚出视口成为孤岛时，可见正文不应发生额外跳动。
+#[rgpui::test]
+async fn scrolling_past_focused_block_keeps_visible_rows_stable(cx: &mut TestAppContext) {
+    use rgpui::px;
+    init_editor_test_app(cx);
+    let mut markdown = String::new();
+    for i in 0..80 {
+        markdown.push_str(&format!("第 {i} 段用于孤岛滚动稳定性测试的正文内容。\n\n"));
+    }
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let first_id = editor.read_with(cx, |editor, _cx| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(first_id);
+        cx.notify();
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let viewport_bounds = editor.read_with(cx, |editor, _cx| editor.scroll_handle.bounds());
+    let mut previous_offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+    let mut previous_tops: std::collections::HashMap<rgpui::EntityId, f32> =
+        std::collections::HashMap::new();
+    let mut saw_island = false;
+    for step in 1..=30 {
+        editor.update(cx, |editor, cx| {
+            editor.set_vertical_scroll_offset(px(-(step as f32) * 40.0), cx);
+        });
+        redraw(cx);
+        let offset = editor.read_with(cx, |editor, _cx| editor.scroll_handle.offset().y);
+        let delta = (offset - previous_offset).as_f32();
+        let (tops, mounted_run) = editor.read_with(cx, |editor, cx| {
+            let run = editor.prev_mounted_run;
+            let mut tops = std::collections::HashMap::new();
+            for (visible_index, visible) in editor.document.visible_blocks().iter().enumerate() {
+                // 只统计本帧真正挂载的行：卸载行的 last_bounds 是上一帧残留的旧值，
+                // 拿来比较会得到虚假漂移。
+                let mounted = run.is_some_and(|run| {
+                    visible_index >= run.row_start && visible_index < run.row_end
+                });
+                if !mounted {
+                    continue;
+                }
+                if let Some(bounds) = visible.entity.read(cx).last_bounds
+                    && bounds.bottom() > viewport_bounds.top()
+                    && bounds.top() < viewport_bounds.bottom()
+                {
+                    tops.insert(visible.entity.entity_id(), bounds.top().as_f32());
+                }
+            }
+            (tops, run)
+        });
+        // 检测当前帧是否出现孤岛：首块聚焦且已滚出挂载区间。
+        if mounted_run.is_some_and(|run| run.row_start > 0) {
+            saw_island = true;
+        }
+        for (id, &top) in &tops {
+            if let Some(&old) = previous_tops.get(id) {
+                let drift = (top - old) - delta;
+                assert!(
+                    drift.abs() < 1.0,
+                    "滚动经过聚焦孤岛时可见行漂移 {drift:+.2}px（步 {step}）"
+                );
+            }
+        }
+        previous_offset = offset;
+        previous_tops = tops;
+    }
+    assert!(saw_island, "测试应覆盖聚焦块滚出挂载区间成为孤岛的情形");
+}
+
+/// 快速惯性滚动全程偏移不应反向回退，且始终停在可滚动范围内。
+#[rgpui::test]
+async fn touch_flick_offset_never_backtracks(cx: &mut TestAppContext) {
+    use rgpui::{TouchEvent, TouchId, TouchPhase, point, px};
+    let _fling_guard = super::scroll_fling::enable_touch_fling_for_test();
+    init_editor_test_app(cx);
+    let mut markdown = String::new();
+    for i in 0..60 {
+        match i % 4 {
+            0 => markdown.push_str(&format!("## 标题 {i}\n\n")),
+            1 => markdown.push_str(&format!(
+                "第 {i} 段用于惯性回退回归测试的正文内容，包含足够长的文字让它可能在窄屏换行显示。\n\n"
+            )),
+            2 => markdown.push_str(&format!("- 列表项 {i}\n- 列表项 {i} 第二项\n\n")),
+            _ => markdown.push_str(&format!("普通段落 {i}。\n\n")),
+        }
+    }
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let viewport = editor.read_with(cx, |e, _| e.scroll_handle.bounds());
+    let center_x = viewport.center().x;
+    let mut y = viewport.top() + viewport.size.height * 0.75;
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: point(center_x, y),
+        force: None,
+    });
+    redraw(cx);
+    // 连续向上快速拖动，抬手后触发惯性。
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        y -= px(70.0);
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase: TouchPhase::Moved,
+            position: point(center_x, y),
+            force: None,
+        });
+        redraw(cx);
+    }
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: point(center_x, y),
+        force: None,
+    });
+    let mut previous = editor.read_with(cx, |e, _| e.scroll_handle.offset().y);
+    let mut saw_motion = false;
+    for _ in 0..160 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        redraw(cx);
+        let current = editor.read_with(cx, |e, _| e.scroll_handle.offset().y);
+        assert!(
+            current <= previous + px(0.01),
+            "惯性滚动不应反向回退：{previous:?} → {current:?}"
+        );
+        saw_motion |= current < previous;
+        previous = current;
+        if !editor.read_with(cx, |e, _| e.scroll_fling.is_active()) {
+            break;
+        }
+    }
+    assert!(saw_motion, "抬手后应继续惯性滚动");
+    let max = editor.read_with(cx, |e, _| e.scroll_handle.max_offset().y.max(px(0.0)));
+    assert!(
+        -previous <= max + px(1.0),
+        "惯性滚动应停在可滚动范围内：偏移 {previous:?}，最大 {max:?}"
+    );
 }
