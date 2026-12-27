@@ -998,8 +998,20 @@ impl Block {
                 return;
             }
 
-            let Some(text) = item.text() else {
-                return;
+            // 优先把 `text/html` 转为 Markdown 片段：从 Rumark 或网页/富文本复制
+            // 的内容粘贴回文档时保留粗体、斜体、链接等格式，而不退化为纯文本。
+            let text = if let Some(html) = item.html() {
+                let converted = crate::import::html_to_markdown(html);
+                let trimmed = converted.trim_end_matches(['\r', '\n']).to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                trimmed
+            } else {
+                let Some(text) = item.text() else {
+                    return;
+                };
+                text
             };
             if let Some(source) = Self::pasted_image_source_from_text(&text) {
                 let (leading, trailing) = self.paste_image_split();

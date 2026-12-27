@@ -2,7 +2,10 @@
 //!
 //! 复用共享块模型（`parse_blocks`）：一级标题切分章节，标题生成 `nav.xhtml` 目录，
 //! 本地图片读盘后按原格式放进 `OEBPS/images/` 并把引用改写为相对路径；
-//! 远程图片与 `data:` URI 保持原地址，加载失败的图片回退为替代文本。
+//! 远程图片与普通 `data:` URI 保持原地址，加载失败的图片回退为替代文本。
+//! 原生端 Mermaid SVG 与内嵌 / 本地 SVG 图片先经导出字体库栅格化为 PNG（与 PDF / DOCX
+//! 共用同一套 Android CJK 字体加载与兜底选择器），再放进 `OEBPS/images/`，避免 EPUB
+//! 阅读器不支持 SVG、`data:` URI 或丢失 SVG `<text>` 文字。
 //! 不引入额外依赖：ZIP 写入用通用依赖 `zip`，时间戳与书籍标识由 `date_time` 和内容哈希生成。
 
 use std::collections::HashMap;
@@ -235,6 +238,15 @@ impl ImageCollector {
     }
 
     fn load(&mut self, url: &str, base_dir: Option<&Path>) -> Option<String> {
+        // 原生端把内嵌 SVG 栅格化为 PNG：EPUB 阅读器常不支持 `data:image/svg+xml`
+        // 或丢失 SVG <text>，与 PDF / DOCX 保持一致的文字渲染结果。
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((rgpui::ImageFormat::Svg, bytes)) =
+            crate::components::markdown::image::parse_embedded_data_uri(url)
+        {
+            let svg = std::str::from_utf8(&bytes).ok()?;
+            return self.embed_svg_png(url, svg);
+        }
         // 远程地址与内嵌 URI 不落盘：保留原地址交给阅读器处理。
         if url.starts_with("data:") || url.starts_with("http://") || url.starts_with("https://") {
             return None;
@@ -251,23 +263,46 @@ impl ImageCollector {
             let extension = Path::new(url)
                 .extension()
                 .map(|ext| ext.to_string_lossy().to_ascii_lowercase())?;
+            // 本地 .svg 同样栅格化：<img src="*.svg"> 在 EPUB 阅读器中兼容性差。
+            if extension == "svg" {
+                let svg = std::str::from_utf8(&bytes).ok()?;
+                return self.embed_svg_png(url, svg);
+            }
             let (media_type, extension) = match extension.as_str() {
                 "png" => ("image/png", "png"),
                 "jpg" | "jpeg" => ("image/jpeg", "jpg"),
                 "gif" => ("image/gif", "gif"),
-                "svg" => ("image/svg+xml", "svg"),
                 "webp" => ("image/webp", "webp"),
                 "bmp" => ("image/bmp", "bmp"),
                 _ => return None,
             };
-            let href = format!("images/image-{}.{extension}", self.items.len() + 1);
-            self.items.push(EpubImage {
-                href: href.clone(),
-                media_type,
-                bytes,
-            });
-            Some(href)
+            Some(self.push_image(extension, media_type, bytes))
         }
+    }
+
+    /// 把已解码的字节收进 `OEBPS/images/`，返回章节内相对路径。
+    #[cfg(not(target_family = "wasm"))]
+    fn push_image(&mut self, extension: &str, media_type: &'static str, bytes: Vec<u8>) -> String {
+        let href = format!("images/image-{}.{extension}", self.items.len() + 1);
+        self.items.push(EpubImage {
+            href: href.clone(),
+            media_type,
+            bytes,
+        });
+        href
+    }
+
+    /// 用导出字体库把 SVG 栅格化为 PNG 并收进归档；同一缓存键只栅格化一次。
+    #[cfg(not(target_family = "wasm"))]
+    fn embed_svg_png(&mut self, cache_key: &str, svg: &str) -> Option<String> {
+        let key = format!("svg-png:{cache_key}");
+        if let Some(cached) = self.by_source.get(&key) {
+            return cached.clone();
+        }
+        let resolved = super::mermaid::svg_to_png_bytes(svg, 2.0)
+            .map(|png| self.push_image("png", "image/png", png));
+        self.by_source.insert(key, resolved.clone());
+        resolved
     }
 }
 
@@ -323,8 +358,19 @@ impl Renderer<'_> {
                 out.push_str("</code></pre>\n");
             }
             Block::Mermaid(code) => {
-                // 有已渲染的 SVG 就内嵌（EPUB3 的 XHTML 支持内联 SVG），否则保留等宽源码。
+                // 有已渲染的 SVG 就输出：原生端栅格化为 PNG（保住 <text> 与阅读器兼容性），
+                // Web 端内联 SVG（浏览器自带字体）；没有 SVG 时保留等宽源码。
                 if let Some(svg) = self.mermaid.get(code.trim()) {
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(href) = self
+                        .images
+                        .embed_svg_png(&format!("mermaid:{}", code.trim()), svg)
+                    {
+                        out.push_str("<div class=\"mermaid\"><img src=\"");
+                        out.push_str(&escape_xml(&href));
+                        out.push_str("\" alt=\"Mermaid\"/></div>\n");
+                        return;
+                    }
                     out.push_str("<div class=\"mermaid\">");
                     out.push_str(svg);
                     out.push_str("</div>\n");
@@ -768,6 +814,7 @@ mod tests {
         assert!(second.contains("<th>A</th>"));
     }
 
+    #[cfg(target_family = "wasm")]
     #[test]
     fn mermaid_svg_is_inlined_when_provided() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>";
@@ -779,6 +826,57 @@ mod tests {
         let chapter = read_entry(&bytes, "OEBPS/text/chapter-1.xhtml").expect("章节存在");
         assert!(chapter.contains(svg), "chapter: {chapter}");
         assert!(!chapter.contains("language-mermaid"), "chapter: {chapter}");
+    }
+
+    /// 原生端 EPUB 的 Mermaid / 内嵌 SVG 必须栅格化为 PNG，文字经导出字体库渲染，
+    /// 不再把 SVG 或 `data:image/svg+xml` 交给阅读器碰运气。
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "export-pdf", feature = "export-docx")
+    ))]
+    #[test]
+    fn epub_rasterizes_mermaid_and_embedded_svg_with_text() {
+        use base64::Engine as _;
+
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#5B8DEF"/><text x="60" y="36" font-family="__missing_cjk__,sans-serif" font-size="16" fill="#FFFFFF" text-anchor="middle">SVG</text></svg>"##;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+        );
+        let mut mermaid = MermaidSvgs::new();
+        mermaid.insert("flowchart TD\n  A --> B".to_string(), svg.to_string());
+        let markdown = format!("```mermaid\nflowchart TD\n  A --> B\n```\n\n![内嵌 SVG]({uri})\n");
+        let bytes = render_epub_bytes_with_mermaid(&markdown, &sample_options(), &mermaid)
+            .expect("导出成功");
+        let chapter = read_entry(&bytes, "OEBPS/text/chapter-1.xhtml").expect("章节存在");
+        assert!(chapter.contains("images/image-1.png"), "chapter: {chapter}");
+        assert!(chapter.contains("images/image-2.png"), "chapter: {chapter}");
+        assert!(
+            !chapter.contains("data:image/svg+xml"),
+            "chapter: {chapter}"
+        );
+        assert!(!chapter.contains("<svg"), "chapter: {chapter}");
+        assert!(!chapter.contains("language-mermaid"), "chapter: {chapter}");
+        let opf = read_entry(&bytes, "OEBPS/content.opf").expect("opf 存在");
+        assert!(opf.contains("href=\"images/image-1.png\" media-type=\"image/png\""));
+        assert!(opf.contains("href=\"images/image-2.png\" media-type=\"image/png\""));
+
+        for name in ["OEBPS/images/image-1.png", "OEBPS/images/image-2.png"] {
+            let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).expect("合法 zip");
+            let mut entry = archive.by_name(name).expect("PNG 存在");
+            let mut png = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut png).expect("读 PNG");
+            assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "应为 PNG");
+            let rgba = image::load_from_memory(&png)
+                .expect("PNG 可解码")
+                .to_rgba8();
+            let background = rgba.get_pixel(0, 0).0;
+            assert!(
+                rgba.pixels()
+                    .any(|pixel| pixel.0 != background && pixel.0[3] > 0),
+                "{name} 应有文字像素"
+            );
+        }
     }
 
     #[test]

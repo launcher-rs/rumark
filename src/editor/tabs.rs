@@ -12,12 +12,49 @@ use std::path::{Path, PathBuf};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
 
+#[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+use super::tab_drag::{self, TabDragPayload};
 use super::{Editor, PendingReveal, workspace::WorkspacePanelSection};
 use crate::i18n::I18nSnapshot;
 use crate::theme::ThemeDimensions;
 
 /// 标签栏高度（像素）。
 const TAB_BAR_HEIGHT: f32 = 34.0;
+
+/// 桌面端标签重排的位移动画状态：记录刚发生位置变化的标签起始偏移，
+/// 渲染时由 `with_animation` 在 140ms 内插值到 0，避免拖拽时标签瞬间跳位。
+#[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+#[derive(Default)]
+struct TabStripMotion {
+    seq: u64,
+    offsets: Vec<(EntityId, f32)>,
+}
+
+#[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+impl TabStripMotion {
+    /// 近似单个标签宽度，用于估算重排时的起始偏移（真实宽度随标题变化）。
+    const APPROX_TAB_WIDTH: f32 = 180.0;
+
+    fn record_move(&mut self, from: usize, to: usize, tabs: &[Entity<Editor>]) {
+        self.seq += 1;
+        self.offsets.clear();
+        let width = Self::APPROX_TAB_WIDTH;
+        for (index, editor) in tabs.iter().enumerate() {
+            let offset = if index == to {
+                (from as f32 - to as f32) * width
+            } else if from < to && index > from && index <= to {
+                width
+            } else if from > to && index >= to && index < from {
+                -width
+            } else {
+                0.0
+            };
+            if offset.abs() > 0.5 {
+                self.offsets.push((editor.entity_id(), offset));
+            }
+        }
+    }
+}
 
 /// 子标签发给宿主 [`EditorTabs`] 的事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,17 +85,19 @@ pub(crate) struct EditorTabs {
     /// 窗口级工作区侧栏开关：切换标签时保持一致。
     workspace_is_open: bool,
     workspace_panel_section: WorkspacePanelSection,
+    /// 拖拽重排/合并进来的标签动画状态（仅桌面）。
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    tab_motion: TabStripMotion,
+    /// 最近通过拆分/合并接管的标签实体，渲染时做淡入滑入动画。
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    adopted_entities: Vec<(EntityId, u64)>,
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    adopted_seq: u64,
 }
 
 impl EditorTabs {
-    /// 以首个标签内容创建普通多标签窗口（打开单个文件或空白窗口，无工作区）。
-    pub(crate) fn new(
-        window_handle: AnyWindowHandle,
-        markdown: String,
-        file_path: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut tabs_state = Self {
+    fn empty(window_handle: AnyWindowHandle) -> Self {
+        Self {
             tabs: Vec::new(),
             tab_subscriptions: Vec::new(),
             active: 0,
@@ -68,8 +107,35 @@ impl EditorTabs {
             workspace_root: None,
             workspace_is_open: false,
             workspace_panel_section: WorkspacePanelSection::Files,
-        };
+            #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+            tab_motion: TabStripMotion::default(),
+            #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+            adopted_entities: Vec::new(),
+            #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+            adopted_seq: 0,
+        }
+    }
+
+    /// 以首个标签内容创建普通多标签窗口（打开单个文件或空白窗口，无工作区）。
+    pub(crate) fn new(
+        window_handle: AnyWindowHandle,
+        markdown: String,
+        file_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tabs_state = Self::empty(window_handle);
         tabs_state.push_child_editor(cx, |cx| Editor::from_markdown(cx, markdown, file_path));
+        tabs_state
+    }
+
+    /// 以迁移过来的子编辑器创建多标签窗口（标签拆分），完整保留其编辑状态。
+    pub(crate) fn from_editor(
+        window_handle: AnyWindowHandle,
+        editor: Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tabs_state = Self::empty(window_handle);
+        tabs_state.adopt_editor(editor, cx);
         tabs_state
     }
 
@@ -164,8 +230,7 @@ impl EditorTabs {
         self.tabs[self.active].clone()
     }
 
-    /// 当前激活标签下标（测试与断言用）。
-    #[cfg(test)]
+    /// 当前激活标签下标。
     pub(crate) fn active_index(&self) -> usize {
         self.active
     }
@@ -234,6 +299,41 @@ impl EditorTabs {
         editor
     }
 
+    /// 接管一个已存在的子编辑器实体（标签拆分 / 窗口合并），重建宿主指向与订阅。
+    fn adopt_editor(&mut self, editor: Entity<Editor>, cx: &mut Context<Self>) {
+        let host_weak = cx.weak_entity();
+        let workspace_root = self.workspace_root.clone();
+        let workspace_is_open = self.workspace_is_open;
+        let workspace_panel_section = self.workspace_panel_section;
+        editor.update(cx, |editor, cx| {
+            editor.tabs_host = Some(host_weak);
+            editor.close_guard_installed = true;
+            editor.workspace.root = workspace_root;
+            editor.workspace.is_open = workspace_is_open;
+            editor.workspace.panel_section = workspace_panel_section;
+            cx.notify();
+        });
+        let subscriptions = vec![
+            cx.observe(&editor, |_this, _editor, cx| cx.notify()),
+            cx.subscribe(
+                &editor,
+                |this, emitter, event: &EditorTabEvent, cx| match event {
+                    EditorTabEvent::CloseTabConfirmed => {
+                        this.remove_tab_entity(&emitter, cx);
+                    }
+                },
+            ),
+        ];
+        self.tabs.push(editor.clone());
+        self.tab_subscriptions.push(subscriptions);
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        {
+            self.adopted_seq += 1;
+            self.adopted_entities
+                .push((editor.entity_id(), self.adopted_seq));
+        }
+    }
+
     /// 当前是否有标签正在显示未保存/替换/新建确认对话框。
     ///
     /// 框架对话框挂在窗口 `Root` 上，确认按钮闭包又捕获具体子实体；在确认完成前
@@ -292,8 +392,14 @@ impl EditorTabs {
         cx.notify();
     }
 
+    /// 桌面端标签总数（供拖拽会话查询）。
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    pub(crate) fn tab_count_desktop(&self) -> usize {
+        self.tabs.len()
+    }
+
     /// Move a tab and keep the same document active after its index changes.
-    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    pub(crate) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
@@ -310,6 +416,134 @@ impl EditorTabs {
         } else {
             self.active
         };
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        self.tab_motion.record_move(from, to, &self.tabs);
+        cx.notify();
+    }
+
+    /// 同文件已在别处打开时按单实例规则收口：移除干净源标签、保留脏标签并提示，
+    /// 延后激活已打开该文件的窗口与标签。返回 true 表示已接管，调用方不再迁移/拆窗。
+    #[cfg(all(
+        not(feature = "tui"),
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    fn activate_existing_document_for_tab(
+        &mut self,
+        index: usize,
+        existing_window: AnyWindowHandle,
+        existing_entity: Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let dragged = self.tabs[index].clone();
+        let dirty = dragged.read_with(cx, |editor, _| editor.document_dirty);
+        if !dirty {
+            self.remove_tab_at(index, cx);
+        }
+        let source = self.window_handle;
+        cx.defer(move |app| {
+            crate::app_menu::activate_open_document(&existing_window, &existing_entity, app);
+            if dirty {
+                let _ = source.update(app, |_, window, cx| {
+                    let i18n = cx.global::<crate::i18n::I18nManager>().snapshot();
+                    let title = i18n.t("tab_drag_dirty_kept_title", &[]);
+                    let detail = i18n.t("tab_drag_dirty_kept_detail", &[]);
+                    let ok = i18n.t("dialog_ok", &[]);
+                    let buttons = [ok.as_str()];
+                    let prompt =
+                        window.prompt(PromptLevel::Info, &title, Some(&detail), &buttons, cx);
+                    cx.spawn(async move |_| {
+                        let _ = prompt.await;
+                    })
+                    .detach();
+                });
+            }
+        });
+        cx.notify();
+        true
+    }
+
+    /// 把单个标签（连同编辑器完整状态）迁移到目标窗口并激活，用于拖拽合并。
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    pub(crate) fn move_tab_to_window(
+        &mut self,
+        index: usize,
+        target: WindowHandle<EditorTabs>,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::config::EditorSettings::multi_tab_enabled(cx)
+            || AnyWindowHandle::from(target) == self.window_handle
+            || self.modal_confirm_open(cx)
+            || index >= self.tabs.len()
+        {
+            return;
+        }
+        // 打开与拖动保持同一单实例规则：同文件已在别处打开时只激活它，不重复迁入。
+        let dragged = self.tabs[index].clone();
+        let path = dragged.read_with(cx, |editor, _| editor.file_path.clone());
+        if let Some(path) = path
+            && let Some((existing_window, existing_entity)) =
+                crate::app_menu::find_open_document_readonly(
+                    cx,
+                    &path,
+                    Some(self.window_handle),
+                    Some(dragged.entity_id()),
+                )
+        {
+            self.activate_existing_document_for_tab(index, existing_window, existing_entity, cx);
+            return;
+        }
+        let target_blocked = target
+            .read_with(cx, |tabs, _| tabs.modal_confirm_open(cx))
+            .unwrap_or(true);
+        if target_blocked {
+            return;
+        }
+        let editor = self.tabs.remove(index);
+        let subscriptions = self.tab_subscriptions.remove(index);
+        let adopted = target
+            .update(cx, |target_tabs, window, cx| {
+                if target_tabs.modal_confirm_open(cx) {
+                    return false;
+                }
+                let new_index = target_tabs.tabs.len();
+                target_tabs.adopt_editor(editor.clone(), cx);
+                target_tabs.set_active_tab(new_index, window, cx);
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false);
+        if !adopted {
+            self.tabs.insert(index, editor);
+            self.tab_subscriptions.insert(index, subscriptions);
+            return;
+        }
+
+        if self.tabs.is_empty() {
+            let handle = self.window_handle;
+            cx.defer(move |app| {
+                let _ = handle.update(app, |_root, window, _app| window.remove_window());
+            });
+            cx.notify();
+            return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        let active = self.tabs[self.active].clone();
+        let handle = self.window_handle;
+        cx.defer(move |app| {
+            let is_dirty = active.read_with(app, |editor, _| editor.document_dirty);
+            active.update(app, |editor, cx| {
+                editor.prepare_tab_activate_focus_only(cx);
+                cx.notify();
+            });
+            let _ = handle.update(app, |_root, window, _app| {
+                window.set_window_edited(is_dirty);
+            });
+        });
         cx.notify();
     }
 
@@ -412,6 +646,36 @@ impl EditorTabs {
                 editor.apply_pending_reveal(cx);
             });
             return;
+        }
+        // 与文件拖动共用单实例规则：同文件已在其它窗口打开时，激活那个窗口，不另开标签。
+        #[cfg(all(
+            not(feature = "tui"),
+            not(target_os = "android"),
+            not(target_family = "wasm")
+        ))]
+        {
+            let existing = crate::app_menu::find_open_document_readonly(
+                cx,
+                &path,
+                Some(window.window_handle()),
+                None,
+            );
+            if let Some((existing_window, existing_entity)) = existing {
+                cx.defer(move |app| {
+                    crate::app_menu::activate_open_document(
+                        &existing_window,
+                        &existing_entity,
+                        app,
+                    );
+                    if let Some(reveal) = reveal {
+                        existing_entity.update(app, |editor, cx| {
+                            editor.pending_reveal = Some(reveal);
+                            editor.apply_pending_reveal(cx);
+                        });
+                    }
+                });
+                return;
+            }
         }
         let reuse_active =
             self.tabs[self.active].read_with(cx, |editor, cx| editor.is_blank_document(cx));
@@ -699,6 +963,228 @@ impl EditorTabs {
         false
     }
 
+    /// 把指定标签连同编辑器状态（块树、撤销栈、光标、脏标记）迁移到独立新窗口。
+    pub(crate) fn detach_tab_to_new_window(
+        &mut self,
+        index: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        self.detach_tab_to_new_window_at(index, None, _window, cx);
+        #[cfg(any(feature = "tui", target_os = "android"))]
+        self.detach_tab_to_new_window_inner(index, None, _window, cx);
+    }
+
+    /// 同 `detach_tab_to_new_window`，但允许指定新窗口的屏幕左上角（拖拽拆出时使用）。
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    pub(crate) fn detach_tab_to_new_window_at(
+        &mut self,
+        index: usize,
+        preferred_origin: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = window;
+        self.detach_tab_to_new_window_inner(index, preferred_origin, window, cx);
+    }
+
+    fn detach_tab_to_new_window_inner(
+        &mut self,
+        index: usize,
+        preferred_origin: Option<Point<Pixels>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::config::EditorSettings::multi_tab_enabled(cx)
+            || self.tabs.len() < 2
+            || self.modal_confirm_open(cx)
+            || index >= self.tabs.len()
+        {
+            return;
+        }
+        // 与打开文件共用单实例规则：同文件已在别处打开时只激活它，不拆出第二个窗口。
+        #[cfg(all(
+            not(feature = "tui"),
+            not(target_os = "android"),
+            not(target_family = "wasm")
+        ))]
+        {
+            let dragged = self.tabs[index].clone();
+            let path = dragged.read_with(cx, |editor, _| editor.file_path.clone());
+            if let Some(path) = path
+                && let Some((existing_window, existing_entity)) =
+                    crate::app_menu::find_open_document_readonly(
+                        cx,
+                        &path,
+                        Some(self.window_handle),
+                        Some(dragged.entity_id()),
+                    )
+            {
+                self.activate_existing_document_for_tab(
+                    index,
+                    existing_window,
+                    existing_entity,
+                    cx,
+                );
+                return;
+            }
+        }
+        let editor = self.tabs.remove(index);
+        self.tab_subscriptions.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        let active = self.tabs[self.active].clone();
+        let source_handle = self.window_handle;
+        let is_dirty = active.read_with(cx, |editor, _| editor.document_dirty);
+        cx.defer(move |app| {
+            active.update(app, |editor, cx| {
+                editor.prepare_tab_activate_focus_only(cx);
+                cx.notify();
+            });
+            let _ = source_handle.update(app, |_root, window, _app| {
+                window.set_window_edited(is_dirty);
+            });
+        });
+        cx.notify();
+
+        let bounds = match preferred_origin {
+            Some(origin) => Bounds {
+                origin,
+                size: size(px(1080.), px(720.)),
+            },
+            None => Bounds::centered(None, size(px(1080.), px(720.)), cx),
+        };
+        let handle = cx
+            .open_window(
+                crate::app_menu::rumark_window_options(bounds),
+                move |window, cx| {
+                    let window_handle = window.window_handle();
+                    cx.new(move |cx| EditorTabs::from_editor(window_handle, editor, cx))
+                },
+            )
+            .unwrap();
+        let _ = handle.update(cx, |tabs, window, cx| {
+            window.activate_window();
+            tabs.force_install_close_guard(window, cx);
+            tabs.active_editor_entity().update(cx, |editor, cx| {
+                editor.prepare_tab_activate_focus_only(cx);
+                cx.notify();
+            });
+        });
+    }
+
+    /// 把当前窗口的全部标签迁移进目标窗口并关闭当前窗口。
+    pub(crate) fn merge_into_window(
+        &mut self,
+        target: WindowHandle<EditorTabs>,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::config::EditorSettings::multi_tab_enabled(cx)
+            || AnyWindowHandle::from(target) == self.window_handle
+            || self.modal_confirm_open(cx)
+        {
+            return;
+        }
+        let target_blocked = target
+            .read_with(cx, |tabs, _| tabs.modal_confirm_open(cx))
+            .unwrap_or(true);
+        if target_blocked {
+            return;
+        }
+        // 与打开文件保持同一单实例规则：目标窗口已打开的同路径标签不再重复迁入；
+        // 若源标签有未保存修改则留在源窗口，避免静默丢弃。
+        let target_paths: Vec<PathBuf> = target
+            .read_with(cx, |tabs, _| tabs.all_editor_entities())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|editor| editor.read_with(cx, |e, _| e.file_path.clone()))
+            .collect();
+        let mut editors_to_adopt = Vec::new();
+        let mut kept_indices = Vec::new();
+        for (index, editor) in self.tabs.iter().enumerate() {
+            let path = editor.read_with(cx, |e, _| e.file_path.clone());
+            let duplicate = path
+                .as_ref()
+                .is_some_and(|path| target_paths.contains(path));
+            if duplicate && !editor.read_with(cx, |e, _| e.document_dirty) {
+                continue;
+            }
+            if duplicate {
+                kept_indices.push(index);
+            } else {
+                editors_to_adopt.push(editor.clone());
+            }
+        }
+        let active_editor = self.tabs[self.active].clone();
+        let active_path = active_editor.read_with(cx, |e, _| e.file_path.clone());
+        let merged = target
+            .update(cx, |target_tabs, window, cx| {
+                if target_tabs.modal_confirm_open(cx) {
+                    return false;
+                }
+                // 工作区是窗口级概念，合并只迁移标签，目标窗口的工作区保持不变。
+                for editor in editors_to_adopt.clone() {
+                    target_tabs.adopt_editor(editor, cx);
+                }
+                let activate = editors_to_adopt
+                    .iter()
+                    .find(|editor| editor.entity_id() == active_editor.entity_id())
+                    .cloned()
+                    .or_else(|| {
+                        active_path.as_ref().and_then(|path| {
+                            target_tabs
+                                .all_editor_entities()
+                                .into_iter()
+                                .find(|editor| {
+                                    editor.read_with(cx, |e, _| e.file_path.as_ref() == Some(path))
+                                })
+                        })
+                    });
+                if let Some(activate) = activate
+                    && let Some(index) = target_tabs.tab_index_of(&activate)
+                {
+                    target_tabs.set_active_tab(index, window, cx);
+                }
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false);
+        if !merged {
+            return;
+        }
+        if !kept_indices.is_empty() {
+            let subscriptions = std::mem::take(&mut self.tab_subscriptions);
+            let mut remaining_tabs = Vec::new();
+            let mut remaining_subscriptions = Vec::new();
+            for (index, subscription) in subscriptions.into_iter().enumerate() {
+                if kept_indices.contains(&index) {
+                    remaining_tabs.push(self.tabs[index].clone());
+                    remaining_subscriptions.push(subscription);
+                }
+            }
+            self.tabs = remaining_tabs;
+            self.tab_subscriptions = remaining_subscriptions;
+            self.active = 0;
+            cx.notify();
+            return;
+        }
+        // 源窗口释放旧标签的订阅，放一个干净空白标签占位，等下一帧移除窗口，
+        // 避免关闭守卫把已经迁移过去的脏标签再弹一次保存确认。
+        self.tabs.clear();
+        self.tab_subscriptions.clear();
+        self.active = 0;
+        self.push_child_editor(cx, |cx| Editor::from_markdown(cx, String::new(), None));
+        let source_handle = self.window_handle;
+        cx.defer(move |app| {
+            let _ = source_handle.update(app, |_root, window, _app| window.remove_window());
+        });
+        cx.notify();
+    }
+
     /// 建窗后立即安装窗口级关闭守卫（不必等首帧 render）。
     pub(crate) fn force_install_close_guard(
         &mut self,
@@ -706,6 +1192,8 @@ impl EditorTabs {
         cx: &mut Context<Self>,
     ) {
         self.install_window_close_guard(window, cx);
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        tab_drag::note_window_bounds(window.window_handle(), window.bounds(), cx);
     }
 
     fn install_window_close_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -717,6 +1205,15 @@ impl EditorTabs {
             host.update(cx, |host, cx| host.on_window_should_close(window, cx))
                 .unwrap_or(true)
         });
+        let handle = window.window_handle();
+        crate::editor::window_order::WindowActivationOrder::note(handle, cx);
+        cx.observe_window_activation(window, move |_this, window, cx| {
+            let active = window.window_handle();
+            if cx.active_window() == Some(active) {
+                crate::editor::window_order::WindowActivationOrder::note(active, cx);
+            }
+        })
+        .detach();
         self.close_guard_installed = true;
     }
 }
@@ -742,7 +1239,8 @@ impl Render for EditorTabs {
                 .bg(theme.background)
                 .into_any_element(),
         };
-        div()
+        #[allow(unused_mut)]
+        let mut root = div()
             .w_full()
             .h_full()
             .flex()
@@ -750,7 +1248,33 @@ impl Render for EditorTabs {
             .bg(theme.background)
             .child(content)
             .on_action(cx.listener(Self::on_select_next_tab_action))
-            .on_action(cx.listener(Self::on_select_previous_tab_action))
+            .on_action(cx.listener(Self::on_select_previous_tab_action));
+
+        // 拖拽时框架因 SetCapture 把鼠标事件持续派发给源窗口；通过零尺寸桥接元素
+        // 在 paint 阶段注册窗口级 Capture 监听器，目标窗口只负责按全局状态绘制高亮。
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        {
+            tab_drag::note_window_bounds(window.window_handle(), window.bounds(), cx);
+            root = root.child(tab_drag::TabDragMouseBridge::new(cx.weak_entity()));
+        }
+
+        #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+        {
+            let handle = window.window_handle();
+            if tab_drag::is_merge_target(handle, cx) || tab_drag::is_detach_source(handle, cx) {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border(px(2.0))
+                        .border_color(theme.accent),
+                );
+            }
+            if let Some(badge) = tab_drag::render_drop_badge(handle, cx) {
+                root = root.child(badge);
+            }
+        }
+        root
     }
 }
 
@@ -903,7 +1427,18 @@ pub(crate) fn render_tab_strip(
     cx: &App,
 ) -> AnyElement {
     let d = &ThemeDimensions::DEFAULT;
-    let (active, labels, dirty_flags, scroll_handle) = {
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    let (motion_seq, motion_offsets, adopted_entities, source_window, source_tab_count) = {
+        let tabs = host.read(cx);
+        (
+            tabs.tab_motion.seq,
+            tabs.tab_motion.offsets.clone(),
+            tabs.adopted_entities.clone(),
+            tabs.window_handle,
+            tabs.tabs.len(),
+        )
+    };
+    let (active, labels, dirty_flags, _tab_ids, _tab_paths, scroll_handle) = {
         let tabs = host.read(cx);
         // 本函数在激活子编辑器的 render 内调用，子实体此刻已被可变借用，绝不能对 active 再 read。
         let active_index = tabs.active;
@@ -932,7 +1467,15 @@ pub(crate) fn render_tab_strip(
                 }
             })
             .collect::<Vec<_>>();
-        (active_index, labels, dirty_flags, tabs.tab_scroll.clone())
+        let tab_ids: Vec<EntityId> = tabs.tabs.iter().map(|editor| editor.entity_id()).collect();
+        (
+            active_index,
+            labels,
+            dirty_flags,
+            tab_ids,
+            paths,
+            tabs.tab_scroll.clone(),
+        )
     };
 
     let is_tui = cfg!(feature = "tui");
@@ -946,6 +1489,7 @@ pub(crate) fn render_tab_strip(
             let host_select = host.clone();
             let host_close = host.clone();
             let host_middle_close = host.clone();
+            #[cfg(any(feature = "tui", target_os = "android"))]
             let host_drop = host.clone();
             let fg = if is_active {
                 theme.foreground
@@ -953,8 +1497,9 @@ pub(crate) fn render_tab_strip(
                 theme.muted_foreground
             };
 
-            div()
+            let tab_div = div()
                 .id(("editor-tab", index))
+                .debug_selector(move || format!("editor-tab-{index}"))
                 .h_full()
                 .max_w(px(230.0))
                 .flex_shrink_0()
@@ -996,7 +1541,7 @@ pub(crate) fn render_tab_strip(
                         .min_w(px(0.0))
                         .truncate()
                         .text_size(px(12.5))
-                        .child(label),
+                        .child(label.clone()),
                 )
                 .child(
                     div()
@@ -1026,22 +1571,88 @@ pub(crate) fn render_tab_strip(
                             });
                         }),
                 )
-                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                    host_select.update(cx, |host, cx| {
-                        host.set_active_tab(index, window, cx);
-                    });
+                // 桌面端用 on_click 切换标签：按下时立刻切会触发整帧重绘，
+                // 打断从非激活标签起拖的拖拽会话；点击（未拖动）才切换。
+                .when(cfg!(any(feature = "tui", target_os = "android")), |this| {
+                    let host = host_select.clone();
+                    this.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                        host.update(cx, |host, cx| {
+                            host.set_active_tab(index, window, cx);
+                        });
+                    })
                 })
                 .on_mouse_down(MouseButton::Middle, move |_event, window, cx| {
                     cx.stop_propagation();
                     host_middle_close.update(cx, |host, cx| {
                         host.request_close_tab_index(index, window, cx);
                     });
-                })
-                .on_drag(index, |_, _, _, cx| cx.new(|_| Empty))
-                .on_drop(move |from: &usize, _window, cx| {
-                    host_drop.update(cx, |host, cx| host.move_tab(*from, index, cx));
-                })
-                .into_any_element()
+                });
+
+            #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+            {
+                let accent = theme.accent;
+                let host_click = host_select.clone();
+                let tab_div = tab_div
+                    .on_click(move |_event, window, cx| {
+                        host_click.update(cx, |host, cx| {
+                            host.set_active_tab(index, window, cx);
+                        });
+                    })
+                    .on_drag(
+                        TabDragPayload {
+                            source: source_window,
+                            index,
+                            label: label.clone(),
+                            path: _tab_paths.get(index).cloned().flatten(),
+                        },
+                        move |payload, _, window, cx| {
+                            tab_drag::begin_tab_drag(payload.clone(), source_tab_count, window, cx)
+                        },
+                    )
+                    .drag_over::<TabDragPayload>(move |style, _, _, cx| {
+                        tab_drag::note_hovered_tab(index, cx);
+                        style.border_color(accent)
+                    });
+                let shift = motion_offsets
+                    .iter()
+                    .find(|(candidate, _)| *candidate == _tab_ids[index])
+                    .map(|(_, offset)| *offset)
+                    .unwrap_or(0.0);
+                let adopted = adopted_entities
+                    .iter()
+                    .find(|(candidate, _)| *candidate == _tab_ids[index])
+                    .map(|(_, seq)| *seq);
+                if shift.abs() > 0.5 {
+                    tab_div
+                        .with_animation(
+                            format!("tab-reorder-{motion_seq}-{index}"),
+                            Animation::new(std::time::Duration::from_millis(140))
+                                .with_easing(ease_out_cubic),
+                            move |this, delta| this.left(px(shift * (1.0 - delta))),
+                        )
+                        .into_any_element()
+                } else if let Some(adopt_seq) = adopted {
+                    tab_div
+                        .with_animation(
+                            format!("tab-adopt-{adopt_seq}-{index}"),
+                            Animation::new(std::time::Duration::from_millis(180))
+                                .with_easing(ease_out_cubic),
+                            |this, delta| this.opacity(delta).top(px(-6.0 * (1.0 - delta))),
+                        )
+                        .into_any_element()
+                } else {
+                    tab_div.into_any_element()
+                }
+            }
+            #[cfg(any(feature = "tui", target_os = "android"))]
+            {
+                tab_div
+                    .on_drag(index, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drop(move |from: &usize, _window, cx| {
+                        host_drop.update(cx, |host, cx| host.move_tab(*from, index, cx));
+                    })
+                    .into_any_element()
+            }
         })
         .collect();
 
@@ -1110,7 +1721,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use rgpui::{ClickEvent, TestAppContext, WindowExt as _, WindowHandle};
+    use rgpui::{AnyWindowHandle, ClickEvent, TestAppContext, WindowExt as _, WindowHandle};
 
     use crate::app_menu::open_editor_window;
     use crate::components::{CloseWindow, NewDocument, SelectNextTab, SelectPreviousTab};
@@ -1660,5 +2271,628 @@ mod tests {
         assert_eq!(picked.len(), 1);
         assert!(picked[0].path().ends_with("cargo.toml"));
         assert!(picked[0].path().is_file());
+    }
+
+    #[rgpui::test]
+    async fn detaching_tab_moves_editor_entity_to_new_window(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first doc".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let second = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        second.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("second doc".to_string(), None, cx);
+        });
+
+        source
+            .update(cx, |tabs, window, cx| {
+                tabs.detach_tab_to_new_window(1, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(source.read_with(cx, |tabs, _| tabs.tab_count()).unwrap(), 1);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        let target = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .find(|window| *window != AnyWindowHandle::from(source))
+                .and_then(|window| window.downcast::<EditorTabs>())
+                .expect("new window should host EditorTabs")
+        });
+        assert_eq!(target.read_with(cx, |tabs, _| tabs.tab_count()).unwrap(), 1);
+        let moved = target
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        assert_eq!(moved.entity_id(), second.entity_id());
+        moved.read_with(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "second doc");
+        });
+    }
+
+    #[rgpui::test]
+    async fn merging_window_moves_all_tabs_into_target_and_closes_source(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "alpha".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let source_entities = source
+            .read_with(cx, |tabs, _| tabs.all_editor_entities())
+            .unwrap();
+        assert_eq!(source_entities.len(), 2);
+        let _ = cx.update(|cx| open_editor_window(cx, "target".to_string(), None));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+
+        source
+            .update(cx, |tabs, _window, cx| tabs.merge_into_window(target, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        let merged = target
+            .read_with(cx, |tabs, _| tabs.all_editor_entities())
+            .unwrap();
+        assert_eq!(merged.len(), 3);
+        for entity in &source_entities {
+            assert!(
+                merged
+                    .iter()
+                    .any(|candidate| candidate.entity_id() == entity.entity_id())
+            );
+        }
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_single_tab_into_another_window_merges_only_that_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "source one".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dragged.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("dragged doc".to_string(), None, cx);
+        });
+
+        let _ = cx.update(|cx| open_editor_window(cx, "target doc".to_string(), None));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+
+        source
+            .update(cx, |tabs, _window, cx| {
+                tabs.move_tab_to_window(1, target, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(tabs.active_index(), 0);
+            })
+            .unwrap();
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_editor_entity().entity_id(), dragged.entity_id());
+            })
+            .unwrap();
+        dragged.read_with(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "dragged doc");
+        });
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn detaching_last_tab_from_multi_tab_window_moves_entity_to_new_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "alpha".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dragged.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("beta".to_string(), None, cx);
+        });
+
+        source
+            .update(cx, |tabs, window, cx| {
+                tabs.detach_tab_to_new_window_at(
+                    1,
+                    Some(rgpui::point(rgpui::px(320.0), rgpui::px(180.0))),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        let target = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .find(|window| *window != AnyWindowHandle::from(source))
+                .and_then(|window| window.downcast::<EditorTabs>())
+                .expect("detached window should host EditorTabs")
+        });
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(tabs.active_editor_entity().entity_id(), dragged.entity_id());
+            })
+            .unwrap();
+        dragged.read_with(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "beta");
+        });
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_tab_outside_window_detaches_on_mouse_up(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+
+        let selector: &'static str = Box::leak("editor-tab-1".to_string().into_boxed_str());
+        let tab = visual
+            .debug_bounds(selector)
+            .expect("tab should be visible");
+        let start = tab.center();
+        let mods = rgpui::Modifiers::none();
+        visual.simulate_mouse_down(start, rgpui::MouseButton::Left, mods);
+        visual.simulate_mouse_move(
+            rgpui::point(start.x + rgpui::px(8.0), start.y + rgpui::px(12.0)),
+            rgpui::MouseButton::Left,
+            mods,
+        );
+        visual.run_until_parked();
+        assert!(
+            visual.update(|_, cx| cx.has_global::<super::tab_drag::TabDragGlobal>()),
+            "超过阈值后应启动标签拖拽会话"
+        );
+
+        let outside = rgpui::point(rgpui::px(4000.0), rgpui::px(4000.0));
+        visual.simulate_mouse_move(outside, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.global::<super::tab_drag::TabDragGlobal>().mode),
+            super::tab_drag::TabDragMode::Detach,
+            "拖出窗口外应进入拆分模式"
+        );
+
+        visual.simulate_mouse_up(outside, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        assert!(
+            !visual.update(|_, cx| cx.has_global::<super::tab_drag::TabDragGlobal>()),
+            "释放后应清理拖拽会话"
+        );
+        assert_eq!(visual.update(|_, cx| cx.windows().len()), 2);
+        cx.update(|cx| {
+            source
+                .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+                .unwrap();
+            let target = cx
+                .windows()
+                .into_iter()
+                .find(|window| *window != AnyWindowHandle::from(source))
+                .and_then(|window| window.downcast::<EditorTabs>())
+                .expect("detached window should host EditorTabs");
+            target
+                .read_with(cx, |tabs, _| {
+                    assert_eq!(tabs.active_editor_entity().entity_id(), dragged.entity_id());
+                })
+                .unwrap();
+        });
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_tab_over_another_window_merges_on_mouse_up(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "source".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+
+        let _ = cx.update(|cx| open_editor_window(cx, "target".to_string(), None));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+        let source_any = AnyWindowHandle::from(source);
+        let target_any = AnyWindowHandle::from(target);
+
+        // 把两个窗口在屏幕上错开，让落点判定能区分「源窗口」「目标窗口」「窗口外」。
+        cx.update(|cx| {
+            let _ = source.update(cx, |_, window, _| {
+                window.set_position(rgpui::point(rgpui::px(0.0), rgpui::px(0.0)));
+                window.refresh();
+            });
+            let _ = target.update(cx, |_, window, _| {
+                window.set_position(rgpui::point(rgpui::px(1600.0), rgpui::px(100.0)));
+                window.refresh();
+            });
+        });
+        cx.run_until_parked();
+
+        let mut visual = rgpui::VisualTestContext::from_window(source_any, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let selector: &'static str = Box::leak("editor-tab-1".to_string().into_boxed_str());
+        let tab = visual
+            .debug_bounds(selector)
+            .expect("tab should be visible");
+        let start = tab.center();
+        let mods = rgpui::Modifiers::none();
+        visual.simulate_mouse_down(start, rgpui::MouseButton::Left, mods);
+        visual.simulate_mouse_move(
+            rgpui::point(start.x + rgpui::px(8.0), start.y + rgpui::px(12.0)),
+            rgpui::MouseButton::Left,
+            mods,
+        );
+        visual.run_until_parked();
+        let over_target = rgpui::point(rgpui::px(1700.0), rgpui::px(260.0));
+        visual.simulate_mouse_move(over_target, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.global::<super::tab_drag::TabDragGlobal>().mode),
+            super::tab_drag::TabDragMode::Merge(target_any),
+            "拖到另一窗口应进入合并模式"
+        );
+
+        visual.simulate_mouse_up(over_target, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_editor_entity().entity_id(), dragged.entity_id());
+            })
+            .unwrap();
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_tab_within_window_reorders_tabs_live(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let second = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        second.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("second".to_string(), None, cx);
+        });
+
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let selector0: &'static str = Box::leak("editor-tab-0".to_string().into_boxed_str());
+        let selector1: &'static str = Box::leak("editor-tab-1".to_string().into_boxed_str());
+        let tab0 = visual
+            .debug_bounds(selector0)
+            .expect("first tab should be visible");
+        let tab1 = visual
+            .debug_bounds(selector1)
+            .expect("second tab should be visible");
+        let start = tab0.center();
+        let over_second = tab1.center();
+        let mods = rgpui::Modifiers::none();
+
+        visual.simulate_mouse_down(start, rgpui::MouseButton::Left, mods);
+        visual.simulate_mouse_move(
+            rgpui::point(start.x + rgpui::px(8.0), start.y + rgpui::px(12.0)),
+            rgpui::MouseButton::Left,
+            mods,
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_move(over_second, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+        // drag_over 在 paint 阶段写入悬停下标，再推一帧鼠标移动触发实时重排。
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.simulate_mouse_move(
+            rgpui::point(over_second.x + rgpui::px(1.0), over_second.y),
+            rgpui::MouseButton::Left,
+            mods,
+        );
+        visual.run_until_parked();
+        visual.simulate_mouse_up(over_second, rgpui::MouseButton::Left, mods);
+        visual.run_until_parked();
+
+        let first_after = source
+            .read_with(cx, |tabs, _| tabs.editor_at(0).unwrap())
+            .unwrap();
+        assert_eq!(first_after.entity_id(), second.entity_id());
+        first_after.read_with(cx, |editor, cx| {
+            assert_eq!(editor.current_document_source(cx), "second");
+        });
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn clicking_inactive_tab_switches_active(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let _ = cx.update(|cx| open_editor_window(cx, "first".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            source.read_with(cx, |tabs, _| tabs.active_index()).unwrap(),
+            1
+        );
+
+        let window_handle = cx.update(|cx| cx.active_window().expect("window should be active"));
+        let mut visual = rgpui::VisualTestContext::from_window(window_handle, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let selector: &'static str = Box::leak("editor-tab-0".to_string().into_boxed_str());
+        let tab = visual
+            .debug_bounds(selector)
+            .expect("first tab should be visible");
+        visual.simulate_click(tab.center(), rgpui::Modifiers::none());
+        visual.run_until_parked();
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.active_index(), 0))
+            .unwrap();
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn opening_same_file_in_another_window_activates_existing_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let path = temp_tab_path("open-same-file");
+        let _ = cx.update(|cx| open_editor_window(cx, "shared".to_string(), Some(path.clone())));
+        cx.run_until_parked();
+        let first = active_tabs_handle(cx);
+        let first_entity = first
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+
+        let _ = cx.update(|cx| open_editor_window(cx, "other".to_string(), None));
+        cx.run_until_parked();
+        let second = active_tabs_handle(cx);
+        second
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(path.clone(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        second
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        first
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(
+                    tabs.active_editor_entity().entity_id(),
+                    first_entity.entity_id()
+                );
+            })
+            .unwrap();
+        cleanup_temp_file(&path);
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_tab_into_window_with_same_file_activates_existing_tab(
+        cx: &mut TestAppContext,
+    ) {
+        init_tabs_test_app(cx);
+        let path = temp_tab_path("drag-same-file");
+        let _ = cx.update(|cx| open_editor_window(cx, "alpha".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dragged.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("shared".to_string(), Some(path.clone()), cx);
+        });
+
+        let _ =
+            cx.update(|cx| open_editor_window(cx, "shared target".to_string(), Some(path.clone())));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+        let target_entity = target
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+
+        source
+            .update(cx, |tabs, _, cx| tabs.move_tab_to_window(1, target, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(
+                    tabs.active_editor_entity().entity_id(),
+                    target_entity.entity_id()
+                );
+            })
+            .unwrap();
+        cleanup_temp_file(&path);
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn detaching_tab_when_same_file_already_open_activates_existing_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_tabs_test_app(cx);
+        let path = temp_tab_path("detach-same-file");
+        let _ = cx.update(|cx| open_editor_window(cx, "alpha".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dragged.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("shared".to_string(), Some(path.clone()), cx);
+        });
+
+        let _ =
+            cx.update(|cx| open_editor_window(cx, "shared target".to_string(), Some(path.clone())));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+        let target_entity = target
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+
+        source
+            .update(cx, |tabs, window, cx| {
+                tabs.detach_tab_to_new_window(1, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 1);
+                assert_eq!(
+                    tabs.active_editor_entity().entity_id(),
+                    target_entity.entity_id()
+                );
+            })
+            .unwrap();
+        cleanup_temp_file(&path);
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn dragging_dirty_tab_with_same_file_keeps_unsaved_tab(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let path = temp_tab_path("drag-dirty-same-file");
+        let _ = cx.update(|cx| open_editor_window(cx, "alpha".to_string(), None));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let dragged = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        dragged.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("shared".to_string(), Some(path.clone()), cx);
+            editor.document_dirty = true;
+        });
+
+        let _ =
+            cx.update(|cx| open_editor_window(cx, "shared target".to_string(), Some(path.clone())));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+
+        source
+            .update(cx, |tabs, _, cx| tabs.move_tab_to_window(1, target, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        source
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 2))
+            .unwrap();
+        target
+            .read_with(cx, |tabs, _| assert_eq!(tabs.tab_count(), 1))
+            .unwrap();
+        cleanup_temp_file(&path);
+    }
+
+    #[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+    #[rgpui::test]
+    async fn merging_window_skips_files_already_open_in_target(cx: &mut TestAppContext) {
+        init_tabs_test_app(cx);
+        let shared = temp_tab_path("merge-shared");
+        let other = temp_tab_path("merge-other");
+        let _ = cx.update(|cx| open_editor_window(cx, "shared".to_string(), Some(shared.clone())));
+        cx.run_until_parked();
+        let source = active_tabs_handle(cx);
+        cx.update(|cx| crate::app_menu::dispatch_menu_action(&NewDocument, cx));
+        cx.run_until_parked();
+        let other_editor = source
+            .read_with(cx, |tabs, _| tabs.active_editor_entity())
+            .unwrap();
+        other_editor.update(cx, |editor, cx| {
+            editor.replace_document_from_markdown("other".to_string(), Some(other.clone()), cx);
+        });
+
+        let _ = cx
+            .update(|cx| open_editor_window(cx, "shared target".to_string(), Some(shared.clone())));
+        cx.run_until_parked();
+        let target = active_tabs_handle(cx);
+
+        source
+            .update(cx, |tabs, _, cx| tabs.merge_into_window(target, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        target
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(
+                    tabs.active_editor_entity().entity_id(),
+                    other_editor.entity_id()
+                );
+                assert!(tabs.all_editor_entities().iter().any(|editor| {
+                    editor.read_with(cx, |e, _| e.document_path() == Some(shared.as_path()))
+                }));
+            })
+            .unwrap();
+        cleanup_temp_file(&shared);
+        cleanup_temp_file(&other);
     }
 }

@@ -39,9 +39,15 @@ pub(crate) fn load_local_image_bytes(url: &str, base_dir: Option<&Path>) -> Opti
 #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
 pub(crate) fn load_image_bytes(url: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
     if url.starts_with("data:") {
-        let (_, bytes) = crate::components::markdown::image::parse_embedded_data_uri(url)?;
+        let (format, bytes) = crate::components::markdown::image::parse_embedded_data_uri(url)?;
         if bytes.len() > MAX_IMAGE_BYTES {
             return None;
+        }
+        // PDF / DOCX 只接受位图：内嵌 SVG（如 docs/image-sample.md 的示例）
+        // 先经导出字体库栅格化为 PNG，文字标签才不会在导出图里消失。
+        if format == rgpui::ImageFormat::Svg {
+            let svg = std::str::from_utf8(&bytes).ok()?;
+            return super::mermaid::svg_to_png_bytes(svg, 2.0);
         }
         return Some(bytes);
     }
@@ -111,5 +117,30 @@ mod tests {
             load_local_image_bytes("./assets/pic.png", Some(&root)).expect("should load image");
         assert_eq!(bytes, b"fake-png-bytes");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 内嵌 SVG 图片（如 docs/image-sample.md）在 PDF / DOCX 导出中应栅格化为 PNG，
+    /// 且图中的 `<text>` 必须可见，而不是只剩 alt 占位或空白图。
+    #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+    #[test]
+    fn embedded_svg_data_uri_rasterizes_with_text() {
+        use base64::Engine as _;
+
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#5B8DEF"/><text x="60" y="36" font-size="16" fill="white" text-anchor="middle">SVG</text></svg>"##;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+        );
+        let bytes = super::load_image_bytes(&uri, None).expect("内嵌 SVG 应成功栅格化");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "应为 PNG");
+        let rgba = image::load_from_memory(&bytes)
+            .expect("PNG 可解码")
+            .to_rgba8();
+        let blue = rgba.get_pixel(4, 4).0;
+        assert!(
+            rgba.pixels()
+                .any(|pixel| pixel.0[0] == 255 && pixel.0[1] == 255 && pixel.0[2] == 255),
+            "白色文字像素应可见（背景色：{blue:?}）"
+        );
     }
 }

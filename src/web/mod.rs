@@ -277,7 +277,6 @@ struct WebApp {
     lines: HtmlElement,
     chars: HtmlElement,
     words: HtmlElement,
-    reading: HtmlElement,
     file_name: HtmlElement,
     theme_toggle: HtmlElement,
     theme_popup: HtmlElement,
@@ -402,7 +401,6 @@ impl WebApp {
             lines: query_el("#lines"),
             chars: query_el("#chars"),
             words: query_el("#words"),
-            reading: query_el("#reading"),
             file_name: query_el("#file-name"),
             theme_toggle: query_el("#theme-toggle"),
             theme_popup: query_el("#theme-popup"),
@@ -2454,19 +2452,15 @@ impl WebApp {
         } else {
             markdown.lines().count()
         };
-        // 字数/字符数/阅读时长与桌面端共用 text_stats 口径，避免两端显示不一致。
+        // 字数/字符数与桌面端共用 text_stats 口径，避免两端显示不一致。
         let chars = crate::text_stats::char_count(markdown);
         let words = crate::text_stats::word_count(markdown);
-        let minutes = crate::text_stats::reading_minutes(words);
         self.lines
             .set_text_content(Some(&format!("{lines} {}", self.t("web_lines"))));
         self.chars
             .set_text_content(Some(&format!("{chars} {}", self.t("web_chars"))));
         self.words
             .set_text_content(Some(&format!("{words} {}", self.t("web_words"))));
-        self.reading.set_text_content(Some(
-            &self.t_args("web_reading_time", &[("minutes", &minutes.to_string())]),
-        ));
         let name = self
             .tabs
             .get(self.active_tab)
@@ -4423,7 +4417,6 @@ const SHELL: &str = r#"
     <span id="lines"></span>
     <span id="chars"></span>
     <span id="words"></span>
-    <span id="reading"></span>
     <span id="file-name"></span>
   </footer>
   <div class="context-menu" id="context-menu" hidden>

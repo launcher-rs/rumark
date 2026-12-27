@@ -115,6 +115,33 @@ impl Editor {
         }
 
         if let Some(path) = Self::first_dropped_markdown_path(paths.paths()) {
+            // 全局单实例：同一文件已在任意窗口/标签打开时只激活那个窗口，
+            // 避免拖入后在多个窗口同时打开、互相覆盖保存。
+            #[cfg(all(
+                not(feature = "tui"),
+                not(target_os = "android"),
+                not(target_family = "wasm")
+            ))]
+            {
+                let existing = crate::app_menu::find_open_document_readonly(
+                    cx,
+                    &path,
+                    Some(window.window_handle()),
+                    None,
+                );
+                if let Some((existing_window, existing_entity)) = existing {
+                    // 必须传入已打开该文档的窗口：activate_open_document 会在该窗口内
+                    // 定位并激活对应标签，传拖放目标窗口会导致标签找不到、界面无反应。
+                    cx.defer(move |app| {
+                        crate::app_menu::activate_open_document(
+                            &existing_window,
+                            &existing_entity,
+                            app,
+                        );
+                    });
+                    return;
+                }
+            }
             if self.is_blank_document(cx) {
                 self.request_dropped_markdown_replace(path, window, cx);
                 return;
@@ -1115,5 +1142,81 @@ mod tests {
 
         assert_eq!(cx.cx.update(|cx| cx.windows().len()), 1);
         let _ = std::fs::remove_dir_all(dropped.parent().expect("temp dir"));
+    }
+
+    /// 已打开的文件拖到未打开该文件的窗口时，应激活真正持有该文档的窗口与标签。
+    #[cfg(all(
+        not(feature = "tui"),
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    #[rgpui::test]
+    async fn dropped_file_open_in_another_window_activates_that_window_and_tab(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::tests::init_editor_test_app(cx);
+        let paths = temp_markdown_dir(&[("shared.md", "shared body"), ("other.md", "other body")]);
+        let shared = paths[0].clone();
+        let other = paths[1].clone();
+
+        // 窗口一：第二个标签载入 shared.md，便于验证激活的是该标签而非首个标签。
+        let _ =
+            cx.update(|cx| crate::app_menu::open_editor_window(cx, "first doc".to_string(), None));
+        cx.run_until_parked();
+        let first_window =
+            cx.update(|cx| cx.active_window().expect("first window should be active"));
+        let first_tabs = first_window
+            .downcast::<crate::editor::tabs::EditorTabs>()
+            .expect("window root should be EditorTabs");
+        cx.update(|cx| {
+            crate::app_menu::dispatch_menu_action(&crate::components::NewDocument, cx);
+        });
+        cx.run_until_parked();
+        first_tabs
+            .update(cx, |tabs, window, cx| {
+                tabs.open_path_in_tab(shared.clone(), window, cx);
+            })
+            .expect("first window should accept open_path_in_tab");
+        cx.run_until_parked();
+
+        // 窗口二：打开别的文档并成为当前激活窗口。
+        let second = cx.update(|cx| {
+            crate::app_menu::open_editor_window(cx, "other body".to_string(), Some(other.clone()))
+        });
+        cx.run_until_parked();
+        let second_window: rgpui::AnyWindowHandle = second.into();
+        assert_ne!(first_window, second_window);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(second_window));
+
+        // 把已在窗口一打开的 shared.md 拖到窗口二。
+        second
+            .update(cx, |editor, window, cx| {
+                editor.on_external_paths_drop(&external_paths(&shared), window, cx);
+            })
+            .expect("active editor in second window should receive drop");
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(first_window));
+        first_tabs
+            .read_with(cx, |tabs, _| {
+                assert_eq!(tabs.tab_count(), 2);
+                assert_eq!(tabs.active_index(), 1);
+                assert_eq!(
+                    tabs.active_editor_entity()
+                        .read_with(cx, |editor, _| editor.file_path.clone()),
+                    Some(shared.clone())
+                );
+            })
+            .expect("first window tabs should be readable");
+        second
+            .update(cx, |editor, _, _| {
+                assert_eq!(editor.file_path.as_deref(), Some(other.as_path()));
+            })
+            .expect("second window should stay on its own document");
+
+        let _ = crate::config::remove_recent_file(&shared);
+        let _ = crate::config::remove_recent_file(&other);
+        let _ = std::fs::remove_dir_all(shared.parent().expect("temp dir"));
     }
 }

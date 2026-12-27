@@ -588,19 +588,22 @@ impl EditorSettings {
     /// 偏好窗口当前直接写 global 并统一保存，此入口供未来独立调用（如命令行）保留。
     #[allow(dead_code)]
     pub fn set_custom_mirrors(cx: &mut App, mirrors: Vec<String>) {
+        let use_mirrors = Self::use_mirrors(cx);
+        Self::set_update_mirrors(cx, mirrors, use_mirrors);
+    }
+
+    /// 同时设置自定义镜像前缀与镜像回退开关并持久化（移动端设置页使用）。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_update_mirrors(cx: &mut App, mirrors: Vec<String>, use_mirrors: bool) {
         let table_headers_visible = Self::table_headers_visible(cx);
         let status_bar = Self::status_bar_preferences(cx);
-        let mirrors = mirrors
-            .into_iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .collect::<Vec<_>>();
+        let mirrors = mirrors_from_text(&mirrors.join("\n"));
         Self::set_global(
             cx,
             table_headers_visible,
             &status_bar,
             &mirrors,
-            Self::use_mirrors(cx),
+            use_mirrors,
             Self::multi_tab_enabled(cx),
             cx.try_global::<Self>()
                 .map(|settings| settings.snapshot_enabled)
@@ -608,6 +611,7 @@ impl EditorSettings {
         );
         if let Ok(mut preferences) = read_app_preferences() {
             preferences.custom_mirrors = mirrors;
+            preferences.use_mirrors = use_mirrors;
             let _ = save_app_preferences(&preferences);
         }
     }

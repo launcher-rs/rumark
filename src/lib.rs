@@ -37,6 +37,7 @@ mod net;
 mod page_break;
 mod path_prompt;
 mod publish;
+mod svg_fonts;
 mod text_offsets;
 mod text_stats;
 mod theme;
@@ -63,15 +64,7 @@ impl rgpui::AssetSource for AndroidSvgFontAssetSource {
             return Ok(None);
         }
         let bytes = FONT_BYTES.get_or_init(|| {
-            const CANDIDATES: &[&str] = &[
-                "/system/fonts/NotoSansCJK-Regular.ttc",
-                "/system/fonts/NotoSansSC-Regular.otf",
-                "/system/fonts/NotoSansCJKsc-Regular.otf",
-                "/system/fonts/DroidSansFallbackFull.ttf",
-                "/system/fonts/NotoSans-Regular.ttf",
-                "/system/fonts/Roboto-Regular.ttf",
-            ];
-            for candidate in CANDIDATES {
+            for candidate in crate::svg_fonts::ANDROID_SVG_FONT_CANDIDATES {
                 if let Ok(data) = std::fs::read(candidate)
                     && !data.is_empty()
                 {

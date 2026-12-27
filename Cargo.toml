@@ -1,7 +1,7 @@
 # Rumark（茹墨）：单 crate 桌面 + Web 双平台；[profile.*] 只能定义在 workspace 根。
 [package]
 name = "rumark"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Rumark（茹墨）：基于 rgpui 的块式 Markdown 编辑器"
@@ -33,10 +33,6 @@ docx-rs = { version = "0.4", optional = true }
 printpdf = { version = "0.12", default-features = false, features = ["text_layout"], optional = true }
 # 导出嵌图解码用：已在依赖树内（docx-rs/rgpui 均引入），不新增编译负担。
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
-# Mermaid 导出栅格化用：resvg/usvg 已由 rgpui 引入同一版本，显式声明仅供导出路径直接调用。
-# feature 与 rgpui 的引入口径保持一致（不额外开 svgz / writer）。
-resvg = { version = "0.48", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
-usvg = { version = "0.48", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 tree-sitter = { version = "=0.26.12", optional = true }
 tree-sitter-highlight = { version = "=0.26.12", optional = true }
 tree-sitter-rust = { version = "=0.24.2", optional = true }
@@ -86,8 +82,9 @@ gui = [
 # 导出功能按格式独立门控：最小构建用 `--no-default-features` 裁掉两者。
 export-pdf = ["dep:printpdf", "dep:image", "dep:resvg", "dep:usvg", "mermaid-render"]
 export-docx = ["dep:docx-rs", "dep:image", "dep:resvg", "dep:usvg", "mermaid-render"]
-# EPUB 导出：ZIP + XHTML 全用已有纯 Rust 依赖，无需额外 crate。
-export-epub = []
+# EPUB 导出：ZIP + XHTML 用纯 Rust；原生端把 Mermaid / 内嵌 SVG 栅格化为 PNG，
+# 避免 EPUB 阅读器不支持 SVG 或丢失 SVG <text> 文字（wasm 端不使用 resvg/usvg）。
+export-epub = ["dep:resvg", "dep:usvg"]
 code-highlight-core = ["dep:tree-sitter", "dep:tree-sitter-highlight"]
 html-native = ["dep:tree-sitter", "dep:tree-sitter-html"]
 code-highlight-official = [
@@ -130,6 +127,10 @@ tui-full = ["tui", "rgpui-platform/tui"]
 # 桌面块编辑器与平台适配：Web 端改走 src/web 的 DOM 编辑器，不需要这些依赖。
 # 注意 rgpui 在 wasm 下由下方 target 段以 default-features=false 提供（i18n 层需要）。
 base64 = "0.23"
+# Mermaid / EPUB 导出栅格化用：resvg/usvg 已由 rgpui 引入同一版本，显式声明仅供导出路径直接调用。
+# feature 与 rgpui 的引入口径保持一致（不额外开 svgz / writer）；仅原生端可用。
+resvg = { version = "0.48", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+usvg = { version = "0.48", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 uuid = "1.23"
 # bundled-themes：把 rgpui 内置的 37 套主题（Catppuccin / Gruvbox / Tokyo Night 等）
 # 编入二进制并注册到 ThemeRegistry，主题菜单与偏好设置下拉会自动列出，无需逐个内置。

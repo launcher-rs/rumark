@@ -16,6 +16,20 @@ use crate::components::{
     table_to_markdown_lines, update_entity_forgiving,
 };
 
+/// 把选区 Markdown 渲染为剪贴板 HTML 片段，供富文本目标粘贴时恢复行内格式。
+fn markdown_to_clipboard_html(markdown: &str) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    let mut html_out = String::new();
+    html::push_html(&mut html_out, Parser::new_ext(markdown, options));
+    html_out
+}
+
 /// 触发拖拽自动滚动的视口边缘宽度。
 const DRAG_AUTOSCROLL_EDGE: f32 = 24.0;
 /// 拖拽自动滚动的最大滚动速度（每帧逻辑像素）。
@@ -638,18 +652,25 @@ impl Editor {
         self.end_block_pointer_selection_sessions(cx);
     }
 
-    /// 复制捕获：有跨块选区时写剪贴板并拦截事件。
+    /// 复制捕获：有选区时同时写 `text/html` 与 Markdown 纯文本，
+    /// 让另一份 Rumark 文档（或外部富文本编辑器）粘贴后保留粗体、链接等格式。
     pub(super) fn on_copy_capture(
         &mut self,
         _: &Copy,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(markdown) = self.cross_block_selected_markdown(cx) else {
+        // 源码模式由 textarea 自行复制原始源码，不做 Markdown→HTML 转换。
+        if self.view_mode != ViewMode::Rendered {
+            cx.propagate();
+            return;
+        }
+        let Some(markdown) = self.selected_markdown_text(cx) else {
             cx.propagate();
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+        let html = markdown_to_clipboard_html(&markdown);
+        cx.write_to_clipboard(ClipboardItem::new_html(html, Some(markdown)));
         cx.stop_propagation();
     }
 
@@ -1711,6 +1732,25 @@ mod tests {
 
     use super::{CrossBlockSelection, CrossBlockSelectionEndpoint, Editor};
     use crate::components::{BlockKind, Cut, HorizontalSelectMotion, Undo, UndoKind};
+
+    #[test]
+    fn clipboard_html_roundtrip_preserves_inline_formatting() {
+        let markdown = "**加粗** 和 *斜体* 与 [链接](https://example.com)";
+        let html = super::markdown_to_clipboard_html(markdown);
+        assert!(html.contains("<strong>加粗</strong>"), "html: {html}");
+        assert!(html.contains("<em>斜体</em>"), "html: {html}");
+        assert!(
+            html.contains("<a href=\"https://example.com\">链接</a>"),
+            "html: {html}"
+        );
+        let back = crate::import::html_to_markdown(&html);
+        assert!(back.contains("**加粗**"), "markdown: {back}");
+        assert!(back.contains("*斜体*"), "markdown: {back}");
+        assert!(
+            back.contains("[链接](https://example.com)"),
+            "markdown: {back}"
+        );
+    }
 
     /// 初始化跨块选区测试应用（测试辅助）。
     fn init_editor_test_app(cx: &mut TestAppContext) {

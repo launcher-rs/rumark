@@ -149,18 +149,11 @@ impl Editor {
                     }
                     None => format!("{} {suffix}", stats.total_words),
                 };
-                // 字符数与阅读时长：字数口径内已缓存，空闲帧不额外全文扫描。
+                // 字符数：字数口径内已缓存，空闲帧不额外全文扫描。
                 label.push_str(&format!(
-                    " · {} {} · {}",
+                    " · {} {}",
                     stats.total_chars,
                     i18n.t("status_char_count_suffix", &[]),
-                    i18n.t(
-                        "status_reading_time",
-                        &[(
-                            "minutes",
-                            &crate::text_stats::reading_minutes(stats.total_words).to_string()
-                        )]
-                    ),
                 ));
                 right_items.push(StatusBarItem::new(label).id("word-count").muted(true));
             }

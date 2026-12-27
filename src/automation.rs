@@ -27,7 +27,7 @@ fn save_document() -> CommandDescriptor {
 }
 
 fn toggle_view_mode() -> CommandDescriptor {
-    remote_command("rumark::ToggleViewMode", "切换视图模式")
+    remote_command("rumark::ToggleViewMode", "切换源码模式")
 }
 
 fn toggle_workspace() -> CommandDescriptor {

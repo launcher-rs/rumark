@@ -20,8 +20,9 @@ use crate::i18n::{I18nManager, I18nSnapshot};
 
 /// Android 系统剪贴板的 `write_to_clipboard` 只写纯文本，这里直接调应用内
 /// `RgpuiClipboard.setHtml` 写入同时声明 `text/html` 与 `text/plain` 的 ClipData，
-/// 让公众号/知乎/头条等编辑器粘贴时拿到排版好的 HTML，同时兼容先检查纯文本 MIME
+/// 让公众号/知乎等编辑器粘贴时拿到排版好的 HTML，同时兼容先检查纯文本 MIME
 /// 的粘贴入口。失败时返回 false，由调用方回退到框架剪贴板。
+/// 今日头条手机版例外：只消费 `text/plain`，见 `prompt_toutiao_mobile_unsupported`。
 #[cfg(target_os = "android")]
 fn write_android_html_clipboard(html: &str, plain_text: &str) -> bool {
     use jni::{jni_sig, jni_str, objects::JValue};
@@ -766,6 +767,7 @@ impl Editor {
     }
 
     /// 复制当前文档的单文件 HTML 到剪贴板（与文件导出同模板，免落盘快发博客/邮件）。
+    #[allow(dead_code)]
     pub(crate) fn copy_html_to_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let markdown = self.serialized_document_text(cx);
         let title = self
@@ -813,8 +815,17 @@ impl Editor {
     pub(crate) fn copy_rich_html_to_clipboard(
         &mut self,
         platform: crate::export::rich_text::RichPlatform,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 今日头条手机端只消费纯文本粘贴，不读取 text/html：静默写富文本剪贴板
+        // 会让用户误以为排版成功，因此先明确提示并给出网页版入口 / 纯文本降级。
+        #[cfg(target_os = "android")]
+        if platform == crate::export::rich_text::RichPlatform::Toutiao {
+            self.prompt_toutiao_mobile_unsupported(window, cx);
+            return;
+        }
+        let _ = window;
         let markdown = self.serialized_document_text(cx);
         // 纯文本降级副本：原 markdown 要移进后台任务，剪贴板回填时还要用一次。
         let plain_text = markdown.clone();
@@ -844,7 +855,46 @@ impl Editor {
         .detach();
     }
 
+    /// 今日头条手机端粘贴只接受纯文本：提示改用网页版或复制纯文本 Markdown。
+    #[cfg(target_os = "android")]
+    fn prompt_toutiao_mobile_unsupported(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const TOUTIAO_WEB_URL: &str = "https://mp.toutiao.com/";
+        let i18n = cx.global::<I18nManager>().snapshot();
+        let title = i18n.t("toutiao_mobile_title", &[]);
+        let detail = i18n.t("toutiao_mobile_detail", &[]);
+        let open_web = i18n.t("toutiao_mobile_open_web", &[]);
+        let copy_plain = i18n.t("toutiao_mobile_copy_plain", &[]);
+        let cancel = i18n.t("dialog_cancel", &[]);
+        let buttons = [open_web.as_str(), copy_plain.as_str(), cancel.as_str()];
+        let prompt = window.prompt(PromptLevel::Info, &title, Some(&detail), &buttons, cx);
+        // 菜单动作经 with_active_editor 的异步任务分发：Android 上异步设置 prompt
+        // 可能不主动出帧，补一次 notify 触发重绘，避免提示框要再点一下才出现。
+        cx.notify();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            match choice {
+                0 => {
+                    let _ = cx.update_window(window_handle, |_view: AnyView, _window, cx| {
+                        cx.open_url(TOUTIAO_WEB_URL);
+                    });
+                }
+                1 => {
+                    let _ = this.update(cx, |editor, cx| {
+                        let markdown = editor.serialized_document_text(cx);
+                        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+                    });
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
     /// 复制当前文档的 Markdown 全文到剪贴板（渲染/源码模式各自按序列化文本复制）。
+    #[allow(dead_code)]
     pub(crate) fn copy_markdown_to_clipboard(
         &mut self,
         _window: &mut Window,
@@ -941,6 +991,7 @@ impl Editor {
     /// 发布到博客 / 静态站点目录：写出带 Front Matter 的 Markdown。
     ///
     /// 未配置目录时先弹出目录选择框，选中的目录会写回偏好供下次直接使用。
+    #[allow(dead_code)]
     pub(crate) fn publish_to_blog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let markdown = self.serialized_document_text(cx);
         let title = self

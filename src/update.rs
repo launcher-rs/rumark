@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
-use rgpui_extra::updater::{Provider, ReleaseInfo};
+#[cfg(not(target_os = "android"))]
+use anyhow::Context;
+use anyhow::anyhow;
+pub(crate) use rgpui_extra::updater::{Provider, ReleaseInfo};
 
 pub(crate) use rgpui_extra::updater::mirror_url;
 
@@ -62,12 +64,13 @@ pub(crate) fn updater_config(custom_mirrors: Vec<String>, use_mirrors: bool) -> 
     config
 }
 
-/// 按当前构建形态（GUI / TUI / Android）选择对应发布资产并检查更新。
+/// 按当前构建形态（GUI / TUI）选择对应发布资产并检查更新。
 ///
 /// 组件默认的 `asset_name()` 只认 GUI 桌面包：TUI 构建在 Windows 上会误选
-/// `rumark-windows-x86_64.zip` 把 GUI 版覆盖到 TUI 可执行文件上；Android 则
-/// 会得到 `rumark-unknown.zip`。这里按版本从 Release 资产列表里挑对应变体，
-/// 并把选定的资产名写回返回的 `Config`，供下载阶段保持同一口径。
+/// `rumark-windows-x86_64.zip` 把 GUI 版覆盖到 TUI 可执行文件上。这里按版本从
+/// Release 资产列表里挑对应变体，并把选定的资产名写回返回的 `Config`，
+/// 供下载阶段保持同一口径。Android 走 `editor/update.rs` 的原生网络栈实现。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn check_for_current_variant(
     config: &Config,
     current_version: &str,
@@ -92,15 +95,7 @@ pub(crate) fn check_for_current_variant(
             let found: Option<&ReleaseAsset> = None;
             found
         }
-        #[cfg(all(not(feature = "tui"), target_os = "android"))]
-        {
-            let prefix = format!("rumark-android-arm64-v8a-v{}", remote.version_string());
-            release
-                .assets
-                .iter()
-                .find(|asset| asset.name.starts_with(&prefix) && asset.name.ends_with(".apk"))
-        }
-        #[cfg(not(any(feature = "tui", target_os = "android")))]
+        #[cfg(not(feature = "tui"))]
         {
             release
                 .assets
@@ -111,7 +106,7 @@ pub(crate) fn check_for_current_variant(
     .cloned();
     if let Some(asset) = &asset {
         config.asset_name = Some(asset.name.clone());
-    } else if cfg!(feature = "tui") || cfg!(target_os = "android") {
+    } else if cfg!(feature = "tui") {
         // 本变体无可用更新包，阻止下载阶段回落到默认 GUI 资产。
         config.asset_name = Some("__rumark_no_matching_variant_asset__".into());
     }

@@ -68,6 +68,7 @@ actions!(
         CloseWindow,
         SelectNextTab,
         SelectPreviousTab,
+        SplitTabToNewWindow,
         ShowAbout,
         CheckForUpdates,
         InstallCliTool,
@@ -103,11 +104,8 @@ actions!(
         ExportPdf,
         ExportEpub,
         ExportDocx,
-        PublishToBlog,
         ShowAttachments,
         ShowVersionHistory,
-        CopyHtml,
-        CopyMarkdown,
         CopyRichGeneric,
         CopyRichWechat,
         CopyRichZhihu,
@@ -155,6 +153,15 @@ pub struct SelectLanguage {
 pub struct OpenRecentFile {
     /// 存放在 Rumark 最近文件历史中的路径。
     pub path: String,
+}
+
+/// 把当前窗口的全部标签合并到指定窗口。
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, rgpui::Action)]
+#[action(namespace = rumark)]
+#[serde(deny_unknown_fields)]
+pub struct MergeWindowInto {
+    /// 目标窗口的 `WindowId`（以 `u64` 传递，避免菜单项绑定具体句柄类型）。
+    pub target_window_id: u64,
 }
 
 /// 在工作区文件树里就地重命名指定文件。

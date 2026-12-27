@@ -94,6 +94,7 @@ mod path_prompt;
 /// 博客 / 静态站点发布：写带 Front Matter 的 Markdown 到目标目录。
 #[cfg(not(target_family = "wasm"))]
 mod publish;
+mod svg_fonts;
 #[cfg(not(target_family = "wasm"))]
 mod text_offsets;
 /// 文本统计（字数/字符数/阅读时长），桌面状态栏与 Web 编辑器共用。
@@ -509,13 +510,39 @@ fn main() {
                         absolute.to_string_lossy().into_owned()
                     })
                     .collect();
-                if let Ok(dirs) = config::RumarkConfigDirs::from_system() {
-                    let _ = crate::atomic_file::write_text(
-                        &dirs.activate_request_file(std::process::id()),
-                        &serde_json::to_string(&paths).unwrap_or_default(),
-                    );
+                let request_written = config::RumarkConfigDirs::from_system()
+                    .ok()
+                    .map(|dirs| {
+                        let request_path = dirs.activate_request_file(std::process::id());
+                        let payload = serde_json::to_string(&paths).unwrap_or_default();
+                        crate::atomic_file::write_text(&request_path, &payload)
+                            .map(|_| request_path)
+                    })
+                    .transpose();
+                match request_written {
+                    Ok(Some(request_path)) => {
+                        // 慢磁盘上「唤醒事件」可能早于首实例看到请求文件；
+                        // 请求文件由首实例读取后删除，因此循环重发唤醒直到确认被消费，
+                        // 否则进程直接退出会让双击「转圈半天却没打开文档」。
+                        for _ in 0..8 {
+                            let _ = send_activate_to_existing(crate::app_identity::RUMARK_APP_ID);
+                            let mut handled = false;
+                            for _ in 0..6 {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                if !request_path.exists() {
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                            if handled {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = send_activate_to_existing(crate::app_identity::RUMARK_APP_ID);
+                    }
                 }
-                let _ = send_activate_to_existing(crate::app_identity::RUMARK_APP_ID);
                 return;
             }
         },

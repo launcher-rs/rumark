@@ -9,14 +9,14 @@ use rgpui::*;
 
 use crate::app_identity::RUMARK_APP_ID;
 use crate::components::{
-    AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow, CopyHtml,
-    CopyMarkdown, CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx,
-    ExportEpub, ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, NewDocument,
-    NewWindow, NoRecentFiles, OpenFile, OpenFolder, OpenPreferences, OpenRecentFile, PublishToBlog,
+    AddLanguageConfig, AddThemeConfig, CheckForUpdates, ClearRecentFiles, CloseWindow,
+    CopyRichGeneric, CopyRichToutiao, CopyRichWechat, CopyRichZhihu, ExportDocx, ExportEpub,
+    ExportHtml, ExportPdf, ImportDocx, ImportHtml, InstallCliTool, MergeWindowInto, NewDocument,
+    NewWindow, NoRecentFiles, OpenFile, OpenFolder, OpenPreferences, OpenRecentFile,
     QuitApplication, SaveDocument, SaveDocumentAs, SelectLanguage, SelectNextTab,
     SelectPreviousTab, SelectTheme, ShowAbout, ShowAttachments, ShowVersionHistory,
-    ToggleFocusMode, ToggleMultiTabMode, ToggleSnapshotRecording, ToggleTypewriterMode,
-    ToggleViewMode, ToggleWorkspace, UninstallCliTool,
+    SplitTabToNewWindow, ToggleFocusMode, ToggleMultiTabMode, ToggleSnapshotRecording,
+    ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
@@ -549,21 +549,85 @@ pub(crate) fn handle_activate_request(cx: &mut App) {
     }
 }
 
-/// 指定文档已在某个窗口（含标签页）打开时激活该窗口并返回 true。
+/// 指定文档已在某个窗口（含标签页）打开时激活该窗口与对应标签并返回 true。
 #[cfg(all(
-    feature = "gui",
+    not(feature = "tui"),
     not(target_os = "android"),
     not(target_family = "wasm")
 ))]
-fn focus_open_document(cx: &mut App, path: &Path) -> bool {
-    for (window, entity) in all_open_editor_entities(cx) {
-        let matched = entity.read_with(cx, |editor, _| editor.document_path() == Some(path));
-        if matched {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
-            return true;
+pub(crate) fn focus_open_document(cx: &mut App, path: &Path) -> bool {
+    let Some((window, entity)) = all_open_editor_entities(cx)
+        .into_iter()
+        .find(|(_, entity)| entity.read_with(cx, |editor, _| editor.document_path() == Some(path)))
+    else {
+        return false;
+    };
+    activate_open_document(&window, &entity, cx);
+    true
+}
+
+/// 激活已打开指定文档的窗口及其标签（供拖拽/外部打开延后调用，避免事件分发期重入）。
+#[cfg(all(
+    not(feature = "tui"),
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+pub(crate) fn activate_open_document(
+    window: &AnyWindowHandle,
+    entity: &Entity<Editor>,
+    cx: &mut App,
+) {
+    if let Some(tabs_window) = window.downcast::<EditorTabs>() {
+        let target = entity.clone();
+        let _ = tabs_window.update(cx, |tabs, window, cx| {
+            debug_assert!(
+                tabs.all_editor_entities().contains(&target),
+                "activate_open_document entity does not belong to the given window"
+            );
+            tabs.activate_entity_tab(&target, window, cx);
+            window.activate_window();
+        });
+    } else {
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+/// 只读查找已打开 `path` 的编辑器（排除 `exclude` 实体），供窗口事件分发期间判重。
+///
+/// 与 `all_open_editor_entities` 不同，这里不 `update` 任何窗口，避免事件栈内重入。
+#[cfg(all(
+    not(feature = "tui"),
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+pub(crate) fn find_open_document_readonly(
+    cx: &App,
+    path: &Path,
+    skip_window: Option<AnyWindowHandle>,
+    exclude: Option<rgpui::EntityId>,
+) -> Option<(AnyWindowHandle, Entity<Editor>)> {
+    for window in cx.windows() {
+        if skip_window == Some(window) {
+            continue;
+        }
+        if let Some(tabs) = window.downcast::<EditorTabs>() {
+            let found = tabs
+                .read_with(cx, |tabs, _| {
+                    tabs.all_editor_entities().into_iter().find(|editor| {
+                        Some(editor.entity_id()) != exclude
+                            && editor.read_with(cx, |candidate, _| {
+                                candidate.document_path() == Some(path)
+                            })
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(entity) = found {
+                return Some((window, entity));
+            }
         }
     }
-    false
+    None
 }
 
 /// 在新窗口中打开指定文件。
@@ -651,19 +715,58 @@ pub(crate) fn open_file_preferring_blank_window(
     path: PathBuf,
     error_window: Option<AnyWindowHandle>,
 ) {
+    // 与拖动标签共用同一条单实例规则：同一文件已在任意窗口打开时只激活它，
+    // 不新建标签/窗口，避免同一文件出现多个可写窗口互相覆盖。
+    #[cfg(all(
+        not(feature = "tui"),
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
+    if let Some((existing_window, existing_entity)) =
+        find_open_document_readonly(cx, &path, None, None)
+    {
+        cx.defer(move |app| {
+            activate_open_document(&existing_window, &existing_entity, app);
+        });
+        record_recent_file_and_refresh(&path, cx);
+        return;
+    }
     cx.spawn(async move |cx| {
         cx.update(move |cx| {
             #[cfg(not(target_os = "android"))]
             if crate::config::EditorSettings::multi_tab_enabled(cx) || cfg!(feature = "tui") {
-                // 启用多标签时，活动窗口是多标签窗口则按标签策略打开（已在其它标签打开则切过去，
-                // 空白标签就地载入，否则在当前窗口新开一个标签）。
-                let target_tabs = cx
+                // 启用多标签时，优先在活动窗口按标签策略打开（已在其它标签打开则切过去，
+                // 空白标签就地载入，否则新开一个标签）；若活动窗口不是编辑器窗口
+                // （如偏好设置），复用任意一个已打开的多标签窗口，避免双击/外部打开
+                // 意外另起新窗口。
+                let mut candidates: Vec<WindowHandle<EditorTabs>> = Vec::new();
+                if let Some(tabs) = cx
                     .active_window()
-                    .and_then(|window| window.downcast::<EditorTabs>());
-                if let Some(tabs_handle) = target_tabs {
+                    .and_then(|window| window.downcast::<EditorTabs>())
+                {
+                    candidates.push(tabs);
+                }
+                // 活动窗口不可用（如激活请求阶段焦点未定）时，按最近激活顺序挑选
+                // 编辑器窗口，而不是按创建顺序随便取一个。
+                for window in crate::editor::window_order::WindowActivationOrder::ordered(cx) {
+                    if let Some(tabs) = window.downcast::<EditorTabs>()
+                        && !candidates.contains(&tabs)
+                    {
+                        candidates.push(tabs);
+                    }
+                }
+                for window in cx.windows() {
+                    if let Some(tabs) = window.downcast::<EditorTabs>()
+                        && !candidates.contains(&tabs)
+                    {
+                        candidates.push(tabs);
+                    }
+                }
+                for tabs_handle in candidates {
                     let opened = tabs_handle
                         .update(cx, |tabs, window, cx| {
                             tabs.open_path_in_tab(path.clone(), window, cx);
+                            window.activate_window();
                         })
                         .is_ok();
                     if opened {
@@ -1322,6 +1425,14 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
     } else if action.as_any().is::<SelectPreviousTab>() {
         #[cfg(not(target_os = "android"))]
         request_select_adjacent_tab(cx, false);
+    } else if action.as_any().is::<SplitTabToNewWindow>() {
+        #[cfg(not(target_os = "android"))]
+        request_split_active_tab(cx);
+    } else if let Some(action) = action.as_any().downcast_ref::<MergeWindowInto>() {
+        #[cfg(not(target_os = "android"))]
+        request_merge_active_window(cx, action.target_window_id);
+        #[cfg(target_os = "android")]
+        let _ = action;
     } else if action.as_any().is::<NewWindow>() {
         // TUI 终端只有一个原生窗口：新建窗口退化为当前窗口新建（多标签时开新标签，
         // 否则走当前编辑器的新建流程，脏文档会先弹保存确认），避免顶掉当前窗口丢内容。
@@ -1356,29 +1467,37 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.export_document_as_html(window, cx)
         });
-    } else if action.as_any().is::<CopyHtml>() {
-        with_active_editor(cx, |editor, window, cx| {
-            editor.copy_html_to_clipboard(window, cx)
-        });
-    } else if action.as_any().is::<CopyMarkdown>() {
-        with_active_editor(cx, |editor, window, cx| {
-            editor.copy_markdown_to_clipboard(window, cx)
-        });
     } else if action.as_any().is::<CopyRichGeneric>() {
-        with_active_editor(cx, |editor, _window, cx| {
-            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Generic, cx)
+        with_active_editor(cx, |editor, window, cx| {
+            editor.copy_rich_html_to_clipboard(
+                crate::export::rich_text::RichPlatform::Generic,
+                window,
+                cx,
+            )
         });
     } else if action.as_any().is::<CopyRichWechat>() {
-        with_active_editor(cx, |editor, _window, cx| {
-            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Wechat, cx)
+        with_active_editor(cx, |editor, window, cx| {
+            editor.copy_rich_html_to_clipboard(
+                crate::export::rich_text::RichPlatform::Wechat,
+                window,
+                cx,
+            )
         });
     } else if action.as_any().is::<CopyRichZhihu>() {
-        with_active_editor(cx, |editor, _window, cx| {
-            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Zhihu, cx)
+        with_active_editor(cx, |editor, window, cx| {
+            editor.copy_rich_html_to_clipboard(
+                crate::export::rich_text::RichPlatform::Zhihu,
+                window,
+                cx,
+            )
         });
     } else if action.as_any().is::<CopyRichToutiao>() {
-        with_active_editor(cx, |editor, _window, cx| {
-            editor.copy_rich_html_to_clipboard(crate::export::rich_text::RichPlatform::Toutiao, cx)
+        with_active_editor(cx, |editor, window, cx| {
+            editor.copy_rich_html_to_clipboard(
+                crate::export::rich_text::RichPlatform::Toutiao,
+                window,
+                cx,
+            )
         });
     } else if action.as_any().is::<ExportPdf>() {
         #[cfg(feature = "export-pdf")]
@@ -1395,8 +1514,6 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
         with_active_editor(cx, |editor, window, cx| {
             editor.export_document_with_format(crate::export::ExportFormat::Epub, window, cx)
         });
-    } else if action.as_any().is::<PublishToBlog>() {
-        with_active_editor(cx, |editor, window, cx| editor.publish_to_blog(window, cx));
     } else if action.as_any().is::<ShowVersionHistory>() {
         with_active_editor(cx, |editor, _window, cx| editor.open_version_history(cx));
     } else if action.as_any().is::<ShowAttachments>() {
@@ -1492,6 +1609,7 @@ pub(crate) fn build_view_items(
     state: ViewMenuState,
     multi_tab_enabled: bool,
     snapshot_enabled: bool,
+    #[allow(unused_variables)] merge_targets: &[(u64, String)],
 ) -> Vec<MenuItem> {
     let focus_label = if state.focus_mode {
         i18n.t("menu_exit_focus_mode", &[])
@@ -1521,6 +1639,36 @@ pub(crate) fn build_view_items(
                 .checked(snapshot_enabled),
         );
         items.push(MenuItem::separator());
+        if multi_tab_enabled {
+            items.push(MenuItem::action(
+                i18n.t("menu_view_split_tab", &[]),
+                SplitTabToNewWindow,
+            ));
+            let merge_items = if merge_targets.is_empty() {
+                vec![
+                    MenuItem::action(i18n.t("menu_view_merge_no_target", &[]), NoRecentFiles)
+                        .disabled(true),
+                ]
+            } else {
+                merge_targets
+                    .iter()
+                    .map(|(id, name)| {
+                        MenuItem::action(
+                            name.clone(),
+                            MergeWindowInto {
+                                target_window_id: *id,
+                            },
+                        )
+                    })
+                    .collect()
+            };
+            items.push(MenuItem::submenu(Menu {
+                disabled: false,
+                name: i18n.t("menu_view_merge_window", &[]).into(),
+                items: merge_items,
+            }));
+            items.push(MenuItem::separator());
+        }
     }
     items.push(MenuItem::action(focus_label, ToggleFocusMode).checked(state.focus_mode));
     items.push(
@@ -1562,6 +1710,7 @@ fn build_menus_with_view_state(
         recent_files,
         view_state,
         true,
+        &[],
     )
 }
 
@@ -1599,6 +1748,7 @@ fn build_menus_with_tab_setting(
     recent_files: &[PathBuf],
     mut view_state: ViewMenuState,
     multi_tab_enabled: bool,
+    merge_targets: &[(u64, String)],
 ) -> Vec<Menu> {
     // 菜单状态以运行中的应用设置为准，避免窗口视图状态副本覆盖全局开关。
     view_state.multi_tab_enabled = multi_tab_enabled;
@@ -1756,7 +1906,6 @@ fn build_menus_with_tab_setting(
                     MenuItem::separator(),
                     MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                     MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
-                    #[cfg(not(target_os = "android"))]
                     MenuItem::submenu(Menu {
                         disabled: false,
                         name: i18n_manager.t("menu_export", &[]).into(),
@@ -1768,18 +1917,6 @@ fn build_menus_with_tab_setting(
                             MenuItem::action(i18n_manager.t("menu_export_docx", &[]), ExportDocx),
                             #[cfg(feature = "export-epub")]
                             MenuItem::action(i18n_manager.t("menu_export_epub", &[]), ExportEpub),
-                            MenuItem::action(
-                                i18n_manager.t("menu_export_publish_blog", &[]),
-                                PublishToBlog,
-                            ),
-                            MenuItem::action(
-                                i18n_manager.t("menu_export_copy_html", &[]),
-                                CopyHtml,
-                            ),
-                            MenuItem::action(
-                                i18n_manager.t("menu_export_copy_markdown", &[]),
-                                CopyMarkdown,
-                            ),
                         ],
                     }),
                     #[cfg(not(target_os = "android"))]
@@ -1847,7 +1984,6 @@ fn build_menus_with_tab_setting(
                 MenuItem::separator(),
                 MenuItem::action(i18n_manager.t("menu_file_save", &[]), SaveDocument),
                 MenuItem::action(i18n_manager.t("menu_file_save_as", &[]), SaveDocumentAs),
-                #[cfg(not(target_os = "android"))]
                 MenuItem::submenu(Menu {
                     disabled: false,
                     name: i18n_manager.t("menu_export", &[]).into(),
@@ -1859,15 +1995,6 @@ fn build_menus_with_tab_setting(
                         MenuItem::action(i18n_manager.t("menu_export_docx", &[]), ExportDocx),
                         #[cfg(feature = "export-epub")]
                         MenuItem::action(i18n_manager.t("menu_export_epub", &[]), ExportEpub),
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_publish_blog", &[]),
-                            PublishToBlog,
-                        ),
-                        MenuItem::action(i18n_manager.t("menu_export_copy_html", &[]), CopyHtml),
-                        MenuItem::action(
-                            i18n_manager.t("menu_export_copy_markdown", &[]),
-                            CopyMarkdown,
-                        ),
                     ],
                 }),
                 #[cfg(not(target_os = "android"))]
@@ -1927,6 +2054,7 @@ fn build_menus_with_tab_setting(
         view_state,
         multi_tab_enabled,
         view_state.snapshot_enabled,
+        merge_targets,
     );
 
     let mut menus = initial_menus;
@@ -1985,6 +2113,7 @@ pub(crate) fn install_menus(cx: &mut App) {
         &recent_files,
         view_state,
         crate::config::EditorSettings::multi_tab_enabled(cx),
+        &merge_window_targets(cx),
     );
     #[cfg(target_os = "android")]
     {
@@ -2332,17 +2461,61 @@ fn request_new_blank_tab(cx: &mut App) {
 
 /// 桌面端切换当前多标签窗口的上一个/下一个标签。
 #[cfg(not(target_os = "android"))]
-fn request_select_adjacent_tab(cx: &mut App, next: bool) {
-    let target = cx
-        .active_window()
+#[cfg(not(target_os = "android"))]
+fn active_tabs_window(cx: &App) -> Option<WindowHandle<EditorTabs>> {
+    cx.active_window()
         .and_then(|window| window.downcast::<EditorTabs>())
         .or_else(|| {
-            cx.windows()
+            crate::editor::window_order::WindowActivationOrder::ordered(cx)
                 .into_iter()
-                .rev()
                 .find_map(|window| window.downcast::<EditorTabs>())
-        });
-    let Some(tabs_handle) = target else {
+        })
+}
+
+/// 列出可合并进的目标窗口（当前窗口除外），按最近激活顺序，以当前标签文件名标识。
+#[cfg(not(target_os = "android"))]
+pub(crate) fn merge_window_targets(cx: &App) -> Vec<(u64, String)> {
+    let current = cx.active_window();
+    let untitled = if cx.has_global::<I18nManager>() {
+        cx.global::<I18nManager>()
+            .t("mobile_untitled", &[])
+            .to_string()
+    } else {
+        "Untitled".to_string()
+    };
+    let mut result = Vec::new();
+    for window in crate::editor::window_order::WindowActivationOrder::ordered(cx) {
+        if Some(window) == current {
+            continue;
+        }
+        let Some(tabs) = window.downcast::<EditorTabs>() else {
+            continue;
+        };
+        let label = tabs
+            .read_with(cx, |tabs, app| {
+                let editor = tabs.active_editor_entity();
+                editor.read_with(app, |editor, _| {
+                    editor
+                        .document_path()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+            })
+            .unwrap_or_default()
+            .unwrap_or_else(|| untitled.clone());
+        result.push((window.window_id().as_u64(), label));
+    }
+    result
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn merge_window_targets(_cx: &App) -> Vec<(u64, String)> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "android"))]
+fn request_select_adjacent_tab(cx: &mut App, next: bool) {
+    let Some(tabs_handle) = active_tabs_window(cx) else {
         return;
     };
     cx.spawn(async move |cx| {
@@ -2352,6 +2525,43 @@ fn request_select_adjacent_tab(cx: &mut App, next: bool) {
             } else {
                 tabs.select_previous_tab(window, cx);
             }
+        });
+    })
+    .detach();
+}
+
+/// 把当前激活标签拆分为独立窗口。
+#[cfg(not(target_os = "android"))]
+fn request_split_active_tab(cx: &mut App) {
+    let Some(tabs_handle) = active_tabs_window(cx) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let _ = tabs_handle.update(cx, move |tabs, window, cx| {
+            let index = tabs.active_index();
+            tabs.detach_tab_to_new_window(index, window, cx);
+        });
+    })
+    .detach();
+}
+
+/// 把当前窗口的全部标签合并到指定窗口。
+#[cfg(not(target_os = "android"))]
+fn request_merge_active_window(cx: &mut App, target_window_id: u64) {
+    let Some(source) = active_tabs_window(cx) else {
+        return;
+    };
+    let target_id = WindowId::from(target_window_id);
+    let target = crate::editor::window_order::WindowActivationOrder::ordered(cx)
+        .into_iter()
+        .find(|window| window.window_id() == target_id)
+        .and_then(|window| window.downcast::<EditorTabs>());
+    let Some(target) = target else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let _ = source.update(cx, move |tabs, _window, cx| {
+            tabs.merge_into_window(target, cx);
         });
     })
     .detach();
@@ -2598,20 +2808,11 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &ExportEpub, cx| {
         dispatch_menu_action(&ExportEpub, cx);
     });
-    cx.on_action(|_: &PublishToBlog, cx| {
-        dispatch_menu_action(&PublishToBlog, cx);
-    });
     cx.on_action(|_: &ShowVersionHistory, cx| {
         dispatch_menu_action(&ShowVersionHistory, cx);
     });
     cx.on_action(|_: &ShowAttachments, cx| {
         dispatch_menu_action(&ShowAttachments, cx);
-    });
-    cx.on_action(|_: &CopyHtml, cx| {
-        dispatch_menu_action(&CopyHtml, cx);
-    });
-    cx.on_action(|_: &CopyMarkdown, cx| {
-        dispatch_menu_action(&CopyMarkdown, cx);
     });
     cx.on_action(|_: &CopyRichGeneric, cx| {
         dispatch_menu_action(&CopyRichGeneric, cx);
@@ -2675,7 +2876,7 @@ mod tests {
         ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace,
     };
     #[cfg(not(target_os = "android"))]
-    use crate::components::{ToggleMultiTabMode, ToggleSnapshotRecording};
+    use crate::components::{SplitTabToNewWindow, ToggleMultiTabMode, ToggleSnapshotRecording};
     use crate::i18n::I18nManager;
     use crate::theme::{THEME_ID_DARK, THEME_ID_LIGHT};
     use rgpui::MenuItem;
@@ -3222,7 +3423,7 @@ mod tests {
         #[cfg(target_os = "android")]
         assert_eq!(view_items.len(), 5);
         #[cfg(not(target_os = "android"))]
-        assert_eq!(view_items.len(), 7);
+        assert_eq!(view_items.len(), 10);
         match &view_items[0] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ToggleViewMode>());
@@ -3255,7 +3456,18 @@ mod tests {
         #[cfg(target_os = "android")]
         let focus_index = 2;
         #[cfg(not(target_os = "android"))]
-        let focus_index = 5;
+        {
+            match &view_items[5] {
+                MenuItem::Action { action, .. } => {
+                    assert!(action.as_any().is::<SplitTabToNewWindow>());
+                }
+                _ => panic!("expected split tab item"),
+            }
+            assert!(matches!(&view_items[6], MenuItem::Submenu(menu)
+                if menu.name.as_ref() == "Merge Window Into"));
+        }
+        #[cfg(not(target_os = "android"))]
+        let focus_index = 8;
         match &view_items[focus_index] {
             MenuItem::Action { action, .. } => {
                 assert!(action.as_any().is::<ToggleFocusMode>());
@@ -3396,16 +3608,16 @@ mod tests {
         let menus =
             super::build_menus_with_view_state(THEME_ID_DARK, &entries, &i18n_manager, &[], active);
         let view_items = &menus[VIEW_MENU_INDEX].items;
-        assert_eq!(view_items.len(), 7);
+        assert_eq!(view_items.len(), 10);
         assert!(view_items[0].is_checked());
         assert!(view_items[1].is_checked());
         assert!(view_items[2].is_checked());
         assert!(view_items[3].is_checked());
         assert!(matches!(view_items[4], MenuItem::Separator));
-        assert_eq!(action_name(&view_items[5]), "Exit Focus Mode");
-        assert!(view_items[5].is_checked());
-        assert_eq!(action_name(&view_items[6]), "Exit Typewriter Mode");
-        assert!(view_items[6].is_checked());
+        assert_eq!(action_name(&view_items[8]), "Exit Focus Mode");
+        assert!(view_items[8].is_checked());
+        assert_eq!(action_name(&view_items[9]), "Exit Typewriter Mode");
+        assert!(view_items[9].is_checked());
 
         // 关闭后回到「切换…」文案且不勾选。
         let inactive = super::build_menus_with_view_state(
@@ -3417,8 +3629,8 @@ mod tests {
         );
         let view_items = &inactive[VIEW_MENU_INDEX].items;
         assert!(!view_items[0].is_checked());
-        assert_eq!(action_name(&view_items[5]), "Toggle Focus Mode");
-        assert!(!view_items[5].is_checked());
-        assert_eq!(action_name(&view_items[6]), "Toggle Typewriter Mode");
+        assert_eq!(action_name(&view_items[8]), "Toggle Focus Mode");
+        assert!(!view_items[8].is_checked());
+        assert_eq!(action_name(&view_items[9]), "Toggle Typewriter Mode");
     }
 }

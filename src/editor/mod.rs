@@ -30,7 +30,7 @@ mod attachments;
 mod autosave;
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 pub(crate) use autosave::{SessionStart, begin_session, end_session};
-#[cfg(feature = "gui")]
+#[cfg(all(feature = "gui", not(target_os = "android")))]
 pub(crate) use autosave::{clear_drafts, read_drafts};
 mod close;
 mod context_menu;
@@ -58,6 +58,8 @@ mod render;
 mod selection;
 mod source_map;
 mod status_bar;
+#[cfg(all(not(feature = "tui"), not(target_os = "android")))]
+mod tab_drag;
 #[cfg(not(target_os = "android"))]
 mod tabs;
 #[cfg(not(target_os = "android"))]
@@ -70,6 +72,8 @@ mod update;
 /// TUI 终端下的 Vim 模态编辑层（仅 TUI 构建启用）。
 #[cfg(all(feature = "tui", not(target_os = "android")))]
 mod vim;
+#[cfg(not(target_os = "android"))]
+pub(crate) mod window_order;
 /// 测试用：统计右键弹出菜单的构造次数，用于回归“单次右键只弹一层菜单”。
 #[cfg(test)]
 pub(crate) static MENU_BUILD_COUNT: std::sync::atomic::AtomicUsize =
@@ -302,6 +306,9 @@ pub struct Editor {
     read_mode_restore_focus: Option<EntityId>,
     /// 移动端软键盘展开时、底部工具条上方的横向图标菜单当前内容。
     mobile_quick_bar: Option<mobile::MobileSheetKind>,
+    /// 移动端设置页的 GitHub 镜像源多行输入框（桌面端恒为 `None`）。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    mobile_mirror_input: Option<Entity<rgpui::input_ui::InputState>>,
     /// 当前文档的持久化保存目标 URI（Android SAF）：首次另存成功后记住，
     /// 后续保存直接写回该位置，不再反复弹系统另存对话框；桌面端恒为 `None`。
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -479,12 +486,8 @@ impl Editor {
 }
 
 impl Editor {
-    /// 当前文档对应的磁盘路径（单实例激活时用于查找已打开窗口）。
-    #[cfg(all(
-        feature = "gui",
-        not(target_os = "android"),
-        not(target_family = "wasm")
-    ))]
+    /// 当前文档对应的磁盘路径（单实例激活、窗口合并列表等场景使用）。
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn document_path(&self) -> Option<&Path> {
         self.file_path.as_deref()
     }
@@ -636,6 +639,7 @@ impl Editor {
             read_mode: false,
             read_mode_restore_focus: None,
             mobile_quick_bar: None,
+            mobile_mirror_input: None,
             document_uri,
             save_prompt_pending: false,
             #[cfg(all(feature = "tui", not(target_os = "android")))]

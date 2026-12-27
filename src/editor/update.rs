@@ -500,9 +500,7 @@ fn android_check_for_updates(cx: &mut Context<super::Editor>, window_handle: Any
     let configs = update_configs(cx);
     cx.spawn(async move |_this, cx: &mut AsyncApp| {
         let result = updater::run_blocking(move || {
-            updater::try_configs(configs, |config| {
-                updater::check_for_current_variant(config, updater::CURRENT_VERSION)
-            })
+            updater::try_configs(configs, |config| android_fetch_latest(config))
         })
         .await;
         let _ = weak.update(cx, |editor, cx| {
@@ -513,7 +511,7 @@ fn android_check_for_updates(cx: &mut Context<super::Editor>, window_handle: Any
         let ok = i18n.t("dialog_ok", &[]);
         let later = i18n.t("update_later", &[]);
         match result {
-            Ok((check, config)) if check.newer => {
+            Ok(check) if check.newer => {
                 let Some(asset) = check.asset else {
                     let title = i18n.t("update_error", &[]);
                     let detail = i18n.t("update_tui_no_asset", &[]);
@@ -532,8 +530,9 @@ fn android_check_for_updates(cx: &mut Context<super::Editor>, window_handle: Any
                     return;
                 }
                 let version = check.remote.version_string();
+                let mirror = check.mirror.clone();
                 let downloaded = updater::run_blocking(move || {
-                    android_download_and_install(&config, &check.mirror, &asset, &version)
+                    android_download_and_install(&mirror, &asset, &version)
                 })
                 .await;
                 let title = i18n.t("update_download_failed", &[]);
@@ -551,58 +550,193 @@ fn android_check_for_updates(cx: &mut Context<super::Editor>, window_handle: Any
             }
             Err(err) => {
                 let title = i18n.t("update_error", &[]);
-                show_prompt(cx, window_handle, &title, &err.to_string(), &[&ok]).await;
+                let configure = i18n.t("mobile_update_check_failed_open_settings", &[]);
+                let answer = show_prompt(
+                    cx,
+                    window_handle,
+                    &title,
+                    &err.to_string(),
+                    &[&configure, &ok],
+                )
+                .await;
+                if answer == 0 {
+                    let _ = weak.update(cx, |editor, cx| {
+                        editor.open_mobile_settings_sheet(cx);
+                    });
+                }
             }
         }
     })
     .detach();
 }
 
+/// 在后台 JNI 线程解析应用自己的 `RgpuiUpdater` 类。
+///
+/// `AttachCurrentThread` 附加出来的线程用系统 ClassLoader 调 `FindClass`，
+/// 看不到应用 dex 里的类（报 class not found）；借 Activity 的 ClassLoader
+/// 显式 `loadClass` 才能在后台线程安全调用 Java helper。
+#[cfg(target_os = "android")]
+fn updater_class<'local>(
+    env: &mut jni::Env<'local>,
+) -> Result<jni::objects::JClass<'local>, String> {
+    use jni::objects::{JClass, JValue};
+
+    let activity = rgpui_android::bridge::activity(env)?;
+    let loader = env
+        .call_method(
+            &activity,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|err| {
+            let detail = rgpui_android::bridge::describe_pending_exception(env);
+            format!("getClassLoader: {err} ({detail})")
+        })?;
+    let name = env
+        .new_string("launcher.rgpui.RgpuiUpdater")
+        .map_err(|err| err.to_string())?;
+    let class = env
+        .call_method(
+            &loader,
+            jni::jni_str!("loadClass"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )
+        .and_then(|value| value.l())
+        .map_err(|err| {
+            let detail = rgpui_android::bridge::describe_pending_exception(env);
+            format!("loadClass: {err} ({detail})")
+        })?;
+    env.cast_local::<JClass>(class)
+        .map_err(|err| err.to_string())
+}
+
+/// 用 Android 原生网络栈查询最新 Release。
+///
+/// 不能走 `rgpui-extra` 的 reqwest 检查：Android 未打包
+/// `rustls-platform-verifier` 所需的 Java 组件 `CertificateVerifier`，
+/// `reqwest::blocking::Client` 的 TLS 事件循环会直接 panic 并导致进程 SIGABRT。
+/// 这里由 `RgpuiUpdater.fetchText` 用 `HttpURLConnection` 取 JSON，解析仍复用组件逻辑。
+#[cfg(target_os = "android")]
+fn android_fetch_latest(config: &updater::Config) -> anyhow::Result<updater::UpdateCheck> {
+    use anyhow::Context;
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    let mut attempts = Vec::new();
+    let started = std::time::Instant::now();
+    for mirror in config.candidate_mirrors() {
+        if started.elapsed() > Duration::from_secs(20) {
+            attempts.push("超过 20 秒，跳过剩余镜像".to_string());
+            break;
+        }
+        let api_url = updater::mirror_url(&mirror, &config.api_url());
+        let body = rgpui_android::bridge::with_env(|env| {
+            let url = env.new_string(&api_url).map_err(|err| err.to_string())?;
+            let class = updater_class(env)?;
+            let value = env
+                .call_static_method(
+                    &class,
+                    jni_str!("fetchText"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&url)],
+                )
+                .map_err(|err| {
+                    let detail = rgpui_android::bridge::describe_pending_exception(env);
+                    format!("{err} ({detail})")
+                })?;
+            let text: jni::objects::JString = env
+                .cast_local::<jni::objects::JString>(value.l().map_err(|err| err.to_string())?)
+                .map_err(|err| err.to_string())?;
+            text.try_to_string(env).map_err(|err| err.to_string())
+        });
+        let body = match body {
+            Ok(body) => body,
+            Err(err) => {
+                log::info!("android_fetch_latest: jni error {err}");
+                attempts.push(format!("{err}（{api_url}）"));
+                continue;
+            }
+        };
+        let release = match updater::ReleaseInfo::parse_for(&config.provider, &body) {
+            Ok(release) => release,
+            Err(err) => {
+                attempts.push(format!("{err}（{api_url}）"));
+                continue;
+            }
+        };
+        let remote = updater::parse_version(&release.tag_name)
+            .with_context(|| format!("无法解析版本号：{}", release.tag_name))?;
+        let current = updater::parse_version(updater::CURRENT_VERSION)
+            .unwrap_or_else(|| updater::Version::new(0, 0, 0));
+        let prefix = format!("rumark-android-arm64-v8a-v{}", remote.version_string());
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name.starts_with(&prefix) && asset.name.ends_with(".apk"))
+            .cloned();
+        return Ok(updater::UpdateCheck {
+            newer: updater::is_newer(&remote, &current),
+            current,
+            remote,
+            release,
+            mirror,
+            asset,
+        });
+    }
+    anyhow::bail!(
+        "检查更新失败（已尝试 {} 个通道）：\n{}",
+        attempts.len(),
+        attempts.join("\n")
+    )
+}
+
 /// 下载 APK 到应用更新目录并调起系统安装器。
 #[cfg(target_os = "android")]
 fn android_download_and_install(
-    config: &updater::Config,
     mirror: &str,
     asset: &updater::ReleaseAsset,
     version: &str,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
     use jni::{jni_sig, jni_str, objects::JValue};
 
     let url = updater::mirror_url(mirror, &asset.browser_download_url);
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .user_agent(&config.user_agent)
-        .build()?;
-    let bytes = client
-        .get(&url)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .and_then(|response| response.bytes())
-        .with_context(|| format!("下载 APK 失败：{url}"))?;
     let dirs = RumarkConfigDirs::from_system()?;
     let dest = dirs.updates_dir().join(format!("rumark-{version}.apk"));
     std::fs::create_dir_all(dest.parent().expect("apk path has parent"))?;
-    std::fs::write(&dest, &bytes)?;
     let path = dest.to_string_lossy().into_owned();
 
     rgpui_android::bridge::with_env(|env| {
-        let activity = rgpui_android::bridge::activity(env)?;
-        let path = env.new_string(&path).map_err(|err| err.to_string())?;
+        let url_j = env.new_string(&url).map_err(|err| err.to_string())?;
+        let path_j = env.new_string(&path).map_err(|err| err.to_string())?;
+        let download_class = updater_class(env)?;
         env.call_static_method(
-            jni_str!("launcher/rgpui/RgpuiUpdater"),
-            jni_str!("installApk"),
-            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
-            &[JValue::Object(&activity), JValue::Object(&path)],
+            &download_class,
+            jni_str!("downloadApk"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&url_j), JValue::Object(&path_j)],
         )
         .map_err(|err| {
-            env.exception_clear();
-            err.to_string()
+            let detail = rgpui_android::bridge::describe_pending_exception(env);
+            format!("{err} ({detail})")
+        })?;
+        let activity = rgpui_android::bridge::activity(env)?;
+        let path_j = env.new_string(&path).map_err(|err| err.to_string())?;
+        let install_class = updater_class(env)?;
+        env.call_static_method(
+            &install_class,
+            jni_str!("installApk"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&path_j)],
+        )
+        .map_err(|err| {
+            let detail = rgpui_android::bridge::describe_pending_exception(env);
+            format!("{err} ({detail})")
         })?;
         Ok(())
     })
-    .map_err(|err| anyhow::anyhow!("调起系统安装器失败：{err}"))
+    .map_err(|err| anyhow::anyhow!("下载或调起系统安装器失败：{err}"))
 }
 
 #[cfg(test)]

@@ -36,7 +36,6 @@
   "web_lines": "lines",
   "web_chars": "chars",
   "web_words": "words",
-  "web_reading_time": "~{minutes} min read",
   "web_link_prompt": "Enter the link URL",
   "web_theme_title": "Theme",
   "web_about": "About",

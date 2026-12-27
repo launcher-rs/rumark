@@ -6,6 +6,7 @@
 //! 查找/视图）以及从底部弹出的 `BottomSheet` 菜单，动作直接复用编辑器的既有处理器。
 
 use rgpui::components::{AppBar, BottomSheet, BottomSheetSize, ListTile};
+use rgpui::input_ui::{InputState, TextArea};
 use rgpui::prelude::FluentBuilder as _;
 use rgpui::*;
 
@@ -33,6 +34,8 @@ pub(super) enum MobileSheetKind {
     Paragraph,
     /// 视图与面板：源码/渲染切换、查找、工作区、大纲。
     View,
+    /// 设置：GitHub 更新镜像源与回退开关（Android 无独立偏好窗口，在弹层内编辑）。
+    Settings,
 }
 
 /// 弹层动作回调形状：与编辑器既有 `on_*` 处理器解耦，直接接收窗口与上下文。
@@ -316,6 +319,7 @@ fn sheet_title(kind: MobileSheetKind, i18n: &I18nSnapshot) -> String {
         MobileSheetKind::Insert => i18n.t("context_insert", &[]),
         MobileSheetKind::Paragraph => i18n.t("context_paragraph", &[]),
         MobileSheetKind::View => i18n.t("mobile_view_title", &[]),
+        MobileSheetKind::Settings => i18n.t("menu_settings", &[]),
     }
 }
 
@@ -347,6 +351,17 @@ fn sheet_divider(theme: &Theme) -> AnyElement {
         .my(px(4.0))
         .bg(theme.border)
         .into_any_element()
+}
+
+/// 把移动端设置页的镜像多行文本写入全局偏好并持久化。
+fn save_mobile_mirrors(cx: &mut App, input: &Entity<InputState>, use_mirrors: bool) {
+    let text = input.read(cx).value().to_string();
+    let mirrors: Vec<String> = text
+        .lines()
+        .map(|line| line.trim().trim_end_matches('/').to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    crate::config::EditorSettings::set_update_mirrors(cx, mirrors, use_mirrors);
 }
 
 /// 桌面专属菜单动作：Android 只有单窗口且没有独立偏好窗口，
@@ -1021,7 +1036,7 @@ impl Editor {
                     ),
                 ]
             }
-            MobileSheetKind::Menu => Vec::new(),
+            MobileSheetKind::Menu | MobileSheetKind::Settings => Vec::new(),
         }
     }
 
@@ -1034,6 +1049,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let kind = self.mobile_sheet?;
+        if kind == MobileSheetKind::Settings {
+            return Some(self.mobile_settings_sheet(theme, i18n, window, cx));
+        }
         let editor = cx.entity();
         let close_editor = editor.clone();
         let (title, items) = self.mobile_sheet_items(kind, &editor, theme, i18n, cx);
@@ -1121,6 +1139,178 @@ impl Editor {
         Some(sheet.into_any_element())
     }
 
+    /// 打开移动端镜像源设置弹层（更新检查失败时可直接跳转）。
+    pub(super) fn open_mobile_settings_sheet(&mut self, cx: &mut Context<Self>) {
+        self.mobile_menu_path.clear();
+        self.open_mobile_sheet(MobileSheetKind::Settings, cx);
+    }
+
+    /// 移动端设置弹层：GitHub 更新镜像源与镜像回退开关。
+    ///
+    /// 与桌面「偏好设置 → 更新」共享 `EditorSettings` 持久化：官方直连优先，
+    /// 直连失败且开启回退时按用户填写顺序尝试镜像；检查失败弹窗可直接跳回这里。
+    fn mobile_settings_sheet(
+        &mut self,
+        theme: &Theme,
+        i18n: &I18nSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editor = cx.entity();
+        let input = if let Some(existing) = self.mobile_mirror_input.as_ref() {
+            existing.clone()
+        } else {
+            let current = crate::config::EditorSettings::custom_mirrors(cx).join("\n");
+            let created = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .submit_on_enter(false)
+                    .default_value(current.as_str())
+            });
+            cx.observe(&created, |_, _, cx| cx.notify()).detach();
+            self.mobile_mirror_input = Some(created.clone());
+            created
+        };
+        let use_mirrors = crate::config::EditorSettings::use_mirrors(cx);
+        let viewport_height = f32::from(window.viewport_size().height.max(px(1.0)));
+        let sheet_height = (viewport_height * 0.72).clamp(300.0, 640.0);
+        let bottom_inset = bottom_safe_area(window);
+
+        let back_editor = editor.clone();
+        let back_button = Button::new("mobile-settings-back")
+            .label(i18n.t("mobile_menu_back", &[]))
+            .secondary()
+            .compact()
+            .on_click(
+                move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    back_editor.update(cx, |editor, cx| {
+                        editor.mobile_menu_path.clear();
+                        editor.open_mobile_sheet(MobileSheetKind::Menu, cx);
+                    });
+                },
+            )
+            .into_any_element();
+
+        let toggle_input = input.clone();
+        let toggle_editor = editor.clone();
+        let toggle_button = Button::new("mobile-mirrors-toggle")
+            .label(i18n.t("mobile_use_mirrors", &[]))
+            .selected(use_mirrors)
+            .on_click(
+                move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    let next = !crate::config::EditorSettings::use_mirrors(cx);
+                    save_mobile_mirrors(cx, &toggle_input, next);
+                    toggle_editor.update(cx, |_, cx| cx.notify());
+                },
+            )
+            .into_any_element();
+
+        let save_input = input.clone();
+        let save_editor = editor.clone();
+        let save_button = Button::new("mobile-mirrors-save")
+            .label(i18n.t("menu_file_save", &[]))
+            .on_click(
+                move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    let use_mirrors = crate::config::EditorSettings::use_mirrors(cx);
+                    save_mobile_mirrors(cx, &save_input, use_mirrors);
+                    save_editor.update(cx, |_, cx| cx.notify());
+                },
+            )
+            .into_any_element();
+
+        let fill_input = input.clone();
+        let fill_editor = editor.clone();
+        let fill_button = Button::new("mobile-mirrors-fill-default")
+            .label(i18n.t("pref_update_fill_default_mirrors", &[]))
+            .secondary()
+            .on_click(
+                move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let defaults = crate::update::recommended_mirrors().join("\n");
+                    fill_input.update(cx, |state, cx| {
+                        state.set_value(defaults.as_str(), window, cx);
+                    });
+                    let use_mirrors = crate::config::EditorSettings::use_mirrors(cx);
+                    save_mobile_mirrors(cx, &fill_input, use_mirrors);
+                    fill_editor.update(cx, |_, cx| cx.notify());
+                },
+            )
+            .into_any_element();
+
+        let check_input = input.clone();
+        let check_editor = editor.clone();
+        let check_button = Button::new("mobile-mirrors-check-update")
+            .label(i18n.t("menu_help_check_updates", &[]))
+            .secondary()
+            .on_click(
+                move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    let use_mirrors = crate::config::EditorSettings::use_mirrors(cx);
+                    save_mobile_mirrors(cx, &check_input, use_mirrors);
+                    check_editor.update(cx, |editor, cx| {
+                        editor.close_mobile_sheet();
+                        cx.notify();
+                    });
+                    crate::app_menu::dispatch_menu_action(&crate::components::CheckForUpdates, cx);
+                },
+            )
+            .into_any_element();
+
+        let close_editor = editor.clone();
+        BottomSheet::new()
+            .size(BottomSheetSize::Custom)
+            .height(px(sheet_height))
+            .title(i18n.t("menu_settings", &[]))
+            .actions(back_button)
+            .content(
+                div()
+                    .w_full()
+                    .h_full()
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .pt(px(10.0))
+                    .pb(px(16.0) + bottom_inset)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.t("pref_update_use_mirrors_hint", &[])),
+                    )
+                    .child(toggle_button)
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(i18n.t("pref_update_mirrors_label", &[])),
+                    )
+                    .child(div().w_full().child(TextArea::new(&input).rows(4)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(i18n.t("pref_update_mirrors_hint", &[])),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(save_button)
+                            .child(fill_button)
+                            .child(check_button),
+                    ),
+            )
+            .on_close(move |_window, cx| {
+                close_editor.update(cx, |editor, cx| {
+                    if editor.mobile_sheet.is_some() {
+                        editor.close_mobile_sheet();
+                        cx.notify();
+                    }
+                });
+            })
+            .into_any_element()
+    }
+
     /// 按弹层种类组装标题与条目。
     fn mobile_sheet_items(
         &self,
@@ -1141,6 +1331,8 @@ impl Editor {
                 self.mobile_paragraph_sheet_items(editor, theme, i18n, cx)
             }
             MobileSheetKind::View => self.mobile_view_sheet_items(editor, theme, i18n),
+            // 设置页自带输入控件，不走通用列表项渲染。
+            MobileSheetKind::Settings => Vec::new(),
         };
         (title, items)
     }
@@ -1170,6 +1362,21 @@ impl Editor {
                     ));
                     row_id += 1;
                 }
+                // Android 没有独立偏好窗口，镜像源等更新设置放在本地弹层里。
+                let settings_editor = editor.clone();
+                items.push(
+                    ListTile::new(("mobile-menu-item", row_id), i18n.t("menu_settings", &[]))
+                        .trailing_icon(IconName::ChevronRight)
+                        .on_click(
+                            move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                settings_editor.update(cx, |editor, cx| {
+                                    editor.mobile_menu_path.clear();
+                                    editor.open_mobile_sheet(MobileSheetKind::Settings, cx);
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                );
                 (sheet_title(MobileSheetKind::Menu, i18n), items)
             }
             MobileMenuLevel::Items {

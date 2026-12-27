@@ -1,4 +1,4 @@
-//! 文本统计：字数、字符数与阅读时长。
+//! 文本统计：字数与字符数。
 //!
 //! 桌面状态栏与 Web 编辑器共用同一套口径，避免两端显示不一致。
 //! 纯函数、无平台依赖，可在 wasm 下编译。
@@ -58,14 +58,9 @@ pub(crate) fn char_count(text: &str) -> usize {
     text.chars().filter(|ch| !ch.is_whitespace()).count()
 }
 
-/// 按字数估算阅读时长（分钟）：中文阅读约每分钟 300 字，非空文档至少 1 分钟。
-pub(crate) fn reading_minutes(words: usize) -> usize {
-    if words == 0 { 0 } else { words.div_ceil(300) }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{char_count, is_cjk_char, reading_minutes, word_count};
+    use super::{char_count, is_cjk_char, word_count};
 
     #[test]
     fn word_count_matches_legacy_behavior() {
@@ -83,15 +78,6 @@ mod tests {
         assert_eq!(char_count(""), 0);
         assert_eq!(char_count("  hello 世界 \n"), 7);
         assert_eq!(char_count("a\tb\nc"), 3);
-    }
-
-    #[test]
-    fn reading_minutes_rounds_up() {
-        assert_eq!(reading_minutes(0), 0);
-        assert_eq!(reading_minutes(1), 1);
-        assert_eq!(reading_minutes(300), 1);
-        assert_eq!(reading_minutes(301), 2);
-        assert_eq!(reading_minutes(900), 3);
     }
 
     #[test]

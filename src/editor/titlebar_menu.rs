@@ -126,6 +126,7 @@ impl Editor {
                 self.view_menu_state(),
                 crate::config::EditorSettings::multi_tab_enabled(cx),
                 crate::config::EditorSettings::snapshot_recording_enabled(cx),
+                &crate::app_menu::merge_window_targets(cx),
             )
             .into_iter()
             .map(MenuItem::owned)
