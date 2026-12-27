@@ -379,6 +379,26 @@ mod tests {
         );
     }
 
+    /// 内置文案不使用彩色 Emoji 专用码点：Android API 33+ 系统 NotoColorEmoji 是 COLR v1，
+    /// rgpui-android 的 swash 文本系统渲染不了（且本 APK 未内置 CBDT 位图 Emoji），
+    /// 这类字符会静默缺字。星形等符号统一用 CJK 字体自带的 `★`（U+2605）。
+    #[test]
+    fn builtin_packs_avoid_emoji_only_codepoints() {
+        for map in [builtin_map(LANG_EN_US_ID), builtin_map(LANG_ZH_CN_ID)] {
+            for (key, value) in map {
+                let unsupported: Vec<u32> = value
+                    .chars()
+                    .map(|ch| ch as u32)
+                    .filter(|cp| (0x1F000..=0x1FAFF).contains(cp) || *cp == 0x2B50)
+                    .collect();
+                assert!(
+                    unsupported.is_empty(),
+                    "内置文案 {key} 含 Android 缺字的 Emoji 码点: {unsupported:x?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn web_packs_are_consistent_subsets_of_builtin() {
         let en = builtin_map(LANG_EN_US_ID);
@@ -441,7 +461,7 @@ mod tests {
         assert_eq!(manager.t("dialog_about_github", &[]), "GitHub");
         assert_eq!(
             manager.t("dialog_about_star", &[]),
-            "如果本项目对您有帮助，那不妨给本项目一颗 Star⭐，十分感谢！"
+            "如果本项目对您有帮助，那不妨给本项目一颗 Star★，十分感谢！"
         );
     }
 

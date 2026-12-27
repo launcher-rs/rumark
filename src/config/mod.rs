@@ -12,11 +12,13 @@ use serde_json::Value;
 
 pub(crate) mod preferences;
 
+#[cfg(not(feature = "tui"))]
+pub(crate) use preferences::open_preferences_window;
 pub(crate) use preferences::{
     ConfigRecoveryReason, EditorSettings, ExportThemeMode, ImagePasteBehavior,
     PendingConfigRecovery, apply_configured_language, apply_configured_theme,
     import_language_config_and_select, import_theme_config_and_select,
-    load_or_create_app_preferences, open_preferences_window, read_app_preferences, set_publish_dir,
+    load_or_create_app_preferences, read_app_preferences, set_publish_dir,
 };
 #[cfg(feature = "export-pdf")]
 pub(crate) use preferences::{

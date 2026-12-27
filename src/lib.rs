@@ -33,6 +33,7 @@ mod i18n;
 mod image_upload;
 mod import;
 mod markdown_input;
+mod mobile_prompt;
 mod net;
 mod page_break;
 mod path_prompt;
@@ -114,6 +115,7 @@ fn android_main(app: android_activity::AndroidApp) {
             }
             i18n::init_with_language_id(cx, &preferences.default_language_id);
             theme::init(cx, &preferences.default_theme_id);
+            mobile_prompt::install(cx);
             config::EditorSettings::init(cx, preferences.table_headers_visible);
             net::install_http_client(cx);
             cx.set_global(wiki_link::WikiLinkCache::default());

@@ -8,6 +8,9 @@
     all(not(debug_assertions), not(feature = "tui")),
     windows_subsystem = "windows"
 )]
+// TUI 构建为了复用导出与编辑器代码，仍会编译偏好设置窗口、快捷键面板、
+// Windows 文件关联等桌面专属模块，但这些入口在单窗口终端下不会被调用。
+#![cfg_attr(feature = "tui", allow(dead_code))]
 
 #[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;

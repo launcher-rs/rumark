@@ -18,10 +18,12 @@ use crate::components::{
     SplitTabToNewWindow, ToggleFocusMode, ToggleMultiTabMode, ToggleSnapshotRecording,
     ToggleTypewriterMode, ToggleViewMode, ToggleWorkspace, UninstallCliTool,
 };
+#[cfg(not(feature = "tui"))]
+use crate::config::open_preferences_window;
 use crate::config::{
     ConfigRecoveryReason, PendingConfigRecovery, apply_configured_language, apply_configured_theme,
     clear_recent_files, import_language_config_and_select, import_theme_config_and_select,
-    open_preferences_window, read_recent_files, record_recent_file, remove_recent_file,
+    read_recent_files, record_recent_file, remove_recent_file,
 };
 #[cfg(not(target_os = "android"))]
 use crate::editor::EditorTabs;
@@ -542,6 +544,9 @@ pub(crate) fn handle_activate_request(cx: &mut App) {
     }
     for raw in paths {
         let path = PathBuf::from(raw);
+        // TUI 单窗口语义下不按窗口查找已打开文档，统一由 open_file_preferring_blank_window
+        // 在当前窗口的标签页中判重/打开。
+        #[cfg(not(feature = "tui"))]
         if focus_open_document(cx, &path) {
             continue;
         }
@@ -1449,6 +1454,8 @@ pub(crate) fn dispatch_menu_action(action: &dyn Action, cx: &mut App) {
     } else if action.as_any().is::<ImportDocx>() {
         prompt_and_import_docx(cx);
     } else if action.as_any().is::<OpenPreferences>() {
+        // TUI 不提供偏好设置入口：语言、主题已有独立菜单，无需重复的偏好浮层。
+        #[cfg(not(feature = "tui"))]
         open_preferences_window(cx);
     } else if let Some(action) = action.as_any().downcast_ref::<OpenRecentFile>() {
         open_recent_file(cx, PathBuf::from(&action.path));
@@ -1847,10 +1854,12 @@ fn build_menus_with_tab_setting(
                 disabled: false,
                 name: i18n_manager.t("win_app_name", &[]).into(),
                 items: vec![
+                    #[cfg(not(feature = "tui"))]
                     MenuItem::action(
                         i18n_manager.t("menu_file_preferences", &[]),
                         OpenPreferences,
                     ),
+                    #[cfg(not(feature = "tui"))]
                     MenuItem::separator(),
                     MenuItem::action(i18n_manager.t("menu_file_quit", &[]), QuitApplication),
                 ],
@@ -1977,6 +1986,7 @@ fn build_menus_with_tab_setting(
                     name: i18n_manager.t("menu_file_recent", &[]).into(),
                     items: recent_items,
                 }),
+                #[cfg(not(feature = "tui"))]
                 MenuItem::action(
                     i18n_manager.t("menu_file_preferences", &[]),
                     OpenPreferences,

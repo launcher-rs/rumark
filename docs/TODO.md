@@ -16,6 +16,7 @@
 ### P3 — 远期
 
 - [ ] 块引用（更完整的任意块引用）、Vim / Emacs 键位模式、云同步 / 多人协作（详见 `docs/ROADMAP.md` P3，暂不启动）。
+- [ ] TUI 图片与 Mermaid 显示：调研与分阶段方案见 `docs/tui-images-mermaid.md`（阶段 1 打通 rgpui-tui 图形协议 → 阶段 2 Text 模式半块字符回退 → 阶段 3 纯文本 Mermaid 字符画），待排期。
 
 ## 3. 验证流程（每次改完照跑）
 

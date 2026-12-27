@@ -47,7 +47,7 @@ mod image_menu;
 ///
 /// 模块在全部平台编译以便桌面侧也能做类型检查，实际只在 Android 渲染路径调用。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-mod mobile;
+pub(crate) mod mobile;
 mod new_document;
 mod persistence;
 /// 文档读取入口：启动、菜单打开与拖放打开共用同一套 BOM / 编码处理。
@@ -697,7 +697,7 @@ impl Editor {
         self.busy_operations.contains(&BusyOperation::Saving)
     }
 
-    /// 是否正显示 TUI 终端内模态输入浮层（路径输入）。
+    /// 是否正显示 TUI 终端内模态浮层（路径输入）。
     pub(crate) fn has_tui_modal_prompt(&self) -> bool {
         #[cfg(all(feature = "tui", not(target_os = "android")))]
         {

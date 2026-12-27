@@ -28,7 +28,7 @@ rgpui windows build --release
 # 纯文本 TUI（产物隔离在 target/tui）
 cargo tui
 cargo tui-run -- [FILES...]
-# 终端图形协议：cargo tui-graphics；TUI 下保留导出与高亮：cargo tui-full
+# 纯文本 TUI 已含 PDF / DOCX / EPUB / HTML 导出；图形协议或高亮：cargo tui-graphics / cargo tui-full
 # 注意：TUI 为实验性纯文本形态，受终端字符网格限制，整体效果并不好，
 # 仅适合轻量查看与纯文本编辑；改动以不破坏桌面 / Web 行为为前提。
 # 终端下无原生文件对话框，路径选择走 src/path_prompt.rs 的应用内输入浮层；

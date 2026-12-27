@@ -125,7 +125,7 @@ fn quick_bar_button(
 
 /// 底部安全区高度：键盘展开时系统 `content_rect` 可能已经扣掉键盘高度，
 /// 再减一次键盘高度避免底部状态栏/弹层被重复垫高出一大片空白。
-pub(super) fn bottom_safe_area(window: &Window) -> Pixels {
+pub(crate) fn bottom_safe_area(window: &Window) -> Pixels {
     let bottom = window.safe_area_insets().bottom;
     #[cfg(target_os = "android")]
     {
@@ -138,7 +138,7 @@ pub(super) fn bottom_safe_area(window: &Window) -> Pixels {
 }
 
 /// 对话框宽度：窄屏（含 Android）按视口扣掉左右留白收缩，避免固定 460px 溢出屏幕。
-pub(super) fn dialog_width(window: &Window) -> f32 {
+pub(crate) fn dialog_width(window: &Window) -> f32 {
     let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
     let default = ThemeDimensions::DEFAULT.dialog_width;
     if cfg!(target_os = "android") || viewport_width < 520.0 {

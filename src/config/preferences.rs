@@ -3724,7 +3724,8 @@ fn open_preferences_window_with_state(
     handle
 }
 
-/// 打开偏好设置窗口。
+/// 打开偏好设置窗口（TUI 构建不提供偏好设置入口，故不编译）。
+#[cfg(not(feature = "tui"))]
 pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesWindow> {
     let preferences = read_app_preferences().unwrap_or_default();
     let theme_options = crate::theme::available_theme_catalog(cx);
