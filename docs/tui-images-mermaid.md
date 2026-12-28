@@ -1,8 +1,8 @@
-# TUI 图片与 Mermaid 显示方案（调研）
+# TUI 图片与 Mermaid 显示方案
 
-> 状态：**仅调研与方案设计，尚未实施**（2026-12-27）。
+> 状态：**阶段 1 + 阶段 2 + 阶段 3 已实施，并补齐默认构建的终端图形协议主动探测与 CJK 字体回退**（2026-12-28）。
 > 触发：参考项目 `temp/ratatui-markdown`（celestia-island/ratatui-markdown 0.3.7）能在终端里显示图片和 Mermaid 图，评估 rumark 该如何做。
-> 结论：rumark 基于 rgpui 而非 ratatui，不能直接复用 `ratatui-image` 或参考项目代码；但 `rgpui-tui` 已内置终端图形协议与图片光栅化，主要工作是打通 rumark 渲染层的降级分支与尺寸/回退策略。
+> 结论：rumark 基于 rgpui 而非 ratatui，不能直接复用 `ratatui-image` 或参考项目代码；但 `rgpui-tui` 已内置终端图形协议与图片光栅化，主要工作是打通 rumark 渲染层的降级分支与尺寸/回退策略。阶段 2 最终落在 `rgpui-tui` 的 Text 模式字符层（半块精灵渲染），而非 rumark 侧逐格元素。
 
 ## 1. 参考项目 ratatui-markdown 怎么做的
 
@@ -62,8 +62,8 @@
 ### 2.2 rumark 当前实现与问题
 
 - 构建形态（`Cargo.toml` / `.cargo/config.toml`）：
-  - `cargo tui`：`--no-default-features --features tui,export-pdf,export-docx,export-epub`，只启用 `rgpui-platform/tui-text`（无 KGP/iTerm2/Sixel），未启用 `mermaid-render`；
-  - `cargo tui-graphics`：`--no-default-features --features tui-full,export-pdf,export-docx,export-epub`，有 KGP/iTerm2/Sixel 与 `mermaid-render`，但 **没有 `rgpui/svg`**（`gui` 关闭）；
+  - `cargo tui`：`--no-default-features --features tui,export-pdf,export-docx,export-epub`，`tui` 启用 `rgpui-platform/tui`（编入 KGP/iTerm2/Sixel，不含桌面栈与 `rgpui/svg`），启动期由 `rgpui-tui::capabilities` 主动探测终端能力；
+  - `cargo tui-graphics`：`--no-default-features --features tui-full,export-pdf,export-docx,export-epub`，在默认 TUI 基础上额外启用 `rgpui/svg` + `svg-raster-images` 供 Mermaid SVG 栅格化；
   - `cargo tui-full`：默认特性 + `tui-full`，有 `gui`（含 `rgpui/svg`、`rgpui/svg-raster-images`、`mermaid-render`）与图形协议。
 - `src/components/block/render.rs::render_image_content` 开头 `if cfg!(feature = "tui")` **无条件**返回单行 `[图片: alt]` 占位，图形终端里也从不调用 `img()`。
 - `render_mermaid_source`：
@@ -116,29 +116,36 @@
      - 给 `img()` 补 `with_fallback`（或在上层失败时回退源码），避免 SVG 加载失败留白。
 5. **文档与提示**：Text 模式下图片显示 `[图片: alt]`；可在占位文案或 README 注明「终端需支持 Kitty/iTerm2/Sixel 图形协议，或设置 `RGPUI_TUI_MODE=ansi` 使用半块模式；请用 `cargo tui-graphics` / `cargo tui-full` 构建」。
 
-### 阶段 2：Text 模式半块字符回退（覆盖 Windows Terminal / tmux）
+### 阶段 2：Text 模式半块字符回退（已实施，覆盖 Windows Terminal / tmux）
 
 目标：不依赖图形协议，在任意真彩色终端里也能看到图片与 Mermaid（对应 `ratatui-image` 的 Halfblocks）。
 
-- 在 Text 模式下把图片转成「每格一个 `▀`」的元素：上半格用前景色、下半格用背景色，每个字符格覆盖 2 个垂直像素；宽度按字符格等比缩放。
-- 实现方式二选一：
-  - 逐格 `div().bg(bottom).text_color(top).child("▀")`：实现简单，但 80×20 的图就是 1600 个节点，大图需限制尺寸/行数；
-  - 自定义 `Element` 直接 `paint_quad`（背景色）+ 绘制 `▀` 字形（前景色），节点少、性能好，但需要处理字形缓存与 Text 模式反查（`▀` 在 TUI 文本系统里应能正常反查为字符）。
-- Mermaid 复用阶段 1 的 SVG 栅格化结果，走同一套半块渲染；纯 `tui` 构建无 `mermaid-render` 时仍显示源码。
+- **实际实现**：在 `rgpui-tui/src/text_grid.rs::paint_halfblock_sprites`（Text 模式 `include_borders` 分支）里把 `PolychromeSprite` 采样为「每格一个 `▀`」：上半格前景色、下半格背景色，每格取上下两个垂直采样点；按 `content_mask`、圆角 SDF、不透明 Quad 遮挡顺序裁剪，且字形层晚于半块层绘制，上层文字仍可覆盖图片。比 rumark 侧逐格元素方案性能更好，也自动覆盖所有 `img()` 来源（本地/远程/data URI/Mermaid SVG/表格内图片）。
+- 变更已推送到 `launcher-rs/rgpui.git` main（rumark 通过 git 源引用）；本机联调可直接 `python .cargo/rgpui-source.py path`，提交/发布前 `python .cargo/rgpui-source.py git`。
+- rumark 侧已解除 `render_image_content` 在 Text 模式的强制 `[图片: alt]` 占位，统一走 `img()`：像素模式按图形协议输出位图，Text 模式由 `rgpui-tui` 采样成 `▀` 半块；字符格对齐与单行加载/失败占位在 TUI 下统一生效。
+- Mermaid 像素模式复用阶段 1 的 SVG 栅格化结果，Text 模式走阶段 3 的字符画；纯 `tui` 且无 `mermaid-render` 的手动最小构建仍显示源码。
 - 备选：显式 `RGPUI_TUI_MODE=ansi` 让 rgpui-tui 整屏走半块像素模式（已可用），但整屏文字都会变成半块块状且不可选中，只适合作为手动开关，不建议默认。
 
-### 阶段 3（可选）：纯文本 Mermaid 字符画
+### 阶段 3：纯文本 Mermaid 字符画（已实施）
 
-目标：像 ratatui-markdown 的 `mermaid` 模块一样，用 Unicode 框线输出可读、可选中、任何终端可用的图表。
+目标：像 ratatui-markdown 的 `mermaid` 示例一样，用 Unicode 框线输出可读、可选中、任何终端可用的图表。
 
-- 不必另写解析器：rumark 已依赖 `mermaid-renderer`，可用 `parse_mermaid_strict` + `compute_layout` 得到 `Layout { kind, nodes, edges, subgraphs, width, height, diagram }`（节点/边都是像素坐标 + `TextBlock` 标签 + 形状/箭头信息）。
-- 新增 `src/components/mermaid/text.rs`：
-  - 选字符格比例（例如 8×16 px/格），按最大宽度缩放布局；
-  - 节点画框（`┌─┐│└─┘` 或圆角），标签按 `unicode-width` 居中/换行；
-  - 边按折线栅格化到网格（横竖线 + 拐角 + 箭头 `▼▶◀▲`），边标签占位避让；
-  - 输出 `Vec<Line>`/带样式 span，由块渲染为多行文本（`div().flex_col()`），可配合主题色。
-- 优先支持 flowchart/state/class（共用节点-边布局），再补 sequence/pie/gantt（`diagram: DiagramData` 里有各自的布局数据）。
-- 工作量中等偏大（参考项目同类实现约 3700 行，含自研解析器；我们复用布局可少掉解析部分）；效果上限不如 SVG，但 Text 模式可读性远好于源码。
+- **实际实现**：`src/components/mermaid/text.rs` 用 `mermaid_renderer::parse_mermaid_strict` 拿 `Graph`（节点、边、方向、子图），**按字符格重新分层布局**（不复用像素坐标的 `compute_layout`，避免中文标签被像素缩放挤压）：
+  - Kahn 分层（环路节点放末层），纵向按层、横向按列；横向图自动收紧标签折行宽度（16→12→8）与列间距，尽量在终端宽度内完整显示；
+  - 节点按 `NodeShape` 画直角/圆角框，标签按 CJK 全角宽度居中/折行（宽字符第二列标记 `continuation`，不插空格）；
+  - 每层节点在视口内水平居中，分叉/会合点按目标列有序共用横线与 `┴`/`┬`，与 ratatui-markdown 同构；
+  - 所有边先栅格化进共享格集合（半开区间 + 显式端点），再按四邻统一解析为 `─│┌┐└┘├┤┬┴┼`，避免共享拐角出现伪三通或成串 `┼`；`▼`/`▶` 箭头单独覆盖终点；
+  - 边标签按「同分叉点多目标有序分配左右」放在主干两侧或横线上方，仅在空白且非边格处落笔，不压线、不与节点框重叠；无标签虚拟节点补 `●`/`◎`/`◆` 符号代替空框；
+  - 输出 `Vec<Vec<AsciiSpan>>`（`BoxBorder`/`Box`/`Edge`/`Label`/`Muted` 五类色调），由 `Block::render_mermaid_tui_ascii` 拼成逐行 `div()`：框线、连线与箭头用 `theme.foreground` + 粗体（不能用 `theme.accent`，它是悬停背景色，浅色主题下近乎白色导致线条隐形），边标签用 `theme.accent_foreground` + 粗体；窄屏超宽由 `overflow_x_scrollbar()` 兜底。
+- 入口：`components/block/render.rs::render_mermaid_source` 在 `feature = "tui"` 且 `!tui_pixel_output_enabled()` 时优先调用字符画；解析失败、节点/边过多或不支持的图类型回退源码面板。像素模式不受影响。
+- 按 `DiagramKind` 分流：`flowchart` / `state` / `class` / `er` / `journey` / `gantt` / `mindmap` / `sequence` 等产出 `nodes + edges` 的图走通用 `render_flowchart_ascii`；`timeline` / `gitGraph` / `xychart-beta` / `quadrantChart` / `pie` 走专用字符画：
+  - Timeline：竖向主轴 `●` + 分组标题 `━` + 圆角事件框（事件按 CJK 宽度折行）；
+  - GitGraph：分支泳道 + 顶部完整中文分支名图例 + `●`/`◉`/`✕` 提交点 + 新分支/合并折线（`merge X tag:` 时用 `message` 兜底解析源分支）；
+  - XYChart：等分刻度坐标轴 + `▒`/`░` 柱状 + `●`/`◆` 折线（两端短斜过渡）+ 图例；
+  - Quadrant：十字轴与四象限标签 + `◆` 编号散点 + 下方完整图例（轴标签与横线留空不重叠）；
+  - Pie：按占比的水平比例条 + 数值/百分比。
+  - `docs/mermaid-samples.md` 全部 28 个样张均输出字符画，无源码回退。
+- 单测（TUI feature 下）：`components::mermaid::text::tests` 11 个用例覆盖中文标签宽度、箭头与边标签、超宽横向图、虚拟节点符号、TD 对称分叉/会合与居中、timeline、gitGraph、xychart、quadrant、pie 与不支持图回退。
 
 ## 4. 终端支持矩阵（阶段 1 + 2 完成后）
 
@@ -148,28 +155,46 @@
 | iTerm2（≥3.6.9） | Kitty / Hybrid | 真实图片 + Mermaid | 同左 |
 | 旧 iTerm2 | Iterm2 | 真实图片 + Mermaid（PNG） | 同左 |
 | mlterm / foot / Contour | Sixel | 真实图片 + Mermaid | 同左 |
-| Windows Terminal / tmux / 未知终端 | Text | 占位 / Mermaid 源码 | 半块字符显示图片 + Mermaid |
+| Windows Terminal 1.22+（开启 Sixel） | 探测 DA1 → SixelHybrid | 真字符正文 + 图片区域 Sixel 真实位图 | 同左 |
+| tmux / screen / 无应答未知终端 | Text | 占位 / Mermaid 源码 | 字符画 Mermaid + 半块图片（`▀`） |
 | 显式 `RGPUI_TUI_MODE=ansi` | Ansi | 整屏半块（含图片/Mermaid） | 同左 |
+
+> 2026-12-28 补充：Windows Terminal 没有 KGP，Sixel 能力也没有可靠环境变量，原先 `WT_SESSION` 一律判 Text，导致默认 `cargo tui` 只能用 `▀` 半块（约 55×35 采样点，照片明显发糊），而 `ratatui-markdown` 通过 `Picker::from_query_stdio()` 的 `CSI c` 探测命中 Sixel，直接输出真实位图。现 `rgpui-tui::capabilities` 在启动期发送 Kitty 查询 + DA1 + `CSI 16 t` + DSR（150ms 超时、临时 raw mode），命中 Sixel 选 `RenderMode::SixelHybrid`、命中 KGP 选 `Hybrid`，并采信 `CSI 16 t` 的字体像素尺寸；`TuiTextSystem` 增加 CJK 回退字体（微软雅黑 / 苹方 / Noto CJK），像素模式下中文不再显示方框。可用 `RGPUI_TUI_MODE` 显式覆盖，`RGPUI_TUI_PROBE=0` 关闭主动探测。整屏 Sixel（`RGPUI_TUI_MODE=sixel`）实测导致编辑卡顿、菜单/状态栏被终端缩放裁切且光标不可见，因此 `SixelHybrid` 只把位图精灵区域用 Sixel 输出，正文/菜单/状态栏保持终端真字符与脏格 diff，输出量从每帧 ~460KB 降到图片静止时 0。
 
 ## 5. 风险与注意事项
 
 - **性能**：像素模式下 rgpui-tui 每帧把整屏 Scene 光栅化成 RGBA（`cols*cell_w × rows*cell_h`），图片越大、帧率越高开销越大；需限制单图最大行数/像素，并依赖 KGP 的 tile 差分缓存。Text 模式半块元素节点数也要设上限。
 - **异步加载**：图片/SVG 是异步解码，首帧走 loading 占位；Mermaid 路径要补 `with_fallback`，避免失败留白。
 - **字符格尺寸**：默认 10×20 是保守估计，KGP 终端可能拿不到真实 cell 尺寸；尺寸对齐依赖 `RGPUI_TUI_CELL` 校准，错位时图片会溢出或留白。
-- **Text 模式语义**：rgpui-tui 的 Text 模式按设计只画字形，不能改框架行为（框架不随 rumark 发布，当前锁定 crates.io 1.9.2）；半块回退应在 rumark 侧用元素实现。
+- **Text 模式语义**：半块回退已合入 `rgpui-tui` 的 Text 模式字符层（`paint_halfblock_sprites`），仅限 Text 模式生效；Hybrid 模式仍由 KGP 图形层画真实像素、字符层输出真字符，两者不会叠加重复。rumark 现已切换为 rgpui git 源，不再锁定 crates.io 版本。
 - **许可证**：参考项目为 SySL-1.0 且绑定 ratatui 类型，不复制代码、不引入 `ratatui-image`/`ratatui-markdown` 依赖。
-- **定位**：`docs/ROADMAP.md` 目前把 TUI 定为轻量查看、不投入新功能；实施前需要同步调整该定位说明与 `AGENTS.md` 的 TUI 描述。
+- **定位**：TUI 仍定位轻量查看与纯文本编辑，图片与 Mermaid 显示已补齐到可用水平，不继续投入重型交互功能。
 
-## 6. 验证计划（实施时）
+## 6. 验证结果
 
-- 纯函数单测：字符格尺寸换算（保持宽高比、上限裁剪、最小 1 行）、`RenderMode` → 是否像素输出的映射、Text 模式回退决策。
-- 回归：`cargo fmt --check`、桌面与 TUI 两套 `clippy -D warnings`、`cargo test -p rumark`、`cargo tui` 冒烟（`RGPUI_TUI_MODE=text` 下 Mermaid 仍显示源码、不出现空白块）。
-- 图形模式冒烟：`cargo tui-graphics` + `RGPUI_TUI_MODE=ansi RGPUI_TUI_ALLOW_NON_TTY=1` 抓输出，确认出现 `▀` 半块与图片区域；有条件时在 Kitty/WezTerm/iTerm2/Sixel 终端人工验证 `docs/image-sample.md` 与 `docs/mermaid-samples.md`。
-- 实机 `RGPUI_TUI_MODE=ansi` 下检查窗口缩放、滚动裁剪、图片加载失败占位与 Mermaid 渲染失败回退。
+- 纯函数单测：`components::mermaid::text::tests` 11 个用例（中文全角框线、箭头/边标签、超宽横向图、虚拟节点符号、TD 对称分叉/会合与居中、timeline/gitGraph/xychart/quadrant/pie、不支持图回退）；`tui_cell_aligned_image_size_keeps_aspect_and_bounds`、`rgpui-tui` 半块采样单测。
+- 回归：`cargo fmt --check`、桌面与 `cargo tui` / `cargo tui-graphics` 三套 `clippy -D warnings`、`cargo test -p rumark` 全通过。
+- Text 模式冒烟：`RGPUI_TUI_MODE=text` 打开 `docs/mermaid-samples.md` 输出 Unicode 框线字符画（含中文标签、箭头、连线标签），打开 `docs/image-sample.md` 输出 `▀` 半块位图。
+- 图形模式冒烟：`RGPUI_TUI_MODE=ansi` 下图片与 Mermaid SVG 栅格化出图；有条件时在 Kitty/WezTerm/iTerm2/Sixel 终端人工验证 `docs/image-sample.md` 与 `docs/mermaid-samples.md`。
 
 ## 7. 决策记录
 
 - 2026-12-27：用户选择「先研究，写出方案，以后慢慢处理」。本文档只记录调研与方案，不修改代码；后续实施从阶段 1 开始。
+- 2026-12-28：实施阶段 1 + 2。rgpui 改用 GitHub git 源（`branch = "main"`）；本地联调用 `python .cargo/rgpui-source.py path` 切到 `../rgpui` path 源，推送 rgpui main 后用 `python .cargo/rgpui-source.py git` + `cargo update -p rgpui` 切回并更新锁文件。阶段 2 从「rumark 侧逐格元素」改为「rgpui-tui Text 模式字符层半块采样」，避免元素爆炸并覆盖所有图片来源。
+- 2026-12-28：实施阶段 3。对比参考项目 `temp/ratatui-markdown` 的 `examples/mermaid` 纯文本字符画效果后，采用基于 `mermaid-renderer` `Graph` 的字符格分层布局，避免整屏 `ansi` 半块模式中文糊成黑块的问题；同时解除 rumark 侧 Text 模式对 `img()` 的强制占位，让普通图片走 `▀` 半块回退。
+- 2026-12-28：按用户反馈修复「箭头线条不明显 / 框中不明显」，并用 `temp/ratatui-markdown/examples/mermaid.rs` 的通用模板做同内容对比：连线颜色原来误用 `theme.accent`（悬停背景色，浅色主题近白），改为 `theme.foreground` + 粗体；边标签改 `accent_foreground` + 粗体并避让节点/边格；虚拟节点补 `●`/`◎`/`◆`；引入全局半开区间边格 + 四邻字符解析与每层居中，使 flowchart TD 的分叉/会合与参考项目同构，并额外支持 CJK 宽度、紧凑折行与横向滚动。
+- 2026-12-28：按用户反馈补齐文档下半部分未渲染的图型：`render_graph_ascii` 先按 `DiagramKind` 分流，新增 timeline / gitGraph / xychart-beta / quadrantChart / pie 五种专用字符画；象限图不再被误当成普通节点图画成竖排方框，gitGraph 支持带 tag 的 merge 连线与中文分支名，`docs/mermaid-samples.md` 28 个样张全部有字符画输出。
+- 2026-12-28：按用户反馈优化 `docs/image-sample.md` 的 TUI 观感：`rgpui-tui::paint_halfblock_sprites` 从单点采样改为半格区域平均（消除白色文字 ClearType 彩边被采成紫/橙噪点，抗锯齿笔画变为平滑浅色轮廓）；TUI 入口在未显式设置 `RUST_LOG` 时默认关闭 `rgpui::asset_cache` 的 error 日志，避免样例中的缺失文件 / 404 图片与整段 HTML 响应体刷满终端滚动区。
+- 2026-12-28：继续解决「图片中的文字都是马赛克」——曾改为默认 **Braille 2×4 子像素**（U+2800–U+28FF）并让 Text 模式固有尺寸图片默认放大 2×（`RGPUI_TUI_IMAGE_SCALE=1..4`）；该模式对纯色底大号白字（`docs/assets/*.png` 的 "160x100"）有帮助。
+- 2026-12-28：用同一张 `C:/code/ratatui-markdown/examples/demo.webp` 与 ratatui-markdown Halfblocks 效果对照，Braille 的格内二值化把照片渐变与细节打成斑驳点阵，观感明显不如参考项目；**默认改回 `▀` 双色半块**（与 `ratatui-image` Halfblocks 等价，保留完整 RGB 与平滑渐变），Braille 保留为 `RGPUI_TUI_IMAGE_MODE=braille` 可选项，`RGPUI_TUI_IMAGE_MODE=halfblock` 仍兼容旧设置。默认 2× 放大保留，使小图文字与照片细节都能兼顾。
+- 2026-12-28：与 `ratatui-markdown` 实测截图对照发现差距根因不是半块采样算法，而是参考项目命中了 Windows Terminal 的 Sixel 像素协议、rumark 默认 `cargo tui` 却因 `WT_SESSION` 强制 Text 且未编入图形协议。改为 `tui = ["rgpui-platform/tui"]` 并在 `rgpui-tui` 增加 stdio 能力主动探测 + CJK 回退字体，`cargo tui-run` 即可在支持 Sixel/KGP 的终端直接输出真实位图，不支持时仍走 Text 半块字符画。
+- 2026-12-28：整屏 Sixel 在 Windows Terminal 上虽修好了图片，但编辑体验严重退化（每帧 ~460KB 重绘、菜单/状态栏被缩放裁切、文字偏小、光标不可见）。新增 `RenderMode::SixelHybrid` 作为 Sixel 终端默认模式：正文/菜单/状态栏走终端真字符 + 脏格 diff，仅图片精灵矩形用 Sixel 输出（只重编码变化区域），与 `ratatui-markdown` 的「字符层 + 图片区域 Sixel」架构一致。
+- 2026-12-28：继续优化打字流畅度。`SixelHybrid` 原实现每帧都对 1200×600 全屏做 `rasterize_graphics`（无图也需 25ms、有图 35ms，超过 33ms 帧间隔导致按键处理被占满），且 `render_char_frame` 每次属性切换都用 `execute!` 触发一次 stdout flush。改为：① `Framebuffer` 支持逻辑全屏坐标 + 紧凑裁剪区存储，SixelHybrid 只光栅化图片矩形并集；② 以与裁剪区相交的图元签名缓存静止图片 RGBA（`Arc<Vec<u8>>` 零拷贝传递）；③ 字符层全程 `queue!` + 单帧末尾一次 flush；④ 主循环批量排空输入事件再合并绘制。实测帧 `draw` 耗时：35ms → 2ms（有静止图片）、25ms → 0.2ms（无图），输出量不变（446KB / 1 个 Sixel 帧）。可用 `RGPUI_TUI_PROFILE=1` 打印每帧 `draw` 耗时诊断。
+- 2026-12-28：修复「启动后空白、必须按一次回车才进入 TUI」。`capabilities.rs` 原先用 `crossterm::event::poll()` + 阻塞式 `io::stdin().read()` 读取终端查询应答，Windows 控制台在焦点/鼠标事件时也会唤醒 poll，而 cooked 模式下的 `read()` 会一直等 Enter；探测期间反复 `enable_raw_mode`/`disable_raw_mode` 还与 crossterm 事件状态错位。现把 raw mode 与输入捕获提前到 `TuiPlatform::new`（在 `FrameSink::spawn` 之前开启，由 `_input` RAII 持有到退出），探测不再切换模式；Windows 分支改用 `crossterm::event::read()` 非阻塞收集 `KeyCode::Char`/`Esc` 还原应答字节，Unix 分支保留 raw mode 下的 stdin 读取。PowerShell 真控制台冒烟测试确认启动立即输出首帧、无需回车。
+- 2026-12-28：修复上述启动修复引入的「图片质量下降」——Windows 分支临时用 `crossterm::event::read()` 收集 `KeyCode::Char` 还原应答，但 ConPTY 的 VT 转义序列经 crossterm 虚拟键码/键盘布局映射后 ESC 等控制字节会丢失，DA1 解析不到 Sixel 参数，自动退回 Text 半块字符画。改为 Windows 专用 `PeekConsoleInputW` + `ReadConsoleInputW` 非阻塞读取 `KEY_EVENT.uChar.UnicodeChar` 原样还原应答字节（`rgpui-tui` 的 Windows 依赖额外开启 `Win32_System_Console`），既非阻塞又不丢转义字节。设置 `RGPUI_TUI_DEBUG=1` 可在 stderr 打印探测应答与结果，用于确认终端是否报告 Sixel。
+- 2026-12-28：加固 TUI 下右侧滚动条的鼠标拖动。`editor-scrollbar-thumb` 原热区仅 6px 宽、上下无余量，而终端鼠标坐标按字符格中心量化（步进通常 10×20px），容易点不中；TUI 构建下把热区横向/纵向各放宽 10px（视觉滑块不变），并同步扩大 `scrollbar_hit_bounds` 避免误建选区。窗口级 `MouseMoveEvent` 监听去掉 `event.dragging()` 前置条件，改由 `scrollbar_drag.is_some()` 守卫，避免终端拖动中 pressed_button 丢失时中断跟随。另加 `RGPUI_TUI_MOUSE_DEBUG=1` 打印鼠标事件用于诊断。
+- 2026-12-28：用户确认拖动可用后继续优化：TUI 构建在滑块之下增设全高轨道热区（`editor-scrollbar-track`），点击滑块以外的轨道即可把滑块中心对齐点击处跳转并进入拖动；`scrollbar_hit_bounds` 在 TUI 下覆盖整条轨道，避免轨道点击误建选区；桌面端行为不变。
+- 2026-12-28：修复「图片可以了，但 Mermaid 图片不显示」。启用 `SixelHybrid` 后 `tui_pixel_output_enabled()` 为真，`render_mermaid_source` 走 `render_mermaid_source_rendered` 生成展示 SVG 并交给 `img()`；但 `cargo tui` 未启用 `rgpui/svg`，`SvgRenderer::render_single_frame` 返回 `SVG rendering is disabled`，触发 `render_tui_image_text_placeholder("", ...)` 空占位，图区域看似空白。新增 `components/mermaid::tui_mermaid_png_cache`，复用导出侧 `export::mermaid::svg_to_png_bytes`（resvg 0.48 + 系统字体库，中文标签正常）按 2× 栅格化为同名 `.png` 缓存，再交给 `img()` 走 Sixel/KGP；无导出栅格化能力的最小 TUI 构建则退回 Unicode 字符画。实测 `RGPUI_TUI_MODE=sixel-hybrid` 打开含嵌套 subgraph 的 Mermaid 文档生成 71KB PNG 并输出真实 Sixel 图形，中文标签、菱形/圆柱/曲面节点与连线均清晰。
 
 ---
 

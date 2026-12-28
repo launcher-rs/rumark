@@ -134,6 +134,8 @@ pub struct Block {
     pub selected_range: Range<usize>,
     pub selection_reversed: bool,
     pub(crate) editor_selection_range: Option<Range<usize>>,
+    /// 右键菜单等浮层临时抢走焦点时仍绘制块内选区高亮（菜单关闭后清除）。
+    pub(crate) keep_selection_visible: bool,
     /// 是否处于编辑器跨块选区范围内（含端点为空区间的块）。
     /// 与 `editor_selection_range` 不同，空区间不会丢失该标记，供输入路径判断是否替换跨块选区。
     pub(crate) cross_block_selected: bool,
@@ -291,6 +293,7 @@ impl Block {
             selected_range: 0..0,
             selection_reversed: false,
             editor_selection_range: None,
+            keep_selection_visible: false,
             cross_block_selected: false,
             marked_range: None,
             last_layout: None,

@@ -15,6 +15,7 @@ assets/fonts/*.ttf
 assets/fonts/*.otf
 assets/fonts/*.ttc
 .workbuddy/
+.rgpui/
 vibe_images/
 
 # Trunk (wasm web) 构建产物：单 crate 扁平化后 dist 在仓库根。

@@ -31,6 +31,18 @@ fn tui_grid_aligned() -> bool {
     )
 }
 
+/// 是否绘制块内选区高亮。
+///
+/// 右键菜单等浮层抢走焦点时通过 `keep_selection_visible` 保持高亮，
+/// 避免刚选中的文本在菜单弹出瞬间失去颜色反馈。
+fn should_paint_selection(
+    focused: bool,
+    editor_selection_range: Option<&Range<usize>>,
+    keep_selection_visible: bool,
+) -> bool {
+    focused || editor_selection_range.is_some() || keep_selection_visible
+}
+
 /// 统计源码行数。
 fn source_line_count(text: &str) -> usize {
     text.split('\n').count().max(1)
@@ -1157,10 +1169,11 @@ impl Element for TextBlockElement {
         let selection_color = theme.selection;
         let text_align = input.text_align();
 
-        let (selection_quads, cursor_quad) =
-            if (focused || editor_selection_range.is_some()) && !lines.is_empty() {
-                if self.is_placeholder {
-                    // 占位符：光标落在占位文本之后。
+        // 光标只在块聚焦时绘制；选区在聚焦、跨块选区或右键菜单临时抢焦点期间保持可见。
+        let (selection_quads, cursor_quad) = if !lines.is_empty() {
+            if self.is_placeholder {
+                // 占位符：光标落在占位文本之后。
+                if focused {
                     let layout = &lines[0];
                     let origin_x = aligned_line_left(layout, text_bounds, text_align);
                     let cursor_pos = layout
@@ -1176,40 +1189,53 @@ impl Element for TextBlockElement {
                             cursor_color,
                         )),
                     )
-                } else if selected_range.is_empty() {
-                    // 无选区：仅绘制光标。
-                    let text = input.rendered_text();
-                    (
-                        vec![],
-                        cursor_bounds_for_offset(
-                            &lines,
-                            text_bounds,
-                            line_height,
-                            text,
-                            cursor,
-                            text_align,
-                            px(cursor_width),
-                        )
-                        .map(|bounds| fill(bounds, cursor_color)),
-                    )
                 } else {
-                    let text = input.rendered_text();
-                    let quads = range_segment_bounds(
-                        &lines,
-                        text_bounds,
-                        line_height,
-                        text,
-                        selected_range,
-                        text_align,
-                    )
-                    .into_iter()
-                    .map(|bounds| fill(bounds, selection_color))
-                    .collect();
-                    (quads, None)
+                    (vec![], None)
                 }
+            } else if selected_range.is_empty() {
+                // 无选区：仅聚焦时绘制光标。
+                let text = input.rendered_text();
+                (
+                    vec![],
+                    focused
+                        .then(|| {
+                            cursor_bounds_for_offset(
+                                &lines,
+                                text_bounds,
+                                line_height,
+                                text,
+                                cursor,
+                                text_align,
+                                px(cursor_width),
+                            )
+                            .map(|bounds| fill(bounds, cursor_color))
+                        })
+                        .flatten(),
+                )
+            } else if should_paint_selection(
+                focused,
+                editor_selection_range.as_ref(),
+                input.keep_selection_visible,
+            ) {
+                let text = input.rendered_text();
+                let quads = range_segment_bounds(
+                    &lines,
+                    text_bounds,
+                    line_height,
+                    text,
+                    selected_range,
+                    text_align,
+                )
+                .into_iter()
+                .map(|bounds| fill(bounds, selection_color))
+                .collect();
+                (quads, None)
             } else {
                 (vec![], None)
-            };
+            }
+        } else {
+            (vec![], None)
+        };
 
         // 计算代码段背景四边形，带圆角与内边距。
         let mut code_quads = Vec::new();
@@ -1754,5 +1780,14 @@ mod tests {
         let first_height = lines[0].size(px(20.0)).height;
         assert!(first_height > px(20.0));
         assert_eq!(super::wrapped_line_top(&lines, px(20.0), 1), first_height);
+    }
+
+    /// 右键菜单抢走焦点时，块内 selected_range 的高亮仍须绘制。
+    #[test]
+    fn selection_stays_visible_when_context_menu_takes_focus() {
+        assert!(super::should_paint_selection(true, None, false));
+        assert!(!super::should_paint_selection(false, None, false));
+        assert!(super::should_paint_selection(false, Some(&(1..4)), false));
+        assert!(super::should_paint_selection(false, None, true));
     }
 }

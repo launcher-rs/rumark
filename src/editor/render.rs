@@ -1818,21 +1818,50 @@ impl Render for Editor {
 
         // 移动端滚动条热区：视觉滑块仍保持细条，触摸命中区向左/上下放宽，
         // 否则 6px 宽的滑块在手机上几乎点不到。
+        // TUI 下鼠标坐标按字符格中心量化（步进通常 10×20px），6px 热区可能
+        // 与最右一列的格心错开而点不中，因此同样放宽命中区，视觉滑块宽度不变。
         let touch_scrollbar = Self::touch_fling_enabled();
-        let scrollbar_pad_y = if touch_scrollbar { 12.0_f32 } else { 0.0 };
-        let scrollbar_pad_x = if touch_scrollbar { 26.0_f32 } else { 0.0 };
+        #[cfg(feature = "tui")]
+        let tui_scrollbar = true;
+        #[cfg(not(feature = "tui"))]
+        let tui_scrollbar = false;
+        let scrollbar_pad_y = if touch_scrollbar {
+            12.0_f32
+        } else if tui_scrollbar {
+            10.0
+        } else {
+            0.0
+        };
+        let scrollbar_pad_x = if touch_scrollbar {
+            26.0_f32
+        } else if tui_scrollbar {
+            10.0
+        } else {
+            0.0
+        };
         let scrollbar_hit_width = d.scrollbar_width + scrollbar_pad_x;
         let scrollbar_wrapper_top = (thumb_top - scrollbar_pad_y).max(0.0);
         let scrollbar_wrapper_height = (thumb_height + scrollbar_pad_y * 2.0)
             .min((viewport_height - scrollbar_wrapper_top).max(thumb_height));
+        // TUI 下整条轨道都可点击跳转/拖动，热区覆盖整列，避免点击轨道时误建选区。
+        let hit_top = if tui_scrollbar {
+            0.0
+        } else {
+            scrollbar_wrapper_top
+        };
+        let hit_height = if tui_scrollbar {
+            viewport_height
+        } else {
+            scrollbar_wrapper_height
+        };
         self.scrollbar_hit_bounds = show_custom_scrollbar.then(|| {
             Bounds::new(
                 point(
                     viewport_bounds.origin.x
                         + px(viewport_width - d.scrollbar_right - scrollbar_hit_width),
-                    viewport_bounds.origin.y + px(scrollbar_wrapper_top),
+                    viewport_bounds.origin.y + px(hit_top),
                 ),
-                size(px(scrollbar_hit_width), px(scrollbar_wrapper_height)),
+                size(px(scrollbar_hit_width), px(hit_height)),
             )
         });
 
@@ -1840,6 +1869,40 @@ impl Render for Editor {
             let scrollbar_editor = editor.clone();
             let track_origin_y = f32::from(viewport_bounds.origin.y);
             let visual_top = thumb_top - scrollbar_wrapper_top;
+            // TUI 下先铺一层全高轨道热区：点滑块以外即可跳转到对应位置并继续拖动；
+            // 滑块 div 在其后绘制，命中优先级更高，保留「抓取滑块不跳动」的手感。
+            let content_area = if tui_scrollbar {
+                let track_editor = editor.clone();
+                content_area.child(
+                    div()
+                        .id("editor-scrollbar-track")
+                        .absolute()
+                        .occlude()
+                        .keep_soft_keyboard()
+                        .top(px(0.0))
+                        .right(px(d.scrollbar_right))
+                        .w(px(scrollbar_hit_width))
+                        .h(px(viewport_height))
+                        .cursor_pointer()
+                        .on_hover(cx.listener(Self::on_editor_hover))
+                        .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                            let pointer_y_in_track = f32::from(event.position.y) - track_origin_y;
+                            let _ = track_editor.update(cx, |editor, cx| {
+                                cx.stop_propagation();
+                                editor.start_scrollbar_drag(
+                                    thumb_height * 0.5,
+                                    track_height,
+                                    thumb_height,
+                                    max_scroll_y,
+                                    cx,
+                                );
+                                editor.update_scrollbar_drag(pointer_y_in_track, cx);
+                            });
+                        }),
+                )
+            } else {
+                content_area
+            };
             content_area.child(
                 div()
                     .id("editor-scrollbar-thumb")
@@ -1897,10 +1960,12 @@ impl Render for Editor {
                                 window.on_mouse_event({
                                     let editor = editor.clone();
                                     move |event: &MouseMoveEvent, phase, _window, cx| {
-                                        if !phase.bubble() || !event.dragging() {
+                                        if !phase.bubble() {
                                             return;
                                         }
-
+                                        // 由 `scrollbar_drag.is_some()` 守卫拖动态，不依赖
+                                        // `event.dragging()`：终端鼠标移动在部分场景下不带
+                                        // pressed_button，仍应能继续跟随滑块。
                                         let pointer_y_in_track =
                                             f32::from(event.position.y) - track_origin_y;
                                         let _ = editor.update(cx, |editor, cx| {

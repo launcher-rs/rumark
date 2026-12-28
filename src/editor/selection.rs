@@ -144,11 +144,6 @@ impl Editor {
         // 新触摸落下立即停住惯性滚动，并把当前偏移作为新的速度采样基线。
         self.begin_touch_scroll(cx);
 
-        if self.view_mode != ViewMode::Rendered {
-            cx.propagate();
-            return;
-        }
-
         // 滚动条热区内的按下属于滑块拖拽，不建立跨块选区/自动滚动。
         if self
             .scrollbar_hit_bounds
@@ -161,6 +156,13 @@ impl Editor {
         // 上一轮拖拽若漏掉松开（如窗口失焦），丢弃残留的自动滚动循环。
         self.drag_autoscroll_task = None;
         self.drag_pointer = Some(event.position);
+
+        if self.view_mode == ViewMode::Source {
+            // 源码模式整篇文档是一个块，块内自处理点击/拖选；
+            // 编辑器只需记录拖拽指针以驱动越界自动滚动，不建立跨块选区。
+            cx.propagate();
+            return;
+        }
 
         if event.modifiers.shift
             && self.extend_cross_block_selection_to_point(event.position, window, cx)
@@ -512,7 +514,7 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.dragging() || self.cross_block_drag.is_none() {
+        if !event.dragging() || self.drag_pointer.is_none() {
             return;
         }
         // 触摸拖动用于滚动正文（核心现在会同时派发拖动 MouseMove），
@@ -522,7 +524,7 @@ impl Editor {
         }
 
         self.drag_pointer = Some(event.position);
-        if self.apply_drag_selection_at(event.position, cx) {
+        if self.cross_block_drag.is_some() && self.apply_drag_selection_at(event.position, cx) {
             cx.notify();
         }
         self.ensure_drag_autoscroll(cx);
@@ -568,7 +570,7 @@ impl Editor {
 
     /// 拖拽指针越过视口上下边缘时启动自动滚动循环（已在运行则忽略）。
     fn ensure_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
-        if self.drag_autoscroll_task.is_some() || self.cross_block_drag.is_none() {
+        if self.drag_autoscroll_task.is_some() || self.drag_pointer.is_none() {
             return;
         }
         self.drag_autoscroll_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -592,7 +594,7 @@ impl Editor {
 
     /// 拖拽自动滚动单帧：滚动视口并用视口内探测点延伸选区；拖拽结束返回假。
     fn drag_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.cross_block_drag.is_none() {
+        if self.drag_pointer.is_none() {
             return false;
         }
         let Some(pointer) = self.drag_pointer else {
@@ -631,12 +633,31 @@ impl Editor {
                 .y
                 .clamp(viewport.top() + px(2.0), viewport.bottom() - px(2.0)),
         );
-        if self.apply_drag_selection_at(probe, cx) {
-            cx.notify();
-        } else if self.cross_block_selection.is_none() {
-            self.extend_anchor_block_selection_at(probe, cx);
+        if self.cross_block_drag.is_some() {
+            if self.apply_drag_selection_at(probe, cx) {
+                cx.notify();
+            } else if self.cross_block_selection.is_none() {
+                self.extend_anchor_block_selection_at(probe, cx);
+            }
+        } else if self.view_mode == ViewMode::Source {
+            self.extend_source_block_selection_at(probe, cx);
         }
         true
+    }
+
+    /// 自动滚动时用探测点延伸源码模式单块的块内选区。
+    fn extend_source_block_selection_at(&self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(visible) = self
+            .document
+            .visible_blocks()
+            .iter()
+            .find(|visible| visible.entity.read(cx).is_source_raw_mode())
+        else {
+            return;
+        };
+        visible.entity.update(cx, |block, cx| {
+            block.extend_pointer_selection_at(position, cx)
+        });
     }
 
     /// 自动滚动时用探测点延伸锚点块的块内选区（块已滚出视口时由跨块路径接管）。
@@ -1747,7 +1768,10 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use rgpui::{AppContext, Bounds, Context, TestAppContext, point, px, size};
+    use rgpui::{
+        AppContext, Bounds, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        TestAppContext, point, px, size,
+    };
 
     use super::{CrossBlockSelection, CrossBlockSelectionEndpoint, Editor};
     use crate::components::{BlockKind, Cut, HorizontalSelectMotion, Undo, UndoKind};
@@ -3088,6 +3112,88 @@ mod tests {
                     .visible_blocks()
                     .iter()
                     .all(|visible| visible.entity.read(cx).editor_selection_range.is_none())
+            );
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn source_mode_mouse_down_tracks_drag_pointer_without_cross_block_drag() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            let mut editor = Editor::from_markdown(cx, "alpha\nbeta".to_string(), None);
+            editor.toggle_view_mode(cx);
+            editor
+        });
+        redraw(cx);
+
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(12.0), px(30.0)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.on_editor_capture_mouse_down(&down, window, cx);
+                assert_eq!(editor.drag_pointer, Some(down.position));
+                assert!(editor.cross_block_drag.is_none());
+            });
+        });
+
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: down.position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.on_editor_mouse_up(&up, window, cx));
+        });
+        editor.read_with(cx, |editor, _cx| {
+            assert_eq!(editor.drag_pointer, None);
+            assert!(editor.drag_autoscroll_task.is_none());
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn source_mode_drag_autoscroll_scrolls_and_extends_selection() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            let markdown = "line of source text\n".repeat(400);
+            let mut editor = Editor::from_markdown(cx, markdown, None);
+            editor.toggle_view_mode(cx);
+            editor
+        });
+        redraw(cx);
+
+        let viewport = editor.read_with(cx, |editor, _cx| editor.scroll_handle.bounds());
+        editor.update(cx, |editor, cx| {
+            assert!(
+                editor.scroll_handle.max_offset().y > px(0.0),
+                "源码内容应超出可视区域"
+            );
+            let block = editor.document.visible_blocks()[0].entity.clone();
+            block.update(cx, |block, cx| {
+                block.is_selecting = true;
+                block.move_to(0, cx);
+            });
+            // 指针停在视口下缘之外：与渲染模式一样触发自动滚动并按探测点延伸选区。
+            editor.drag_pointer = Some(point(viewport.center().x, viewport.bottom() + px(40.0)));
+            for _ in 0..12 {
+                assert!(editor.drag_autoscroll_tick(cx));
+            }
+            assert!(
+                editor.scroll_handle.offset().y < px(0.0),
+                "拖选越界应驱动视口向下滚动"
+            );
+            assert!(
+                block.read(cx).selected_range.end > 0,
+                "自动滚动应把源码选区延伸到可视区域之外"
             );
         });
         cx.quit();

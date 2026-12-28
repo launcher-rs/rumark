@@ -651,6 +651,12 @@ const KEY_BINDINGS: &[ShortcutDefinition] = &[
         command: ShortcutCommand::ToggleViewMode,
         id: "toggle_view_mode",
         category: ShortcutCategory::Navigation,
+        // TUI 下终端把 Ctrl+/ 送成 0x1F，crossterm 在 Unix 侧解析为 ctrl-7；
+        // ctrl-tab 会被 Windows Terminal 拦截，cmd-tab（Win+Tab/Super+Tab）会被系统拦截，
+        // 因此 TUI 额外绑定 ctrl-7，使按 Ctrl+/ 就能切换源码模式。
+        #[cfg(feature = "tui")]
+        default_keys: &["ctrl-7", "ctrl-/", "ctrl-tab"],
+        #[cfg(not(feature = "tui"))]
         default_keys: &["ctrl-/", "ctrl-tab", "cmd-tab"],
         context: None,
     },
@@ -1262,13 +1268,21 @@ mod tests {
 
     #[test]
     fn toggle_view_mode_has_default_shortcuts() {
+        #[cfg(feature = "tui")]
+        let expected = vec![
+            "ctrl-7".to_string(),
+            "ctrl-/".to_string(),
+            "ctrl-tab".to_string(),
+        ];
+        #[cfg(not(feature = "tui"))]
+        let expected = vec![
+            "ctrl-/".to_string(),
+            "ctrl-tab".to_string(),
+            "cmd-tab".to_string(),
+        ];
         assert_eq!(
             resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::ToggleViewMode),
-            vec![
-                "ctrl-/".to_string(),
-                "ctrl-tab".to_string(),
-                "cmd-tab".to_string()
-            ]
+            expected
         );
     }
 

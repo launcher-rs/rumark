@@ -114,11 +114,14 @@ automation = ["rgpui/control-channel"]
 # `rgpui android dev` 默认传入此 feature，用于启用框架的 Android 热更新跳板。
 hot-reload = ["rgpui/hot-reload"]
 # 终端后端：启用后入口在编译期切换为 TUI（`cfg(feature = "tui")`），默认 GUI 构建不引入终端依赖。
-# 默认走纯文本 TUI：不编入 KGP / iTerm2 / Sixel 图形协议，体积最小。
+# 默认编入 KGP / iTerm2 / Sixel 图形协议（不含桌面/GUI/SVG 依赖）：启动时主动探测终端能力，
+# 支持像素协议的终端（如开启 Sixel 的 Windows Terminal）直接显示真实位图，其余回退 Text 半块。
 # 构建请用独立 target 目录（`cargo tui` 别名或 `rgpui tui build`，默认 target/tui），避免覆盖 GUI 产物。
-tui = ["rgpui-platform/tui-text"]
-# 需要在终端里保留像素图形协议时用 `cargo tui-full`（产物 target/tui-full）。
-tui-full = ["tui", "rgpui-platform/tui"]
+tui = ["rgpui-platform/tui"]
+# 需要 Mermaid SVG 栅格化时用 `cargo tui-full`（产物 target/tui-full）。
+# 同时启用 rgpui/svg 与 svg-raster-images：Mermaid 展示 SVG 由此栅格化，
+# 这样 `cargo tui-graphics --no-default-features --features tui-full,...` 也能出图。
+tui-full = ["tui", "rgpui/svg", "rgpui/svg-raster-images"]
 
 # 以下依赖只在原生平台使用：wasm 下要么依赖原生 TLS（reqwest blocking），
 # 要么提供桌面专属的更新组件（rgpui-extra/ui），均无法编译到 wasm。
@@ -134,8 +137,8 @@ usvg = { version = "0.48", optional = true, default-features = false, features =
 uuid = "1.23"
 # bundled-themes：把 rgpui 内置的 37 套主题（Catppuccin / Gruvbox / Tokyo Night 等）
 # 编入二进制并注册到 ThemeRegistry，主题菜单与偏好设置下拉会自动列出，无需逐个内置。
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", default-features = false, features = ["bundled-themes"] }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", default-features = false }
+rgpui = { version = "1.9.3", default-features = false, features = ["bundled-themes"] }
+rgpui-platform = { version = "1.9.2", default-features = false }
 schemars = "1"
 toml = "1"
 url = "2"
@@ -146,20 +149,18 @@ ratex-parser = "0.1.9"
 ratex-svg = { version = "0.1.9", features = ["embed-fonts", "standalone"] }
 directories = "6"
 sys-locale = "0.3"
-# rgpui 扩展组件库；ui feature 提供更新对话框与状态栏进度模型。
-# 直接使用 github 源码（不再发 crates.io）；本地改动先推到 launcher-rs/rgpui-extra main。
-# 其对 rgpui 的要求是 >=1.8.3,<2，由下方 [patch.crates-io] 统一到 git 版 rgpui。
-rgpui-extra = { git = "https://github.com/launcher-rs/rgpui-extra.git", features = ["ui"] }
+
+rgpui-extra = { version='0.2', features = ["ui"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "default-tls", "multipart"] }
 
 # 桌面标题栏品牌图标矢量特效（发光/扫光）；仅 gui 桌面构建启用，TUI/Android 不编译。
 [target.'cfg(all(not(target_family = "wasm"), not(target_os = "android")))'.dependencies]
-rgpui-render = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", default-features = false, optional = true }
+rgpui-render = { version = "1.9.2", default-features = false, optional = true }
 
 # Web 端 DOM 所见即所得编辑器与 i18n 层的浏览器绑定，只在 wasm 目标启用。
 [target.'cfg(target_family = "wasm")'.dependencies]
 # i18n 层基于 rgpui 通用管理器（无平台特性），沿用原 rumark-core 的引入方式。
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", default-features = false }
+rgpui = { version = "1.9.3", default-features = false }
 console_error_panic_hook = "0.1.7"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -184,8 +185,8 @@ libc = "0.2"
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", features = ["test-support"] }
-rgpui-platform = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main", features = ["test-support"] }
+rgpui = { version = "1.9.3", features = ["test-support"] }
+rgpui-platform = { version = "1.9.2", features = ["test-support"] }
 
 # dev crate 一级优化：避免布局/文本测量/逐帧重绘这些热路径在 opt-level 0 下一塌糊涂。
 # opt-level 1 比 2 编译更小更快，日常足够用了。
@@ -238,13 +239,12 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [target.'cfg(target_os = "android")'.dependencies]
-rgpui-android = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main" }
+rgpui-android = { version = "1.9.3" }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 jni = "0.22"
 log = "0.4"
 
-# rgpui-extra 仍从 crates.io 引用 rgpui，必须和上面 git 源写成完全一致的 URL + branch，
-# 否则 crates.io 版与 git 版是两个不同的 crate，类型无法互通。
-[patch.crates-io]
-rgpui = { git = "https://github.com/launcher-rs/rgpui.git", branch = "main" }
+# rgpui 系列依赖已全部改为 crates.io 官方版本（1.9.3 / 1.9.2），
+# 与 rgpui-extra 同源，无需 [patch.crates-io] 覆盖；本机联调时再用
+# `.cargo/rgpui-source.py path` 临时切回本地并补 patch。

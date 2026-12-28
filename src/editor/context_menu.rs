@@ -123,9 +123,46 @@ impl Editor {
         }
     }
 
+    /// 右键菜单弹出期间保持当前非空块内选区高亮（菜单会抢走焦点）。
+    pub(super) fn mark_selection_visible_for_context_menu(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for visible in self.document.visible_blocks() {
+            visible.entity.update(cx, |block, cx| {
+                if !block.selected_range.is_empty() && !block.keep_selection_visible {
+                    block.keep_selection_visible = true;
+                    cx.notify();
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 右键菜单关闭后清除临时高亮标记，恢复常规焦点/选区绘制策略。
+    pub(super) fn clear_keep_selection_visible(&mut self, cx: &mut Context<Self>) {
+        self.context_menu_subscription.take();
+        let mut changed = false;
+        for visible in self.document.visible_blocks() {
+            visible.entity.update(cx, |block, cx| {
+                if block.keep_selection_visible {
+                    block.keep_selection_visible = false;
+                    cx.notify();
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// 关闭当前右键菜单。
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        let had_menu = self.context_menu.take().is_some();
+        if had_menu {
+            self.clear_keep_selection_visible(cx);
             cx.notify();
         }
     }
@@ -139,6 +176,9 @@ impl Editor {
         if had_link_dialog || had_find_bar {
             // 链接弹窗与查找栏曾抢走焦点，关闭后把焦点还给原聚焦块，避免键盘失焦。
             self.pending_focus = self.active_entity_id.or(self.pending_focus);
+        }
+        if had_menu || had_dialog {
+            self.clear_keep_selection_visible(cx);
         }
         if had_menu || had_dialog || had_link_dialog || had_find_bar {
             cx.notify();
@@ -373,6 +413,23 @@ impl Editor {
         }
         #[cfg(test)]
         super::MENU_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // 框架打开 PopupMenu 时会把焦点移出文本块，导致块内 selected_range 高亮消失；
+        // 菜单存在的整个期间保持高亮，DismissEvent 到达后清除标记（此时框架恢复焦点）。
+        let menu_entity = cx.entity();
+        let editor_for_dismiss = editor.clone();
+        let subscription = cx.subscribe_in(
+            &menu_entity,
+            window,
+            move |_, _: &Entity<PopupMenu>, _: &DismissEvent, _window, cx| {
+                editor_for_dismiss.update(cx, |editor, cx| {
+                    editor.clear_keep_selection_visible(cx);
+                });
+            },
+        );
+        editor.update(cx, |editor, cx| {
+            editor.context_menu_subscription = Some(subscription);
+            editor.mark_selection_visible_for_context_menu(cx);
+        });
         let image_data = editor.read(cx).describe_image_menu(block_id, cx);
         let strings = cx.global::<I18nManager>().snapshot();
         // 图片专属条目（定位/复制/缩放/内嵌）置顶，其后接通用块操作。
@@ -2747,5 +2804,26 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
+    }
+
+    #[rgpui::test]
+    async fn context_menu_keeps_block_selection_visible_until_dismiss(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None));
+        editor.update(cx, |editor, cx| {
+            let blocks = editor.document.visible_blocks().to_vec();
+            assert_eq!(blocks.len(), 2);
+            blocks[0]
+                .entity
+                .update(cx, |block, _cx| block.selected_range = 1..4);
+            editor.mark_selection_visible_for_context_menu(cx);
+
+            assert!(blocks[0].entity.read(cx).keep_selection_visible);
+            assert!(!blocks[1].entity.read(cx).keep_selection_visible);
+
+            // 右键菜单关闭后标记清除，不再影响常规焦点策略。
+            editor.clear_keep_selection_visible(cx);
+            assert!(!blocks[0].entity.read(cx).keep_selection_visible);
+            assert!(editor.context_menu_subscription.is_none());
+        });
     }
 }

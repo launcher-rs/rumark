@@ -434,6 +434,13 @@ fn main() {
     // 框架及其平台后端的诊断日志：不调用则 `log` 输出全部静默丢弃。
     // 默认只留 error，`RUST_LOG=debug` 等可提高；release 下 Windows 无
     // 控制台，需重定向 stderr 或从终端启动才看得到。
+    #[cfg(feature = "tui")]
+    if std::env::var_os("RUST_LOG").is_none() {
+        // TUI 直接输出在用户终端：图片测试文档故意包含缺失文件与 404 链接，
+        // `rgpui::asset_cache` 的 error（还会附上完整 HTML 响应体）会刷满终端
+        // 滚动区；默认静默，显式设置 RUST_LOG 时仍可按需打开。
+        unsafe { std::env::set_var("RUST_LOG", "error,rgpui::asset_cache=off") };
+    }
     #[cfg(not(target_family = "wasm"))]
     init_logging();
 

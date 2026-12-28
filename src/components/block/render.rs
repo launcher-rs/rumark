@@ -12,6 +12,8 @@ const EDITOR_KEY_CONTEXT: &str = "BlockEditor";
 use super::element::{CodeLanguageBarElement, TextBlockElement};
 use super::table_axis_menu::{open_table_axis_menu, render_table_axis_menu};
 use super::{Block, BlockEvent, BlockKind, ImageRuntime};
+#[cfg(all(feature = "tui", feature = "mermaid-render"))]
+use crate::components::mermaid::text::{AsciiTone, render_mermaid_ascii};
 use crate::components::{
     AxisMarker, ColumnLayout, Editor, HtmlCssColor, HtmlDocument, HtmlImageAlign, HtmlNode,
     HtmlNodeKind, InlineScript, TableAxisHighlight, TableAxisKind, TableCellInlineImageSegment,
@@ -183,6 +185,87 @@ fn tui_image_label(alt: &str, i18n: &I18nSnapshot) -> String {
     } else {
         format!("[{placeholder}: {alt}]")
     }
+}
+
+/// TUI 像素模式下图片加载/失败的单行占位。
+///
+/// 像素模式虽然能画位图，但加载中或解码失败时仍要退化为文本；行高锁定为
+/// 一个字符格，避免占位框把后续字符行推到半格位置。
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn render_tui_image_text_placeholder(label: SharedString, theme: &Theme) -> AnyElement {
+    div()
+        .w_full()
+        .h(crate::theme::tui_line_height_px())
+        .line_height(rems(crate::theme::text_line_height()))
+        .text_size(px(crate::theme::active_typography().text_size))
+        .text_color(theme.muted_foreground)
+        .child(label)
+        .into_any_element()
+}
+
+/// 把 `Length` 近似换算成像素，供 TUI 字符格对齐使用。
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn definite_length_px(length: Length, base_px: f32) -> Option<f32> {
+    match length {
+        Length::Definite(definite) => Some(f32::from(definite.to_pixels(
+            rgpui::AbsoluteLength::Pixels(px(base_px.max(1.0))),
+            px(16.0),
+        ))),
+        Length::Auto => None,
+    }
+}
+
+/// TUI 像素模式下的图片显示尺寸，按字符格取整以维持整行对齐。
+///
+/// 已知固有尺寸时按宽高比等比缩放并限制在 `max_width × max_height` 内；
+/// 显式 HTML 宽高优先并吸附到最近格。未知固有尺寸（如远程图片）退化为
+/// 最大可用列宽 × `fallback_rows` 行。
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn tui_cell_aligned_image_size(
+    intrinsic: Option<(u32, u32)>,
+    max_width: f32,
+    max_height: f32,
+    exact_width: Option<f32>,
+    exact_height: Option<f32>,
+    fallback_rows: usize,
+) -> (f32, f32) {
+    let (cell_w, cell_h) = crate::theme::tui_cell_size();
+    let max_cols = (max_width / cell_w).floor().max(1.0) as usize;
+    let max_rows = (max_height / cell_h).floor().max(1.0) as usize;
+    // TUI Text 模式下字符格是唯一显示分辨率（默认 ▀ 半块，可选 Braille 2×4 子像素），
+    // 原尺寸 1:1 显示时小字与细节会被压扁；适度放大让细节可辨，
+    // 仍受 max_cols / max_rows 限制，且可用 RGPUI_TUI_IMAGE_SCALE 调整。
+    // 注意：RGPUI_TUI_IMAGE_MODE=braille 时同样受益于放大后的点阵密度。
+    let scale = if cfg!(feature = "tui") && !crate::theme::tui_pixel_output_enabled() {
+        std::env::var("RGPUI_TUI_IMAGE_SCALE")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(2.0)
+            .clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let cols = exact_width
+        .map(|width| (width / cell_w).round() as usize)
+        .unwrap_or_else(|| match intrinsic {
+            Some((image_width, _)) if image_width > 0 => {
+                (image_width as f32 * scale / cell_w).ceil() as usize
+            }
+            _ => max_cols,
+        })
+        .clamp(1, max_cols);
+    let rows = exact_height
+        .map(|height| (height / cell_h).round() as usize)
+        .unwrap_or_else(|| match intrinsic {
+            Some((image_width, image_height)) if image_width > 0 && image_height > 0 => {
+                let px_width = cols as f32 * cell_w;
+                ((image_height as f32 * px_width / image_width as f32 / cell_h).ceil() as usize)
+                    .max(1)
+            }
+            _ => fallback_rows.max(1),
+        })
+        .clamp(1, max_rows);
+    (cols as f32 * cell_w, rows as f32 * cell_h)
 }
 
 /// 生成内嵌图片源码的单行摘要：截断 base64 串，保留开头的描述与 MIME 信息。
@@ -622,38 +705,23 @@ impl Block {
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
         let t = &crate::theme::active_typography();
-        if cfg!(feature = "tui") {
-            // TUI 无法绘制图片：降级为单行占位文字，保证块高是一个字符格整数倍。
-            let _ = (
-                max_width,
-                max_height,
-                placeholder_height,
-                available_width,
-                exact_width,
-                exact_height,
-            );
-            return div()
-                .w_full()
-                .text_size(px(t.text_size))
-                .line_height(rems(t.text_line_height))
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(tui_image_label(&runtime.alt, i18n)))
-                .into_any_element();
-        }
+        // TUI 下（含 Text 模式）统一走真实 img()：像素模式按图形协议输出位图，
+        // Text 模式由 rgpui-tui 字符层把 PolychromeSprite 采样成 ▀ 半块显示。
+        let tui_layout = cfg!(feature = "tui");
         let source = runtime.resolved_source.clone();
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
         // 所需文案在闭包外解析为自有字符串，再移入回退/加载回调。
         let placeholder_label = fallback_image_label(&runtime.alt, i18n);
         let loading_label = loading_image_label(&runtime.alt, i18n);
+        let intrinsic = crate::components::markdown::image_dimensions::dimensions_for_source(
+            &runtime.resolved_source,
+        );
 
         // 占位宽度跟随显式宽度，避免加载期撑出整行宽的占位框。
         let fitted_size = if exact_width.is_none() && exact_height.is_none() {
             available_width.and_then(|width| {
-                crate::components::markdown::image_dimensions::dimensions_for_source(
-                    &runtime.resolved_source,
-                )
-                .and_then(|(image_width, image_height)| {
+                intrinsic.and_then(|(image_width, image_height)| {
                     fitted_image_size(image_width, image_height, width, f32::from(max_height))
                 })
             })
@@ -673,43 +741,82 @@ impl Block {
             (None, None, None) => placeholder_height,
         };
 
-        // 显式宽度用确定值，否则沿用整行相对宽度上限。
+        // 显式宽度用确定值，否则沿用整行相对宽度上限；TUI 像素模式下再吸附到字符格。
         let mut image = img_for_resolved_source(source);
-        image = match exact_width {
-            Some(width) => image.w(px(width)),
-            None => image.max_w(max_width),
+        let tui_size = if tui_layout {
+            let (cell_w, cell_h) = crate::theme::tui_cell_size();
+            let budget_width = exact_width
+                .or(available_width)
+                .or_else(|| definite_length_px(max_width, f32::from(max_height)))
+                .unwrap_or(f32::from(max_height))
+                .max(cell_w);
+            let fallback_rows = (f32::from(placeholder_height) / cell_h).ceil() as usize;
+            Some(tui_cell_aligned_image_size(
+                intrinsic,
+                budget_width,
+                f32::from(max_height),
+                exact_width,
+                exact_height,
+                fallback_rows,
+            ))
+        } else {
+            None
         };
-        if let Some(height) = exact_height {
-            image = image.h(px(height));
+        if let Some((width, height)) = tui_size {
+            image = image
+                .w(px(width))
+                .h(px(height))
+                .max_w(px(width))
+                .max_h(px(height));
+        } else {
+            image = match exact_width {
+                Some(width) => image.w(px(width)),
+                None => image.max_w(max_width),
+            };
+            if let Some(height) = exact_height {
+                image = image.h(px(height));
+            }
+            image = image.max_h(max_height);
         }
-        let image = image.max_h(max_height).object_fit(ObjectFit::Contain);
+        let image = image.object_fit(ObjectFit::Contain);
         // 缩放手柄拖拽中：按比例即时预览宽度（写回源码在松开后进行）。
         let image = if let Some(width) = self.image_resize_preview_width() {
             image.w(px(width)).max_w(px(width))
         } else {
             image
         };
-        let image = image
-            .with_fallback(move || {
-                render_image_placeholder(
-                    placeholder_width,
-                    placeholder_height,
-                    &placeholder_theme,
-                    placeholder_label.clone(),
-                )
-            })
-            .with_loading(move || {
-                render_loading_placeholder(
-                    placeholder_width,
-                    placeholder_height,
-                    &loading_theme,
-                    loading_label.clone(),
-                )
-            });
+        let image = if tui_layout {
+            image
+                .with_fallback(move || {
+                    render_tui_image_text_placeholder(placeholder_label.clone(), &placeholder_theme)
+                })
+                .with_loading(move || {
+                    render_tui_image_text_placeholder(loading_label.clone(), &loading_theme)
+                })
+        } else {
+            image
+                .with_fallback(move || {
+                    render_image_placeholder(
+                        placeholder_width,
+                        placeholder_height,
+                        &placeholder_theme,
+                        placeholder_label.clone(),
+                    )
+                })
+                .with_loading(move || {
+                    render_loading_placeholder(
+                        placeholder_width,
+                        placeholder_height,
+                        &loading_theme,
+                        loading_label.clone(),
+                    )
+                })
+        };
 
         // 有显式宽度时容器收窄到图片宽度，外层对齐容器（左/中/右）才真正生效；
         // 否则容器整行铺满，`items_start/end` 无从区分。
-        let mut container = match exact_width {
+        let container_width = tui_size.map(|(width, _)| width).or(exact_width);
+        let mut container = match container_width {
             Some(width) => div().w(px(width)),
             None => div().w_full(),
         }
@@ -1081,6 +1188,76 @@ impl Block {
         list.into_any_element()
     }
 
+    /// Mermaid 源码降级展示（无渲染器，或字符画也不支持时）。
+    #[cfg_attr(
+        all(feature = "mermaid-render", not(feature = "tui")),
+        allow(dead_code)
+    )]
+    fn render_mermaid_source_text(raw: &str, theme: &Theme) -> AnyElement {
+        let d = &ThemeDimensions::DEFAULT;
+        let t = &crate::theme::active_typography();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_sm()
+            .bg(theme.list_even)
+            .px(px(d.block_padding_x))
+            .py(px(d.block_padding_y))
+            .font(crate::theme::code_text_font())
+            .text_size(px(t.code_size))
+            .line_height(rems(t.text_line_height))
+            .text_color(theme.foreground)
+            .child(SharedString::from(raw.to_string()))
+            .into_any_element()
+    }
+
+    /// TUI Text 模式：用 Unicode 框线字符画展示 Mermaid，保持文字清晰可选中。
+    #[cfg(all(feature = "tui", feature = "mermaid-render"))]
+    fn render_mermaid_tui_ascii(raw: &str, theme: &Theme, max_cols: usize) -> Option<AnyElement> {
+        let source = parse_mermaid_fence_source(raw)?;
+        let lines = render_mermaid_ascii(&source.body, max_cols)?;
+        let t = &crate::theme::active_typography();
+        let row_h = crate::theme::tui_line_height_px();
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_x_scrollbar()
+            .font(crate::theme::code_text_font())
+            .text_size(px(t.code_size))
+            .line_height(rems(t.text_line_height));
+        for line in lines {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .flex_none()
+                .whitespace_nowrap()
+                .h(row_h);
+            for span in line {
+                // 框线、连线与箭头必须高对比：theme.accent 是悬停背景色，
+                // 在浅色主题下接近白色，直接用作前景会让连线几乎看不见。
+                let (color, bold) = match span.tone {
+                    AsciiTone::BoxBorder | AsciiTone::Edge => (theme.foreground, true),
+                    AsciiTone::Box => (theme.foreground, false),
+                    AsciiTone::Label => (theme.accent_foreground, true),
+                    AsciiTone::Muted => (theme.muted_foreground, false),
+                };
+                let mut cell = div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(color)
+                    .child(SharedString::from(span.text));
+                if bold {
+                    cell = cell.font_weight(rgpui::FontWeight::BOLD);
+                }
+                row = row.child(cell);
+            }
+            col = col.child(row);
+        }
+        Some(col.into_any_element())
+    }
+
     /// 渲染给定的 Mermaid 围栏源码。
     fn render_mermaid_source(
         &self,
@@ -1094,25 +1271,28 @@ impl Block {
         #[cfg(not(feature = "mermaid-render"))]
         {
             let _ = (i18n, window);
-            let d = &ThemeDimensions::DEFAULT;
-            let t = &crate::theme::active_typography();
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .rounded_sm()
-                .bg(theme.list_even)
-                .px(px(d.block_padding_x))
-                .py(px(d.block_padding_y))
-                .font(crate::theme::code_text_font())
-                .text_size(px(t.code_size))
-                .line_height(rems(t.text_line_height))
-                .text_color(theme.foreground)
-                .child(SharedString::from(raw.to_string()))
-                .into_any_element()
+            Self::render_mermaid_source_text(raw, theme)
         }
         #[cfg(feature = "mermaid-render")]
         {
+            // Text 模式用 Unicode 字符画；像素模式缺少 SVG 栅格化能力时也退回字符画，
+            // 避免出现空白图片占位。
+            #[cfg(feature = "tui")]
+            if !crate::theme::tui_pixel_output_enabled()
+                || !cfg!(any(
+                    feature = "export-pdf",
+                    feature = "export-docx",
+                    feature = "export-epub"
+                ))
+            {
+                let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
+                let (cell_w, _) = crate::theme::tui_cell_size();
+                let max_cols = (viewport_width / cell_w).floor().max(24.0) as usize;
+                if let Some(ascii) = Self::render_mermaid_tui_ascii(raw, theme, max_cols) {
+                    return ascii;
+                }
+                return Self::render_mermaid_source_text(raw, theme);
+            }
             self.render_mermaid_source_rendered(raw, theme, i18n, window)
         }
     }
@@ -1144,13 +1324,65 @@ impl Block {
 
         match render_mermaid_svg_for_display(&source, available_width, viewport_width) {
             Ok(rendered) => {
-                let display_width = rendered.display_width.max(1.0);
-                let display_height = rendered.display_height.max(1.0);
+                let (display_width, display_height) = if cfg!(feature = "tui") {
+                    let (cell_w, cell_h) = crate::theme::tui_cell_size();
+                    let cols = (rendered.display_width / cell_w).ceil().max(1.0);
+                    let rows = (rendered.display_height / cell_h).ceil().max(1.0);
+                    (cols * cell_w, rows * cell_h)
+                } else {
+                    (
+                        rendered.display_width.max(1.0),
+                        rendered.display_height.max(1.0),
+                    )
+                };
+                // TUI 默认构建不启用 `rgpui/svg`，SVG 走 `img()` 会解码失败并显示空白占位。
+                // 复用导出侧 resvg 预栅格化为 2× PNG 缓存，再交给 Sixel / KGP 图片层。
+                #[cfg(all(
+                    feature = "tui",
+                    any(
+                        feature = "export-pdf",
+                        feature = "export-docx",
+                        feature = "export-epub"
+                    )
+                ))]
+                let image_path = crate::components::mermaid::tui_mermaid_png_cache(
+                    &rendered.path,
+                    &rendered.svg,
+                    2.0,
+                )
+                .unwrap_or_else(|| rendered.path.clone());
+                #[cfg(not(all(
+                    feature = "tui",
+                    any(
+                        feature = "export-pdf",
+                        feature = "export-docx",
+                        feature = "export-epub"
+                    )
+                )))]
                 let image_path = rendered.path.clone();
+                let fallback_theme = theme.clone();
+                let fallback_label = fallback_image_label("", i18n);
                 let image = move || {
-                    img(image_path.clone())
+                    let node = img(image_path.clone())
                         .w(px(display_width))
-                        .h(px(display_height))
+                        .h(px(display_height));
+                    if cfg!(feature = "tui") {
+                        node.with_fallback(move || {
+                            render_tui_image_text_placeholder(
+                                fallback_label.clone(),
+                                &fallback_theme,
+                            )
+                        })
+                    } else {
+                        node.with_fallback(move || {
+                            render_image_placeholder(
+                                Length::Definite(px(display_width).into()),
+                                px(display_height),
+                                &fallback_theme,
+                                fallback_label.clone(),
+                            )
+                        })
+                    }
                 };
                 let content = if display_width <= available_width + 0.5 {
                     div()
@@ -4539,7 +4771,7 @@ mod tests {
     use super::{
         HtmlStyle, embedded_image_source_preview, html_is_whitespace_text,
         html_node_is_block_level, html_node_visual_style, inline_word_chunks,
-        split_html_text_at_blank_line, table_hover_gutters,
+        split_html_text_at_blank_line, table_hover_gutters, tui_cell_aligned_image_size,
     };
     use crate::components::{AxisMarker, TableAxisKind};
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
@@ -4560,6 +4792,50 @@ mod tests {
         let unicode = "描述图片".repeat(40);
         let preview = embedded_image_source_preview(&unicode, 7);
         assert_eq!(preview, "描述图片描述图…");
+    }
+
+    #[test]
+    fn tui_cell_aligned_image_size_keeps_aspect_and_bounds() {
+        let (cell_w, cell_h) = crate::theme::tui_cell_size();
+        // 固有尺寸 300×150（2:1），预算 8 列 / 20 行：按宽限制到 8 列，高按比例 2 行。
+        let (w, h) = tui_cell_aligned_image_size(
+            Some((300, 150)),
+            8.0 * cell_w,
+            20.0 * cell_h,
+            None,
+            None,
+            3,
+        );
+        assert_eq!(w, 8.0 * cell_w);
+        assert_eq!(h, 2.0 * cell_h);
+
+        // 高度上限收紧到 1 行时截断，且至少保留 1 行。
+        let (_, h) = tui_cell_aligned_image_size(
+            Some((300, 150)),
+            8.0 * cell_w,
+            1.0 * cell_h,
+            None,
+            None,
+            3,
+        );
+        assert_eq!(h, 1.0 * cell_h);
+
+        // 显式宽高吸附到最近字符格，并受最大行列约束。
+        let (w, h) = tui_cell_aligned_image_size(
+            Some((300, 150)),
+            8.0 * cell_w,
+            6.0 * cell_h,
+            Some(3.6 * cell_w),
+            Some(2.6 * cell_h),
+            3,
+        );
+        assert_eq!(w, 4.0 * cell_w);
+        assert_eq!(h, 3.0 * cell_h);
+
+        // 未知固有尺寸（远程图片）：使用最大列宽与 fallback 行数。
+        let (w, h) = tui_cell_aligned_image_size(None, 5.0 * cell_w, 10.0 * cell_h, None, None, 3);
+        assert_eq!(w, 5.0 * cell_w);
+        assert_eq!(h, 3.0 * cell_h);
     }
 
     #[test]

@@ -593,6 +593,24 @@ pub fn tui_cell_size() -> (f32, f32) {
     }
 }
 
+/// TUI 当前是否处于像素输出模式（Kitty / Hybrid / iTerm2 / Sixel / Ansi）。
+///
+/// `RenderMode::Text` 只反查字形精灵，位图与 SVG 不会出帧；渲染层据此决定
+/// 是走真实 `img()` 还是占位文本 / Mermaid 源码降级。非 TUI 构建恒为 true。
+#[cfg(feature = "tui")]
+pub(crate) fn tui_pixel_output_enabled() -> bool {
+    !matches!(
+        rgpui_platform::detected_render_mode(),
+        rgpui_platform::RenderMode::Text
+    )
+}
+
+#[cfg(not(feature = "tui"))]
+#[allow(dead_code)]
+pub(crate) fn tui_pixel_output_enabled() -> bool {
+    true
+}
+
 /// TUI 网格模式正文行高（像素）：恰好等于一个字符格高度。
 pub fn tui_line_height_px() -> rgpui::Pixels {
     rgpui::px(tui_cell_size().1)

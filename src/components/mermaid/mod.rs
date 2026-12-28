@@ -1,5 +1,8 @@
 //! Mermaid 围栏块解析与 SVG 渲染辅助。
 
+#[cfg(all(feature = "tui", feature = "mermaid-render"))]
+pub(crate) mod text;
+
 #[cfg(feature = "mermaid-render")]
 use std::collections::hash_map::DefaultHasher;
 #[cfg(feature = "mermaid-render")]
@@ -150,8 +153,8 @@ pub(crate) fn parse_mermaid_fence_source(raw: &str) -> Option<MermaidSource> {
 
 /// 把 Mermaid 源码渲染为按编辑器展示尺寸的缓存 SVG。
 ///
-/// 仅在启用 `mermaid-render` 时编译；纯 TUI 构建不编译本函数（也不读磁盘缓存，
-/// 显示层直接降级为源码文本，避免桌面缓存的 SVG 让 TUI 分配出空白图片占位）。
+/// 仅在启用 `mermaid-render` 时编译；未编入渲染器的极简 TUI 构建不读磁盘缓存，
+/// 显示层直接降级为源码文本，避免出现空白图片占位。
 #[cfg(feature = "mermaid-render")]
 pub(crate) fn render_mermaid_svg_for_display(
     source: &MermaidSource,
@@ -159,6 +162,31 @@ pub(crate) fn render_mermaid_svg_for_display(
     viewport_width: f32,
 ) -> anyhow::Result<MermaidRender> {
     render_mermaid_svg_for_display_with(source, available_width, viewport_width, render_mermaid_raw)
+}
+
+/// TUI 像素模式下把展示 SVG 预栅格化为 PNG 缓存。
+///
+/// 默认 `cargo tui` 不启用 `rgpui/svg`，`img()` 无法解码 `.svg`，直接把展示 SVG
+/// 路径交给图片元素只会触发空白占位。导出侧已编入 `resvg` / `usvg`，这里复用它
+/// 按 2× 超采样生成同名 `.png` 缓存（按展示 SVG 的源码+缩放键命名，天然带缓存），
+/// 让 Sixel / KGP 等像素协议像普通图片一样显示 Mermaid 图。
+#[cfg(all(
+    feature = "tui",
+    feature = "mermaid-render",
+    any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "export-epub"
+    )
+))]
+pub(crate) fn tui_mermaid_png_cache(svg_path: &Path, svg: &str, scale: f32) -> Option<PathBuf> {
+    let png_path = svg_path.with_extension("png");
+    if png_path.is_file() {
+        return Some(png_path);
+    }
+    let bytes = crate::export::mermaid::svg_to_png_bytes(svg, scale)?;
+    std::fs::write(&png_path, bytes).ok()?;
+    Some(png_path)
 }
 
 /// 用指定渲染器渲染展示 SVG。
@@ -317,7 +345,10 @@ pub(crate) fn mermaid_display_scale(
     let line_count = semantic_mermaid_line_count(source);
     // 简单图表在桌面上保持 1:1；窄屏 / Android 下仍需按可用宽度等比缩小。
     if line_count <= MERMAID_SIMPLE_LINE_LIMIT {
-        return if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX || cfg!(target_os = "android") {
+        return if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX
+            || cfg!(target_os = "android")
+            || cfg!(feature = "tui")
+        {
             (available_width / intrinsic_width.max(1.0)).clamp(MERMAID_MIN_FIT_SCALE, 1.0)
         } else {
             1.0
@@ -349,9 +380,12 @@ pub(crate) fn mermaid_display_scale(
     let base_scale = complexity_scale
         .max(column_fit_scale)
         .clamp(1.0, upper_scale);
-    // 桌面宽屏保持原行为；窄屏 / Android 下若图表超出可用宽度则等比缩小，
+    // 桌面宽屏保持原行为；窄屏 / Android / TUI 下若图表超出可用宽度则等比缩小，
     // 避免一打开就要左右拖动才能看全图。
-    if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX || cfg!(target_os = "android") {
+    if viewport_width <= MERMAID_MOBILE_VIEWPORT_MAX
+        || cfg!(target_os = "android")
+        || cfg!(feature = "tui")
+    {
         let fit = (available_width / (intrinsic_width * base_scale).max(1.0))
             .clamp(MERMAID_MIN_FIT_SCALE, 1.0);
         base_scale * fit

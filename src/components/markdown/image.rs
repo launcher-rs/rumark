@@ -144,6 +144,26 @@ impl ImageSyntax {
     }
 }
 
+/// 把 Windows 盘符绝对路径映射到 WSL 的 `/mnt/<盘符>/...` 挂载路径。
+///
+/// 同一份 Markdown 常在 Windows 与 WSL 之间共用，`![demo](C:/path/demo.png)`
+/// 在 Linux 下会被 `Path::new` 当成相对目录名，拼到文档目录后找不到文件；
+/// 映射后图片、尺寸探测与导出都能正常读取。只识别形如 `C:/...` 或 `C:\...`
+/// 的 Windows 盘符路径，不触碰 `C:` 开头的相对路径或 URL。
+fn windows_drive_mount_path(source: &str) -> Option<PathBuf> {
+    let bytes = source.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+    {
+        return None;
+    }
+    let drive = bytes[0].to_ascii_lowercase() as char;
+    let rest = source[3..].replace('\\', "/");
+    Some(PathBuf::from(format!("/mnt/{drive}/{rest}")))
+}
+
 /// 解析图片来源为本地、远端或内嵌 `data:` URI。
 pub(crate) fn resolve_image_source(source: &str, base_dir: Option<&Path>) -> ImageResolvedSource {
     if net::is_remote_image_source(source) {
@@ -162,7 +182,14 @@ pub(crate) fn resolve_image_source(source: &str, base_dir: Option<&Path>) -> Ima
         };
     }
 
-    let path = Path::new(source);
+    // WSL 下把 Windows 盘符绝对路径映射到 /mnt/<drive>/...；
+    // 仅当映射路径真实存在时才采用，避免影响同名相对目录。
+    let mapped = if cfg!(windows) {
+        None
+    } else {
+        windows_drive_mount_path(source).filter(|candidate| candidate.exists())
+    };
+    let path = mapped.as_deref().unwrap_or_else(|| Path::new(source));
     if path.is_absolute() {
         return ImageResolvedSource::Local(path.to_path_buf());
     }
@@ -829,9 +856,9 @@ mod tests {
         ImageReferenceDefinition, ImageResolvedSource, ImageSyntax, ImageTarget,
         TableCellInlineImageSegment, normalize_link_label, parse_embedded_data_uri,
         parse_image_reference_definitions, parse_image_sequence, parse_standalone_image,
-        parse_table_cell_inline_images, resolve_image_source,
+        parse_table_cell_inline_images, resolve_image_source, windows_drive_mount_path,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn standalone_image_requires_consuming_the_whole_text() {
@@ -1189,6 +1216,38 @@ mod tests {
             }
             other => panic!("expected remote source, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn maps_windows_drive_paths_for_wsl() {
+        assert_eq!(
+            windows_drive_mount_path("C:/code/ratatui-markdown/examples/demo.webp"),
+            Some(PathBuf::from(
+                "/mnt/c/code/ratatui-markdown/examples/demo.webp"
+            ))
+        );
+        assert_eq!(
+            windows_drive_mount_path(r"F:\Desktop\ceshi3\pic.png"),
+            Some(PathBuf::from("/mnt/f/Desktop/ceshi3/pic.png"))
+        );
+        assert_eq!(windows_drive_mount_path("images/pic.png"), None);
+        assert_eq!(windows_drive_mount_path("C:a.png"), None);
+        assert_eq!(windows_drive_mount_path("1:/a.png"), None);
+        assert_eq!(windows_drive_mount_path("https://example.com/a.png"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolves_existing_wsl_mounted_windows_absolute_path() {
+        let source = "C:/code/rumark/Cargo.toml";
+        let expected = PathBuf::from("/mnt/c/code/rumark/Cargo.toml");
+        if !expected.exists() {
+            return;
+        }
+        assert_eq!(
+            resolve_image_source(source, Some(Path::new("/mnt/f/Desktop/ceshi3"))),
+            ImageResolvedSource::Local(expected)
+        );
     }
 
     #[test]

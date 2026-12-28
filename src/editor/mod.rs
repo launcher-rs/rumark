@@ -226,6 +226,8 @@ pub struct Editor {
     /// 从工作区搜索结果打开文档后要定位到的匹配（文档就绪后在渲染侧消费）。
     pending_reveal: Option<PendingReveal>,
     context_menu: Option<ContextMenuState>,
+    /// 右键弹出菜单的关闭订阅：菜单期间保持块内选区高亮，关闭后清除。
+    context_menu_subscription: Option<Subscription>,
     /// 标题栏当前展开的菜单下标（同一时刻只允许一个）。
     #[cfg(not(target_os = "android"))]
     titlebar_menu_open: Option<usize>,
@@ -598,6 +600,7 @@ impl Editor {
             outline_tree_state: outline_tree_state.clone(),
             pending_reveal: None,
             context_menu: None,
+            context_menu_subscription: None,
             #[cfg(not(target_os = "android"))]
             titlebar_menu_open: None,
             #[cfg(not(target_os = "android"))]
