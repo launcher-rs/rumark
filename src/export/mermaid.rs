@@ -29,9 +29,11 @@ pub(crate) fn svg_data_uri(svg: &str) -> String {
 
 /// 构建导出栅格化专用的字体库（进程内缓存一次）。
 ///
-/// 桌面 / macOS 通过 `load_system_fonts()` 即可拿到系统字体；Android 的
+/// 桌面 / macOS 通常通过 `load_system_fonts()` 即可拿到系统字体，但精简 Linux
+/// 与 WSL 下可能只有拉丁字体，Mermaid 中文标签会变成 □ 方块；Android 的
 /// `fontdb` 不扫描 `/system/fonts`，必须显式加载系统 CJK 字体，否则 PDF /
-/// DOCX / EPUB 里的 Mermaid 图只剩图形、标签文字全空。
+/// DOCX / EPUB 里的 Mermaid 图只剩图形、标签文字全空。各平台都显式补充 CJK
+/// 候选（含 WSL 挂载的 `/mnt/c/Windows/Fonts`）。
 ///
 /// Android 侧与屏幕 SVG 渲染（`AndroidSvgFontAssetSource`）保持同一加载方式：
 /// `std::fs::read` 后 `load_font_data`，避免 `load_font_file` 的 mmap / TTC
@@ -63,7 +65,54 @@ fn build_export_font_db() -> usvg::fontdb::Database {
             db.set_fantasy_family(family);
         }
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        // 精简 Linux / WSL 下 `load_system_fonts()` 可能只有拉丁字体，中文会
+        // 渲染成 □ 方块；显式加载系统 CJK 字体（含 WSL 挂载的 Windows 字体）。
+        for path in crate::svg_fonts::DESKTOP_CJK_FONT_CANDIDATES {
+            if let Ok(data) = std::fs::read(path)
+                && !data.is_empty()
+            {
+                db.load_font_data(data);
+            }
+        }
+        // 自定义挂载点或非标准字体路径可通过环境变量补充。
+        if let Ok(path) = std::env::var("RUMARK_CJK_FONT")
+            && let Ok(data) = std::fs::read(&path)
+            && !data.is_empty()
+        {
+            db.load_font_data(data);
+        }
+        if let Some(family) = preferred_font_family(&db) {
+            db.set_sans_serif_family(family.clone());
+            db.set_serif_family(family.clone());
+            db.set_monospace_family(family.clone());
+            db.set_cursive_family(family.clone());
+            db.set_fantasy_family(family);
+        }
+    }
     db
+}
+
+/// 判断字体家族名是否为常见 CJK 字体（用于优先选用能覆盖中文的字体）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "export-epub"
+))]
+fn is_cjk_family_name(name: &str) -> bool {
+    [
+        "CJK SC",
+        "Sans SC",
+        "YaHei",
+        "Hei",
+        "PingFang",
+        "Deng",
+        "WenQuanYi",
+        "SimSun",
+    ]
+    .iter()
+    .any(|keyword| name.contains(keyword))
 }
 
 /// 从字体库中挑一个适合作为默认 / generic 映射的家族名。
@@ -76,9 +125,9 @@ fn preferred_font_family(db: &usvg::fontdb::Database) -> Option<String> {
     let face = db
         .faces()
         .find(|face| {
-            face.families.iter().any(|(name, _)| {
-                name.contains("CJK SC") || name.contains("Sans SC") || name.contains("YaHei")
-            })
+            face.families
+                .iter()
+                .any(|(name, _)| is_cjk_family_name(name))
         })
         .or_else(|| db.faces().next())?;
     face.families
@@ -178,6 +227,23 @@ mod tests {
     fn unsupported_source_returns_none() {
         assert!(render_svg("这不是图表源码").is_none());
         assert!(render_svg("").is_none());
+    }
+
+    #[cfg(any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "export-epub"
+    ))]
+    #[test]
+    fn cjk_family_preferences_match_common_fonts() {
+        assert!(super::is_cjk_family_name("Microsoft YaHei"));
+        assert!(super::is_cjk_family_name("Noto Sans CJK SC"));
+        assert!(super::is_cjk_family_name("Noto Sans SC"));
+        assert!(super::is_cjk_family_name("PingFang SC"));
+        assert!(super::is_cjk_family_name("WenQuanYi Zen Hei"));
+        assert!(super::is_cjk_family_name("DengXian"));
+        assert!(!super::is_cjk_family_name("DejaVu Sans"));
+        assert!(!super::is_cjk_family_name("Arial"));
     }
 
     #[test]

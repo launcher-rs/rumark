@@ -6487,7 +6487,7 @@ dependencies = [
 
 [[package]]
 name = "rumark"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "adot-tree-sitter-toml",
  "android-activity",
