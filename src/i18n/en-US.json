@@ -145,7 +145,7 @@
   "message_recent_missing_message": "This recent file no longer exists and has been removed:\n{path}",
   "message_save_failed": "Save Failed",
   "message_export_failed": "Export Failed",
-  "message_export_missing_cjk_font": "No usable CJK font found, cannot export a Chinese PDF. Install Noto Sans SC / Microsoft YaHei and retry, or drop an OFL font file (e.g. NotoSansSC-Regular.ttf) into assets/fonts/ and rebuild (the build script embeds it automatically).",
+  "message_export_missing_cjk_font": "No usable CJK font found, cannot export a Chinese PDF.\nThe terminal renders Chinese with its own font, but a PDF must embed a font file.\nInstall Noto Sans SC / Microsoft YaHei, or set RUMARK_CJK_FONT to a .ttf/.otf/.ttc file, or place an OFL font in assets/fonts/ and rebuild.",
   "message_image_paste_failed": "Image Paste Failed",
   "message_image_action_failed": "Image Action Failed",
   "dialog_choose_image_folder": "Choose Image Folder",

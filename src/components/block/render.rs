@@ -16,10 +16,11 @@ use super::{Block, BlockEvent, BlockKind, ImageRuntime};
 use crate::components::mermaid::text::{AsciiTone, render_mermaid_ascii};
 use crate::components::{
     AxisMarker, ColumnLayout, Editor, HtmlCssColor, HtmlDocument, HtmlImageAlign, HtmlNode,
-    HtmlNodeKind, InlineScript, TableAxisHighlight, TableAxisKind, TableCellInlineImageSegment,
-    attr_value, display_math_font_size, img_for_resolved_source, inline_math_font_size,
-    parse_display_math_source, parse_html_image_block, parse_table_cell_inline_images,
-    render_display_math_svg, render_inline_math_svg, resolve_image_source, style_for_node,
+    HtmlNodeKind, ImageResolvedSource, InlineScript, TableAxisHighlight, TableAxisKind,
+    TableCellInlineImageSegment, attr_value, display_math_font_size, img_for_resolved_source,
+    inline_math_font_size, parse_display_math_source, parse_html_image_block,
+    parse_table_cell_inline_images, render_display_math_svg, render_inline_math_svg,
+    resolve_image_source, style_for_node,
 };
 #[cfg(feature = "mermaid-render")]
 use crate::components::{parse_mermaid_fence_source, render_mermaid_svg_for_display};
@@ -154,13 +155,18 @@ fn header_axis_emphasis(color: Hsla) -> Hsla {
     }
 }
 
-/// 取图片回退标签。
-fn fallback_image_label(alt: &str, i18n: &I18nSnapshot) -> SharedString {
-    if alt.trim().is_empty() {
-        SharedString::from(i18n.t("image_placeholder", &[]))
+/// 取图片加载失败时的回退标签：带上图片来源路径，便于直接发现并修正坏链。
+fn fallback_image_label(alt: &str, src: &str, i18n: &I18nSnapshot) -> SharedString {
+    let label = if alt.trim().is_empty() {
+        i18n.t("image_placeholder", &[])
     } else {
-        SharedString::from(alt.to_string())
+        alt.trim().to_string()
+    };
+    let src = src.trim();
+    if src.is_empty() || src.starts_with("data:") {
+        return SharedString::from(label);
     }
+    SharedString::from(format!("{label} — {src}"))
 }
 
 /// 取图片加载标签（无描述时用通用文案，有描述时填入模板）。
@@ -200,6 +206,44 @@ fn render_tui_image_text_placeholder(label: SharedString, theme: &Theme) -> AnyE
         .text_size(px(crate::theme::active_typography().text_size))
         .text_color(theme.muted_foreground)
         .child(label)
+        .into_any_element()
+}
+
+/// 图片占位与缺图源码提示行的点击处理：同步聚焦并展开含路径的源码行进入编辑态。
+///
+/// 只发 `BlockEvent::RequestFocus` 会等编辑器下一帧才真正聚焦，期间块仍停留在
+/// 静态占位状态、没有文本元素可绘制光标；这里直接聚焦并消费展开请求。
+fn image_edit_mouse_down_listener(
+    weak_block: rgpui::WeakEntity<Block>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    move |_event: &MouseDownEvent, window, cx| {
+        if let Some(block) = weak_block.upgrade() {
+            block.update(cx, |block, cx| {
+                block.request_image_edit_expansion();
+                if !block.focus_handle.is_focused(window) {
+                    window.focus(&block.focus_handle, cx);
+                    cx.emit(BlockEvent::RequestFocus);
+                }
+                if block.sync_image_focus_state(true) {
+                    cx.notify();
+                }
+            });
+            cx.stop_propagation();
+        }
+    }
+}
+
+/// 给图片加载失败的占位包一层点击处理，避免 `img()` 的 fallback 子树吞掉事件。
+fn wrap_broken_image_fallback(
+    weak_block: rgpui::WeakEntity<Block>,
+    content: AnyElement,
+) -> AnyElement {
+    div()
+        .on_mouse_down(
+            MouseButton::Left,
+            image_edit_mouse_down_listener(weak_block),
+        )
+        .child(content)
         .into_any_element()
 }
 
@@ -287,6 +331,28 @@ fn render_image_placeholder(
 ) -> AnyElement {
     let d = &ThemeDimensions::DEFAULT;
     let t = &crate::theme::active_typography();
+    let (alt_line, src_line) = match label.split_once(" — ") {
+        Some((alt, src)) => (alt.to_string(), Some(src.to_string())),
+        None => (label.to_string(), None),
+    };
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .child(alt_line);
+    if let Some(src) = src_line {
+        content = content.child(
+            div()
+                .max_w_full()
+                .overflow_hidden()
+                .truncate()
+                .font(crate::theme::code_text_font())
+                .text_size(px(t.code_size))
+                .child(src),
+        );
+    }
     div()
         .w(width)
         .h(height)
@@ -301,7 +367,7 @@ fn render_image_placeholder(
         .text_center()
         .text_size(px(t.text_size))
         .text_color(theme.muted_foreground)
-        .child(label)
+        .child(content)
         .into_any_element()
 }
 
@@ -702,6 +768,7 @@ impl Block {
         exact_height: Option<f32>,
         theme: &Theme,
         i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let d = &ThemeDimensions::DEFAULT;
         let t = &crate::theme::active_typography();
@@ -711,8 +778,9 @@ impl Block {
         let source = runtime.resolved_source.clone();
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
+        let weak_block = cx.entity().downgrade();
         // 所需文案在闭包外解析为自有字符串，再移入回退/加载回调。
-        let placeholder_label = fallback_image_label(&runtime.alt, i18n);
+        let placeholder_label = fallback_image_label(&runtime.alt, &runtime.src, i18n);
         let loading_label = loading_image_label(&runtime.alt, i18n);
         let intrinsic = crate::components::markdown::image_dimensions::dimensions_for_source(
             &runtime.resolved_source,
@@ -785,10 +853,17 @@ impl Block {
         } else {
             image
         };
+        let weak_block_for_fallback = weak_block.clone();
         let image = if tui_layout {
             image
                 .with_fallback(move || {
-                    render_tui_image_text_placeholder(placeholder_label.clone(), &placeholder_theme)
+                    wrap_broken_image_fallback(
+                        weak_block_for_fallback.clone(),
+                        render_tui_image_text_placeholder(
+                            placeholder_label.clone(),
+                            &placeholder_theme,
+                        ),
+                    )
                 })
                 .with_loading(move || {
                     render_tui_image_text_placeholder(loading_label.clone(), &loading_theme)
@@ -796,11 +871,14 @@ impl Block {
         } else {
             image
                 .with_fallback(move || {
-                    render_image_placeholder(
-                        placeholder_width,
-                        placeholder_height,
-                        &placeholder_theme,
-                        placeholder_label.clone(),
+                    wrap_broken_image_fallback(
+                        weak_block_for_fallback.clone(),
+                        render_image_placeholder(
+                            placeholder_width,
+                            placeholder_height,
+                            &placeholder_theme,
+                            placeholder_label.clone(),
+                        ),
                     )
                 })
                 .with_loading(move || {
@@ -824,8 +902,30 @@ impl Block {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(d.image_caption_gap))
-        .child(image);
+        .gap(px(d.image_caption_gap));
+        // 本地图片不存在时直接把含路径的 Markdown 源码展示在占位上方，
+        // 点一下即可进入编辑态修改路径，不必切到整篇源码模式。
+        if runtime.local_missing
+            && !self.is_table_cell()
+            && !self.showing_image_source_with_render()
+        {
+            let source_line = div()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    image_edit_mouse_down_listener(weak_block.clone()),
+                )
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .truncate()
+                .font(crate::theme::code_text_font())
+                .text_size(px(t.code_size))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(self.record.title.serialize_markdown()))
+                .into_any_element();
+            container = container.child(div().w_full().child(source_line));
+        }
+        container = container.child(image);
 
         if let Some(title) = runtime
             .title
@@ -974,6 +1074,7 @@ impl Block {
             None,
             theme,
             i18n,
+            cx,
         );
         if self.showing_image_source_with_render() && focused {
             div()
@@ -1361,7 +1462,7 @@ impl Block {
                 )))]
                 let image_path = rendered.path.clone();
                 let fallback_theme = theme.clone();
-                let fallback_label = fallback_image_label("", i18n);
+                let fallback_label = fallback_image_label("", "", i18n);
                 let image = move || {
                     let node = img(image_path.clone())
                         .w(px(display_width))
@@ -1875,7 +1976,7 @@ impl Block {
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
         // 所需文案在闭包外解析为自有字符串，再移入回退/加载回调。
-        let placeholder_label = fallback_image_label(&runtime.alt, i18n);
+        let placeholder_label = fallback_image_label(&runtime.alt, &runtime.src, i18n);
         let loading_label = loading_image_label(&runtime.alt, i18n);
 
         let image = img_for_resolved_source(source)
@@ -1947,7 +2048,7 @@ impl Block {
             let placeholder_theme = theme.clone();
             let loading_theme = theme.clone();
             // 所需文案在闭包外解析为自有字符串，再移入回退/加载回调。
-            let placeholder_label = fallback_image_label(&runtime.alt, i18n);
+            let placeholder_label = fallback_image_label(&runtime.alt, &runtime.src, i18n);
             let loading_label = loading_image_label(&runtime.alt, i18n);
 
             // 不给确定宽高：图片按自身尺寸显示（徽章通常是几十像素宽），
@@ -2604,11 +2705,15 @@ impl Block {
             .as_ref()
             .map(|image| image.align)
             .unwrap_or_default();
+        let resolved_source = resolve_image_source(src, self.image_base_dir());
+        let local_missing =
+            matches!(&resolved_source, ImageResolvedSource::Local(path) if !path.is_file());
         let runtime = ImageRuntime {
             alt,
             src: src.to_string(),
             title: parsed_image.as_ref().and_then(|image| image.title.clone()),
-            resolved_source: resolve_image_source(src, self.image_base_dir()),
+            resolved_source,
+            local_missing,
         };
         let i18n = cx.global::<I18nManager>().snapshot();
 
@@ -2626,6 +2731,7 @@ impl Block {
             declared_height,
             theme,
             &i18n,
+            cx,
         );
 
         let mut aligned = div().w_full().flex().flex_col();
@@ -3003,6 +3109,7 @@ impl Render for Block {
                         None,
                         &theme,
                         &i18n,
+                        cx,
                     ))
                     .into_any_element();
             }
@@ -3148,6 +3255,7 @@ impl Render for Block {
                 None,
                 &theme,
                 &i18n,
+                cx,
             );
             // 未聚焦时给独立图片加右下角缩放手柄：拖拽宽度，松开写回源码。
             // TUI 降级为单行占位文字，不叠加拖拽手柄。
@@ -4769,15 +4877,36 @@ fn inline_word_chunks(text: &str, code: bool, has_background: bool) -> Vec<&str>
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlStyle, embedded_image_source_preview, html_is_whitespace_text,
+        HtmlStyle, embedded_image_source_preview, fallback_image_label, html_is_whitespace_text,
         html_node_is_block_level, html_node_visual_style, inline_word_chunks,
         split_html_text_at_blank_line, table_hover_gutters, tui_cell_aligned_image_size,
     };
     use crate::components::{AxisMarker, TableAxisKind};
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
+    use crate::i18n::I18nManager;
 
     use crate::theme::ThemeDimensions;
     use rgpui::{Hsla, Pixels, Rgba, TestAppContext, px};
+
+    #[test]
+    fn broken_image_fallback_shows_source_path() {
+        let i18n = I18nManager::default().snapshot();
+        assert_eq!(
+            fallback_image_label("demo", "C:/code/demo.webp", &i18n).as_ref(),
+            "demo — C:/code/demo.webp"
+        );
+        assert_eq!(
+            fallback_image_label("", "/mnt/c/code/demo.webp", &i18n).as_ref(),
+            format!(
+                "{} — /mnt/c/code/demo.webp",
+                i18n.t("image_placeholder", &[])
+            )
+        );
+        // 内嵌 base64 不把超长串塞进占位文案。
+        assert!(
+            !fallback_image_label("demo", "data:image/png;base64,AAAA", &i18n).contains("data:")
+        );
+    }
 
     #[test]
     fn embedded_image_preview_truncates_on_char_boundaries() {

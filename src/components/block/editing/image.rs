@@ -16,6 +16,17 @@ pub(crate) struct FloatingHtmlImage {
     pub(crate) width: f32,
 }
 
+/// 本地图片路径是否确定不存在（只做一次 `is_file` 判断，不读文件内容）。
+///
+/// 远端图片与内嵌 `data:` 图片不在此列：它们的失败只能由 `img()` 的
+/// fallback 异步报告。
+fn is_missing_local_source(source: &ImageResolvedSource) -> bool {
+    match source {
+        ImageResolvedSource::Local(path) => !path.is_file(),
+        ImageResolvedSource::Remote(_) | ImageResolvedSource::Embedded { .. } => false,
+    }
+}
+
 impl Block {
     /// 取图片运行时。
     pub(crate) fn image_runtime(&self) -> Option<&ImageRuntime> {
@@ -133,11 +144,14 @@ impl Block {
         syntax: ImageSyntax,
     ) -> Option<ImageRuntime> {
         let resolved_target = syntax.resolve_target(&self.image_reference_definitions)?;
+        let resolved_source = resolve_image_source(&resolved_target.src, base_dir);
+        let local_missing = is_missing_local_source(&resolved_source);
         self.can_present_as_image().then(|| ImageRuntime {
             alt: syntax.alt.clone(),
             src: resolved_target.src.clone(),
             title: resolved_target.title.clone(),
-            resolved_source: resolve_image_source(&resolved_target.src, base_dir),
+            resolved_source,
+            local_missing,
         })
     }
 
@@ -167,11 +181,13 @@ impl Block {
         let mut runtimes = Vec::with_capacity(images.len());
         for syntax in images {
             let resolved = syntax.resolve_target(&self.image_reference_definitions)?;
+            let resolved_source = resolve_image_source(&resolved.src, base_dir);
             runtimes.push(ImageRuntime {
                 alt: syntax.alt,
                 src: resolved.src.clone(),
                 title: resolved.title,
-                resolved_source: resolve_image_source(&resolved.src, base_dir),
+                local_missing: is_missing_local_source(&resolved_source),
+                resolved_source,
             });
         }
         Some(runtimes)
@@ -257,6 +273,16 @@ impl Block {
         }
 
         if focused {
+            // 本地缺图时聚焦即展开源码编辑：坏图占位上方虽然展示了路径，
+            // 但那只是静态提示文本，若不展开为 TextBlockElement 就没有光标，
+            // 用户会以为「能编辑但光标不见」。正常图片仍保持点击才展开的行为。
+            if self
+                .image_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.local_missing)
+            {
+                self.image_expand_requested = true;
+            }
             return self.consume_requested_image_edit_expansion();
         }
 

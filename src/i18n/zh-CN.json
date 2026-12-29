@@ -145,7 +145,7 @@
   "message_recent_missing_message": "此最近文件已经不存在，已从记录中移除：\n{path}",
   "message_save_failed": "保存失败",
   "message_export_failed": "导出失败",
-  "message_export_missing_cjk_font": "未找到可用的中文字体，无法导出中文 PDF。请安装 Noto Sans SC / 微软雅黑后重试，或将 OFL 字体文件（如 NotoSansSC-Regular.ttf）放入 assets/fonts/ 后重新构建（构建脚本会自动内嵌）。",
+  "message_export_missing_cjk_font": "未找到可用的中文字体，无法导出中文 PDF。\n终端显示中文用的是终端自带字体，而 PDF 必须把字体文件嵌入文档。\n请安装 Noto Sans SC / 微软雅黑，或用 RUMARK_CJK_FONT 指定 .ttf/.otf/.ttc 文件，也可将 OFL 字体放入 assets/fonts/ 后重新构建。",
   "message_config_import_failed": "配置导入失败",
   "message_config_damaged_title": "配置文件已损坏",
   "message_config_damaged_message": "配置文件 {path} 无法解析，已备份为 {backup} 并重建为默认配置。原内容仍保留在备份文件中，可手动改回以恢复键位、主题与语言设置。",

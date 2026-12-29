@@ -1512,12 +1512,12 @@ impl Block {
             if !self.renders_embedded_image() {
                 self.request_image_edit_expansion();
             }
-            if self.focus_handle.is_focused(window) {
-                if self.sync_image_focus_state(true) {
-                    cx.notify();
-                }
-            } else {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
                 cx.emit(BlockEvent::RequestFocus);
+            }
+            if self.sync_image_focus_state(true) {
+                cx.notify();
             }
             cx.stop_propagation();
             return;

@@ -52,6 +52,9 @@ mod components;
 mod config;
 /// UTC 时间换算：EPUB 时间戳与博客 Front Matter 日期共用。
 mod date_time;
+/// 桌面 / TUI 自定义提示弹窗：主题化、自适应宽度且详情可换行滚动。
+#[cfg(not(target_family = "wasm"))]
+mod desktop_prompt;
 #[cfg(not(target_family = "wasm"))]
 mod editor;
 /// 编辑区排版偏好（内容宽度比例与行距）：桌面与 Web 共用。
@@ -106,6 +109,9 @@ mod text_stats;
 mod theme;
 /// 正文目录标记 `[TOC]`：桌面 / Web 渲染与导出共用。
 mod toc;
+/// Unix / WSL 终端能力探测：用原始 tty 应答启用 SixelHybrid / KGP 高清位图。
+#[cfg(all(feature = "tui", not(target_family = "wasm")))]
+mod tui_probe;
 #[cfg(not(target_family = "wasm"))]
 mod update;
 /// 双向链接 `[[页面名]]` 的共享规范化、匹配与 Web 改写（桌面与 Web 共用）。
@@ -274,13 +280,17 @@ FILES:
                 let Some(value) = iter.next() else {
                     return CliInvocation::Error("--output requires a path".to_string());
                 };
-                output = Some(PathBuf::from(value));
+                output =
+                    Some(crate::components::markdown::image::resolve_local_image_path(value, None));
             }
             option if option.starts_with('-') => {
                 return CliInvocation::UnknownOption(option.to_string());
             }
             path => {
-                input_paths.push(PathBuf::from(path));
+                // WSL 下命令行可能直接传 Windows 盘符路径（`C:/...` / `F:\...`），
+                // 统一映射到 `/mnt/<drive>/...`，与文档内图片路径规则一致。
+                input_paths
+                    .push(crate::components::markdown::image::resolve_local_image_path(path, None));
             }
         }
     }
@@ -410,6 +420,10 @@ fn run_cli_export(request: &ExportRequest) -> i32 {
 fn app_backend() -> Application {
     #[cfg(feature = "tui")]
     {
+        // WSL/Linux 下先于框架探测终端真实能力：crossterm 的 poll 会吞掉
+        // DA1 / CSI 16 t 应答，导致框架误判为 Text 半块字符模式。
+        #[cfg(not(target_os = "windows"))]
+        tui_probe::configure_unix_tui_render_mode();
         rgpui_platform::tui_application()
     }
     #[cfg(not(feature = "tui"))]
@@ -596,6 +610,7 @@ fn main() {
         }
         crate::i18n::init_with_language_id(cx, &preferences.default_language_id);
         crate::theme::init(cx, &preferences.default_theme_id);
+        desktop_prompt::install(cx);
         config::EditorSettings::init(cx, preferences.table_headers_visible);
         net::install_http_client(cx);
         cx.set_global(wiki_link::WikiLinkCache::default());

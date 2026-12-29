@@ -1,7 +1,10 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::ImageRuntime;
 use super::projection::InlineExpansionProjection;
+use crate::components::ImageResolvedSource;
 use crate::components::markdown::highlight::HighlightLanguage;
 use crate::components::markdown::inline::{
     InlineFragment, InlineInsertionAttributes, InlineLinkHit, InlineScript, InlineStyle,
@@ -2731,6 +2734,11 @@ async fn focusing_rendered_image_does_not_auto_expand(cx: &mut TestAppContext) {
         block.refresh_render_cache();
         assert!(block.showing_rendered_image());
         assert!(!block.image_edit_expanded);
+        // 示例相对路径在测试工作目录下并不存在；这里模拟正常可加载的图片，
+        // 确保只有本地缺图才在聚焦时自动展开源码编辑。
+        if let Some(runtime) = block.image_runtime.as_mut() {
+            runtime.local_missing = false;
+        }
 
         assert!(!block.sync_image_focus_state(true));
         assert!(block.showing_rendered_image());
@@ -3691,4 +3699,36 @@ async fn triple_click_drag_extends_by_line(cx: &mut TestAppContext) {
         0..3
     );
     assert!(block.read_with(cx, |block, _cx| block.selection_reversed));
+}
+
+/// 缺图块一经聚焦就应自动展开源码编辑并把光标放到行尾，
+/// 避免只显示静态路径提示行却没有光标可编辑。
+#[rgpui::test]
+async fn missing_local_image_expands_source_editing_on_focus(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let source = "![demo](/mnt/C/not/exists/demo.webp)";
+    let block = cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph(source)));
+    let image_runtime = |local_missing: bool| ImageRuntime {
+        alt: "demo".to_string(),
+        src: "/mnt/C/not/exists/demo.webp".to_string(),
+        title: None,
+        resolved_source: ImageResolvedSource::Local(PathBuf::from("/mnt/C/not/exists/demo.webp")),
+        local_missing,
+    };
+
+    cx.update(|_window, cx| {
+        block.update(cx, |block, _block_cx| {
+            block.image_runtime = Some(image_runtime(true));
+            assert!(block.showing_rendered_image());
+            assert!(block.sync_image_focus_state(true));
+            assert!(block.showing_image_source_with_render());
+            assert_eq!(block.caret_offset(), block.plain_len());
+
+            // 正常图片仍保持点击才展开的行为，不因聚焦自动摊开源码。
+            block.image_runtime = Some(image_runtime(false));
+            block.image_edit_expanded = false;
+            assert!(!block.sync_image_focus_state(true));
+            assert!(!block.showing_image_source_with_render());
+        });
+    });
 }

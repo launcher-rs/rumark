@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use printpdf::{
     BuiltinFont, Color, Line, LinePoint, Mm, Op, PaintMode, ParsedFont, PdfDocument, PdfFontHandle,
     PdfPage, PdfSaveOptions, Point, Pt, RawImage, RawImageData, RawImageFormat, Rect, Rgb,
@@ -162,24 +162,11 @@ static CJK_FONT_CACHE: Mutex<Option<CachedCjkFont>> = Mutex::new(None);
 /// 字体探测/解析次数（测试用：缓存预热后连续多次导出不应再增加）。
 static CJK_FONT_PARSES: AtomicUsize = AtomicUsize::new(0);
 
-fn cached_cjk_font() -> Result<Option<CachedCjkFont>, String> {
-    // 冷缓存时在锁内探测并解析：多窗口同时导出只解析一次，不重复读盘/解析
-    // 数十 MB 字体；锁毒化时取回内部值继续，避免一次 panic 让导出永久失效。
-    let mut cache = CJK_FONT_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(font) = cache.as_ref() {
-        return Ok(Some(font.clone()));
-    }
-    // 缓存未命中（或上次失败/没有字体）：重新探测并解析。
-    CJK_FONT_PARSES.fetch_add(1, Ordering::Relaxed);
-    let Some((bytes, index, origin)) = bundled_cjk_font().or_else(system_cjk_font) else {
-        return Ok(None);
-    };
+/// 解析单个候选字体；解析失败返回 `Ok(None)`，让调用方继续尝试下一个候选，
+/// 避免某个 TTC 面不兼容直接把整个 PDF 导出打断。
+fn parse_cjk_font(bytes: &[u8], index: usize) -> Option<CachedCjkFont> {
     let mut warnings = Vec::new();
-    let parsed = ParsedFont::from_bytes(&bytes, index, &mut warnings)
-        .with_context(|| format!("中文字体解析失败：{origin}"))
-        .map_err(|err| format!("{err:#}"))?;
+    let parsed = ParsedFont::from_bytes(bytes, index, &mut warnings)?;
     let metrics = parsed.get_font_metrics();
     let units_per_em = metrics.units_per_em.max(1) as f32;
     let space_width_units = parsed
@@ -187,32 +174,58 @@ fn cached_cjk_font() -> Result<Option<CachedCjkFont>, String> {
         .and_then(|gid| parsed.get_glyph_width_internal(gid))
         .map(|width| width as f32)
         .unwrap_or(units_per_em / 4.0);
-    let cached = CachedCjkFont {
+    Some(CachedCjkFont {
         parsed: Arc::new(parsed),
         units_per_em,
         space_width_units,
-    };
-    *cache = Some(cached.clone());
-    Ok(Some(cached))
+    })
+}
+
+fn cached_cjk_font() -> Option<CachedCjkFont> {
+    // 冷缓存时在锁内探测并解析：多窗口同时导出只解析一次，不重复读盘/解析
+    // 数十 MB 字体；锁毒化时取回内部值继续，避免一次 panic 让导出永久失效。
+    let mut cache = CJK_FONT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(font) = cache.as_ref() {
+        return Some(font.clone());
+    }
+    // 缓存未命中（或上次失败/没有字体）：重新探测并解析。
+    CJK_FONT_PARSES.fetch_add(1, Ordering::Relaxed);
+    if let Some((bytes, index, _)) = bundled_cjk_font()
+        && let Some(cached) = parse_cjk_font(&bytes, index)
+    {
+        *cache = Some(cached.clone());
+        return Some(cached);
+    }
+    for (path, index) in system_cjk_candidates() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(cached) = parse_cjk_font(&bytes, index) {
+            *cache = Some(cached.clone());
+            return Some(cached);
+        }
+    }
+    None
 }
 
 impl Fonts {
     /// 按内嵌 → 系统 → 内置的顺序加载字体，命中进程级缓存时零解析。
     fn load(markdown: &str) -> anyhow::Result<Self> {
         match cached_cjk_font() {
-            Ok(Some(font)) => Ok(Self {
+            Some(font) => Ok(Self {
                 parsed: Some(font.parsed.clone()),
                 units_per_em: font.units_per_em,
                 space_width_units: font.space_width_units,
             }),
-            Ok(None) if contains_cjk(markdown) => Err(MissingCjkFont.into()),
+            None if contains_cjk(markdown) => Err(MissingCjkFont.into()),
             // 纯英文文档回退内置 Helvetica 的既有度量。
-            Ok(None) => Ok(Self {
+            None => Ok(Self {
                 parsed: None,
                 units_per_em: 1000.0,
                 space_width_units: 278.0,
             }),
-            Err(message) => Err(anyhow!("{message}")),
         }
     }
 
@@ -245,16 +258,6 @@ fn bundled_cjk_font() -> Option<(Vec<u8>, usize, String)> {
     {
         None
     }
-}
-
-/// 在系统字体目录中查找中文字体，返回（字节，集合下标，来源说明）。
-fn system_cjk_font() -> Option<(Vec<u8>, usize, String)> {
-    for (path, index) in system_cjk_candidates() {
-        if let Ok(bytes) = std::fs::read(&path) {
-            return Some((bytes, index, path));
-        }
-    }
-    None
 }
 
 /// 用户选择的界面字体对应的字体文件（尽力匹配常见中文字体族）。
@@ -301,8 +304,12 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         let dir = std::env::var("SystemRoot")
             .map(|root| format!("{root}\\Fonts"))
             .unwrap_or_else(|_| "C:\\Windows\\Fonts".to_string());
+        let mut candidates: Vec<(String, usize)> = Vec::new();
+        if let Ok(path) = std::env::var("RUMARK_CJK_FONT") {
+            candidates.push((path, 0));
+        }
         // 用户在偏好里选过界面字体时，优先用同名字体，让导出观感一致。
-        let mut candidates: Vec<(String, usize)> = preferred_font_files(&dir);
+        candidates.extend(preferred_font_files(&dir));
         candidates.extend(
             [
                 ("NotoSansSC-Regular.ttf", 0),
@@ -329,7 +336,7 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
     }
     #[cfg(target_os = "macos")]
     {
-        [
+        let mut candidates: Vec<(String, usize)> = [
             ("/System/Library/Fonts/PingFang.ttc", 0),
             ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
             ("/Library/Fonts/NotoSansSC-Regular.otf", 0),
@@ -337,7 +344,11 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         ]
         .into_iter()
         .map(|(path, index)| (path.to_string(), index))
-        .collect()
+        .collect();
+        if let Ok(path) = std::env::var("RUMARK_CJK_FONT") {
+            candidates.insert(0, (path, 0));
+        }
+        candidates
     }
     #[cfg(target_os = "android")]
     {
@@ -349,16 +360,42 @@ fn system_cjk_candidates() -> Vec<(String, usize)> {
         not(target_os = "android")
     ))]
     {
-        [
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", 0),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/wenquanyi/wqy-microhei.ttc", 0),
-        ]
-        .into_iter()
-        .map(|(path, index)| (path.to_string(), index))
-        .collect()
+        desktop_linux_cjk_candidates()
     }
+}
+
+/// WSL / 原生 Linux 的中文字体候选（桌面测试也会编译，便于跨平台回归）。
+///
+/// 精简 Linux（尤其 WSL 默认安装）的系统字体目录通常只有 DejaVu 等拉丁字体；
+/// WSL 可直接读取 `/mnt/c/Windows/Fonts` 下的微软雅黑/黑体，与 Mermaid SVG
+/// 栅格化共用同一份候选表，保证正文 PDF 与 Mermaid 图都不缺字。
+#[cfg(all(
+    not(target_os = "android"),
+    any(test, all(not(target_os = "windows"), not(target_os = "macos")))
+))]
+fn desktop_linux_cjk_candidates() -> Vec<(String, usize)> {
+    let mut candidates: Vec<(String, usize)> = Vec::new();
+    // 自定义挂载点或非标准字体路径可通过环境变量指定（与 Mermaid 导出一致）。
+    if let Ok(path) = std::env::var("RUMARK_CJK_FONT") {
+        candidates.push((path, 0));
+    }
+    // NotoSansCJK-Regular.ttc 是 JP/KR/SC/TC 字体集合，简体中文面通常在下标 2。
+    candidates.extend([
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
+            2,
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".to_string(),
+            2,
+        ),
+    ]);
+    candidates.extend(
+        crate::svg_fonts::DESKTOP_CJK_FONT_CANDIDATES
+            .iter()
+            .map(|path| ((*path).to_string(), 0)),
+    );
+    candidates
 }
 
 /// Android 系统字体目录的中文字体候选（与 Linux 路径不同，Android 为只读 `/system/fonts`）。
@@ -1406,6 +1443,24 @@ mod tests {
         let bytes = render_pdf_bytes("# 你好\n\n世界 Hello\n", &test_options()).expect("渲染成功");
         assert!(bytes.starts_with(b"%PDF"), "前八字节：{:?}", &bytes[..8]);
         assert!(bytes.len() > 1000, "含子集字体应大于 1KB：{}", bytes.len());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn wsl_linux_cjk_candidates_cover_windows_fonts_and_noto_sc() {
+        let candidates = super::desktop_linux_cjk_candidates();
+        let paths: Vec<&str> = candidates.iter().map(|(path, _)| path.as_str()).collect();
+        assert!(paths.contains(&"/mnt/c/Windows/Fonts/msyh.ttc"));
+        assert!(paths.contains(&"/mnt/c/Windows/Fonts/simhei.ttf"));
+        assert!(
+            paths.contains(&"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            "Noto CJK 字体集合应在候选表中"
+        );
+        let noto_sc_index = candidates
+            .iter()
+            .find(|(path, _)| path == "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+            .map(|(_, index)| *index);
+        assert_eq!(noto_sc_index, Some(2), "Noto CJK 简体中文面应在下标 2");
     }
 
     #[test]

@@ -254,6 +254,8 @@ pub(crate) struct ImageRuntime {
     pub(crate) src: String,
     pub(crate) title: Option<String>,
     pub(crate) resolved_source: ImageResolvedSource,
+    /// 本地图片文件不存在（加载前即可判定）：占位直接显示路径与可编辑源码。
+    pub(crate) local_missing: bool,
 }
 
 /// 行内投影边界处折叠光标的样式继承方式。

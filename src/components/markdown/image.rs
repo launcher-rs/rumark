@@ -144,6 +144,15 @@ impl ImageSyntax {
     }
 }
 
+/// 判断是否为 Windows 盘符绝对路径（`C:/...` 或 `C:\...`）。
+fn is_windows_drive_path(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
 /// 把 Windows 盘符绝对路径映射到 WSL 的 `/mnt/<盘符>/...` 挂载路径。
 ///
 /// 同一份 Markdown 常在 Windows 与 WSL 之间共用，`![demo](C:/path/demo.png)`
@@ -151,17 +160,116 @@ impl ImageSyntax {
 /// 映射后图片、尺寸探测与导出都能正常读取。只识别形如 `C:/...` 或 `C:\...`
 /// 的 Windows 盘符路径，不触碰 `C:` 开头的相对路径或 URL。
 fn windows_drive_mount_path(source: &str) -> Option<PathBuf> {
-    let bytes = source.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'/' | b'\\')
-    {
+    if !is_windows_drive_path(source) {
         return None;
     }
-    let drive = bytes[0].to_ascii_lowercase() as char;
+    let drive = source.as_bytes()[0].to_ascii_lowercase() as char;
     let rest = source[3..].replace('\\', "/");
     Some(PathBuf::from(format!("/mnt/{drive}/{rest}")))
+}
+
+/// 去掉 `file://` URI 前缀（含 WSL/Windows 混用的 `file:///C:/...`）。
+fn strip_file_uri(source: &str) -> &str {
+    let Some(rest) = source.strip_prefix("file://") else {
+        return source;
+    };
+    if let Some(drive_path) = rest.strip_prefix('/')
+        && is_windows_drive_path(drive_path)
+    {
+        return drive_path;
+    }
+    rest
+}
+
+/// 对本地路径做 `%XX` URL 百分号解码（仅当存在转义且解码结果也是合法 UTF-8）。
+///
+/// Typora / Obsidian 等编辑器会把空格与中文写成 `%20` / `%E4%B8%AD`；
+/// 只在确实有 `%` 时分配解码缓冲，避免热路径额外开销。
+fn percent_decode_utf8(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let hex = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(hi * 16 + lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 把 Markdown 图片目标或命令行文档路径统一解析为当前平台可访问的本地路径。
+///
+/// 图片渲染、尺寸探测、附件列表、导出嵌图、命令行输入共用这一套规则：
+/// `file://` → `%XX` 解码 → WSL 盘符映射 → 反斜杠归一 → 按 `base_dir` 拼接相对路径。
+pub(crate) fn resolve_local_image_path(source: &str, base_dir: Option<&Path>) -> PathBuf {
+    let source = strip_file_uri(source);
+    let decoded = percent_decode_utf8(source);
+    let source = decoded.as_deref().unwrap_or(source);
+
+    // 非 Windows 下把相对路径里的 `\` 归一为 `/`（Windows 撰写的文档常见 `assets\pic.png`）。
+    let normalized: std::borrow::Cow<'_, str> = if !cfg!(windows) && source.contains('\\') {
+        std::borrow::Cow::Owned(source.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    };
+    // WSL 下把 Windows 盘符绝对路径映射到 /mnt/<drive>/...；
+    // 仅当映射路径真实存在时才采用，避免影响同名相对目录。
+    let mapped = if cfg!(windows) {
+        None
+    } else {
+        windows_drive_mount_path(&normalized).filter(|candidate| candidate.exists())
+    };
+    let path = mapped
+        .as_deref()
+        .unwrap_or_else(|| Path::new(normalized.as_ref()));
+    if path.is_absolute() {
+        return normalize_wsl_mnt_drive(path);
+    }
+
+    base_dir
+        .map(|dir| dir.join(path))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// 归一化 WSL 下 `/mnt/<大写盘符>/...` 到实际挂载点 `/mnt/<小写盘符>/...`。
+///
+/// 用户常在 Windows 与 WSL 间混用 `/mnt/C/...`、`/mnt/F/...` 写法，而 WSL 默认
+/// 挂载点是小写；仅当原路径不存在且对应小写挂载目录存在时才替换，不影响原生
+/// Linux 目录或用户自定义挂载点。保存新文件时目标尚不存在，因此判据是挂载根。
+pub(crate) fn normalize_wsl_mnt_drive(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let Some(rest) = path.to_str().and_then(|text| text.strip_prefix("/mnt/")) else {
+        return path.to_path_buf();
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_uppercase() || !matches!(bytes[1], b'/' | b'\\') {
+        return path.to_path_buf();
+    }
+    let drive = bytes[0].to_ascii_lowercase() as char;
+    if path.exists() || !PathBuf::from(format!("/mnt/{drive}")).is_dir() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(format!("/mnt/{drive}{}", rest[1..].replace('\\', "/")))
 }
 
 /// 解析图片来源为本地、远端或内嵌 `data:` URI。
@@ -182,22 +290,7 @@ pub(crate) fn resolve_image_source(source: &str, base_dir: Option<&Path>) -> Ima
         };
     }
 
-    // WSL 下把 Windows 盘符绝对路径映射到 /mnt/<drive>/...；
-    // 仅当映射路径真实存在时才采用，避免影响同名相对目录。
-    let mapped = if cfg!(windows) {
-        None
-    } else {
-        windows_drive_mount_path(source).filter(|candidate| candidate.exists())
-    };
-    let path = mapped.as_deref().unwrap_or_else(|| Path::new(source));
-    if path.is_absolute() {
-        return ImageResolvedSource::Local(path.to_path_buf());
-    }
-
-    let resolved = base_dir
-        .map(|dir| dir.join(path))
-        .unwrap_or_else(|| path.to_path_buf());
-    ImageResolvedSource::Local(resolved)
+    ImageResolvedSource::Local(resolve_local_image_path(source, base_dir))
 }
 
 /// 把已分类的图片来源转为图片组件（内嵌字节直供解码，避免走网络）。
@@ -854,9 +947,10 @@ fn is_escaped(input: &str, index: usize) -> bool {
 mod tests {
     use super::{
         ImageReferenceDefinition, ImageResolvedSource, ImageSyntax, ImageTarget,
-        TableCellInlineImageSegment, normalize_link_label, parse_embedded_data_uri,
-        parse_image_reference_definitions, parse_image_sequence, parse_standalone_image,
-        parse_table_cell_inline_images, resolve_image_source, windows_drive_mount_path,
+        TableCellInlineImageSegment, normalize_link_label, normalize_wsl_mnt_drive,
+        parse_embedded_data_uri, parse_image_reference_definitions, parse_image_sequence,
+        parse_standalone_image, parse_table_cell_inline_images, percent_decode_utf8,
+        resolve_image_source, resolve_local_image_path, strip_file_uri, windows_drive_mount_path,
     };
     use std::path::{Path, PathBuf};
 
@@ -1236,6 +1330,29 @@ mod tests {
         assert_eq!(windows_drive_mount_path("https://example.com/a.png"), None);
     }
 
+    #[test]
+    fn normalizes_wsl_uppercase_mnt_drive_only_when_mount_exists() {
+        let candidate = PathBuf::from("/mnt/F/Desktop/ceshi3/ce2.pdf");
+        let expected = PathBuf::from("/mnt/f/Desktop/ceshi3/ce2.pdf");
+        if cfg!(windows) || !PathBuf::from("/mnt/f").is_dir() {
+            assert_eq!(normalize_wsl_mnt_drive(&candidate), candidate);
+            return;
+        }
+        assert_eq!(normalize_wsl_mnt_drive(&candidate), expected);
+        if PathBuf::from("/mnt/c").is_dir() {
+            assert_eq!(
+                normalize_wsl_mnt_drive(Path::new(
+                    "/mnt/C/code/ratatui-markdown/examples/demo.webp"
+                )),
+                PathBuf::from("/mnt/c/code/ratatui-markdown/examples/demo.webp")
+            );
+        }
+        assert_eq!(
+            normalize_wsl_mnt_drive(Path::new("/usr/share/fonts/NotoSansSC.ttf")),
+            PathBuf::from("/usr/share/fonts/NotoSansSC.ttf")
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn resolves_existing_wsl_mounted_windows_absolute_path() {
@@ -1246,7 +1363,53 @@ mod tests {
         }
         assert_eq!(
             resolve_image_source(source, Some(Path::new("/mnt/f/Desktop/ceshi3"))),
-            ImageResolvedSource::Local(expected)
+            ImageResolvedSource::Local(expected.clone())
+        );
+        assert_eq!(resolve_local_image_path(source, None), expected);
+        assert_eq!(
+            resolve_local_image_path("file:///C:/code/rumark/Cargo.toml", None),
+            expected
+        );
+    }
+
+    #[test]
+    fn decodes_percent_escaped_local_paths() {
+        assert_eq!(
+            percent_decode_utf8("images/my%20pic.png"),
+            Some("images/my pic.png".to_string())
+        );
+        assert_eq!(
+            percent_decode_utf8("a%20b.png"),
+            Some("a b.png".to_string())
+        );
+        assert_eq!(
+            percent_decode_utf8("img/%E4%B8%AD%E6%96%87.png"),
+            Some("img/中文.png".to_string())
+        );
+        // 非法转义按原样保留，不破坏路径。
+        assert_eq!(
+            percent_decode_utf8("a%ZZb.png"),
+            Some("a%ZZb.png".to_string())
+        );
+        assert_eq!(strip_file_uri("file:///mnt/c/a.png"), "/mnt/c/a.png");
+        assert_eq!(strip_file_uri("file:///C:/a.png"), "C:/a.png");
+        assert_eq!(strip_file_uri("file://localhost/a.png"), "localhost/a.png");
+        assert_eq!(
+            resolve_local_image_path("images/my%20pic.png", Some(Path::new("D:/docs"))),
+            Path::new("D:/docs").join("images/my pic.png")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn normalizes_backslashes_and_percent_escapes_in_relative_paths() {
+        assert_eq!(
+            resolve_local_image_path(r"assets\my%20pic.png", Some(Path::new("/docs"))),
+            PathBuf::from("/docs/assets/my pic.png")
+        );
+        assert_eq!(
+            resolve_local_image_path("file://localhost/docs/a.png", None),
+            PathBuf::from("localhost/docs/a.png")
         );
     }
 

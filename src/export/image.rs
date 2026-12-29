@@ -9,15 +9,9 @@ use std::path::{Path, PathBuf};
 /// 单张图片字节上限（与远程图片加载同限，防止异常文件撑爆内存）。
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
-/// 把图片目标解析为本地文件路径（相对路径按文档目录拼接）。
+/// 把图片目标解析为本地文件路径（与编辑器共用 WSL 盘符 / `file://` / 百分号解码规则）。
 pub(crate) fn resolve_local_path(url: &str, base_dir: Option<&Path>) -> PathBuf {
-    let path = Path::new(url);
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    base_dir
-        .map(|dir| dir.join(path))
-        .unwrap_or_else(|| path.to_path_buf())
+    crate::components::markdown::image::resolve_local_image_path(url, base_dir)
 }
 
 /// 读取本地图片字节（远程与 `data:` 来源返回 `None`，超限同样拒绝）。

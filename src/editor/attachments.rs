@@ -38,15 +38,9 @@ fn is_local_source(source: &str) -> bool {
         && !lower.starts_with("blob:")
 }
 
-/// 附件地址转本地路径（相对地址按文档所在目录解析）。
+/// 附件地址转本地路径（与渲染/导出共用 WSL 盘符、`file://` 与百分号解码规则）。
 fn resolve_attachment_path(source: &str, base_dir: Option<&Path>) -> PathBuf {
-    let path = Path::new(source);
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    base_dir
-        .map(|dir| dir.join(path))
-        .unwrap_or_else(|| path.to_path_buf())
+    crate::components::markdown::image::resolve_local_image_path(source, base_dir)
 }
 
 /// 收集文档引用的本地图片（按地址去重、按地址排序）。

@@ -719,13 +719,14 @@ mod tui_impl {
             None
         };
         let path = expanded.unwrap_or_else(|| PathBuf::from(text));
-        if path.is_absolute() {
+        let resolved = if path.is_absolute() {
             path
         } else {
             std::env::current_dir()
                 .map(|dir| dir.join(&path))
                 .unwrap_or(path)
-        }
+        };
+        crate::components::markdown::image::normalize_wsl_mnt_drive(&resolved)
     }
 
     fn home_dir() -> Option<PathBuf> {
