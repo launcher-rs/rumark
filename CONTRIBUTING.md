@@ -53,7 +53,7 @@ rgpui android build --release
 - `ANDROID_KEY_ALIAS`：密钥别名
 - `ANDROID_KEY_PASSWORD`：密钥密码
 
-可在本机生成私有 keystore 后，用 `base64 -w 0 rumark-release.jks`（macOS 可用 `base64 < rumark-release.jks | tr -d '\n'`）取得 Base64，再粘贴进 Secret。务必把 keystore 和密码备份到安全位置；以后 APK 更新必须使用相同签名。手动发布 `latest` 时，如果没有这些 Secrets，会回退到 Android debug key 签名，适合侧载测试，不能作为 Google Play 发布密钥或保证覆盖安装旧版。
+可在本机生成私有 keystore 后，用 `base64 -w 0 rumark-release.jks`（macOS 可用 `base64 < rumark-release.jks | tr -d '\n'`）取得 Base64，再粘贴进 Secret。务必把 keystore 和密码备份到安全位置；以后 APK 更新必须使用相同签名。缺少这些 Secrets 时，发布工作流会直接失败（`release.yml` 的签名校验），不会退回到 debug key 签名。
 
 ## 验证
 
