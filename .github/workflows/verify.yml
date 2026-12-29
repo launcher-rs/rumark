@@ -8,11 +8,13 @@
 #   desktop —— Windows / Linux / macOS 三平台编译 → --version/--help 冒烟 → 单测 → 打包；
 #   tui     —— Linux 构建 TUI（cargo tui，独立 target/tui）→ 打包；
 #   wasm    —— Web/WASM 编译检查（dev 档，只验证能编过；正式 size 档 fat LTO 约 20 分钟）；
-#   android —— Android arm64-v8a 的 Rust 侧交叉编译检查（不打包 APK）；
-#   publish —— desktop + tui 全部通过后，把产物上传为 Actions artifact，并按需更新
-#              滚动 `latest` Release（与 rupix 的「最新构建」一致；标为 prerelease 且
-#              `--latest=false`，不抢占 `/releases/latest`，避免影响应用内检查更新；
-#              只 --clobber 同名附件，不删除 release，也不碰 Android APK / Web 等其他附件）。
+#   android —— Android arm64-v8a 的 Rust 侧交叉编译检查（不打包 APK）。
+#
+# 发布：desktop 每个平台与 tui 各自验证通过后立即上传自己的产物到滚动 `latest`
+# Release，互不等待（某个平台失败不影响已通过平台发布），不设集中发布 job。
+# 滚动 `latest` 与 rupix 的「最新构建」一致：标为 prerelease 且 `--latest=false`，
+# 不抢占 `/releases/latest`，避免影响应用内检查更新；只 --clobber 同名附件，
+# 不删除 release，也不碰 Android APK / Web 等其他附件。
 #
 # 只做验证与最新构建，不创建正式 Release、不部署 Pages。
 name: verify
@@ -27,7 +29,7 @@ on:
         type: choice
         options: [release, size]
       publish_latest:
-        description: '验证通过后把构建产物更新到滚动 latest Release'
+        description: '各平台验证通过后分别把构建产物更新到滚动 latest Release'
         required: false
         default: true
         type: boolean
@@ -84,6 +86,8 @@ jobs:
     name: build (${{ matrix.name }})
     needs: lint
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -179,11 +183,30 @@ jobs:
           path: dist/*
           retention-days: 7
 
+      # 每个平台各自发布：本平台验证通过就立即更新 latest，不等其他平台。
+      - name: 发布到滚动 latest Release
+        if: inputs.publish_latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 滚动构建必须标为 prerelease 且不占用 Latest 标记：应用内「检查更新」请求
+          # GitHub `/releases/latest`，若 tag=latest 被当成正式最新版，会因无法解析版本号而失败。
+          # 多平台并行上传时 release 可能尚未创建，create 竞争失败时忽略，后续 upload --clobber 仍可成功。
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --prerelease --latest=false --title "最新构建（手动触发，滚动更新）" --notes "由 verify 工作流手动触发构建的最新代码（编译档：${{ inputs.profile }}）。
+          滚动更新：只覆盖同名附件，不删除 release；Android APK 与 Web/WASM 请用 release 工作流手动触发。" || true
+          fi
+          gh release edit latest --prerelease --latest=false
+          gh release upload latest dist/* --clobber
+
   # TUI：用项目别名构建纯文本终端版，验证 no-default-features + tui feature 的依赖裁剪。
   tui:
     name: tui build
     needs: lint
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -217,6 +240,22 @@ jobs:
           name: rumark-tui-linux-x86_64
           path: rumark-tui-linux-x86_64-latest.tar.gz
           retention-days: 7
+
+      # TUI 验证通过即独立发布，不等桌面平台。
+      - name: 发布到滚动 latest Release
+        if: inputs.publish_latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 滚动构建必须标为 prerelease 且不占用 Latest 标记：应用内「检查更新」请求
+          # GitHub `/releases/latest`，若 tag=latest 被当成正式最新版，会因无法解析版本号而失败。
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --prerelease --latest=false --title "最新构建（手动触发，滚动更新）" --notes "由 verify 工作流手动触发构建的最新代码（编译档：${{ inputs.profile }}）。
+          滚动更新：只覆盖同名附件，不删除 release；Android APK 与 Web/WASM 请用 release 工作流手动触发。" || true
+          fi
+          gh release edit latest --prerelease --latest=false
+          gh release upload latest rumark-tui-linux-x86_64-latest.tar.gz --clobber
 
   # Web/WASM：验证浏览器端也能编译通过。故意用 dev 档（快），
   # 正式 size 档（fat LTO + wasm-opt -Oz）约 20 分钟，发版时由 release.yml 覆盖。
@@ -287,35 +326,3 @@ jobs:
       - name: 检查 Android 库（cargo ndk check --lib）
         shell: bash
         run: cargo ndk -t arm64-v8a check --lib
-
-  # 发布滚动最新构建：desktop 三平台与 tui 全部通过才执行；只上传桌面与 TUI 产物，
-  # 不删除 latest release（避免误删 release.yml 手动构建的 Android APK / Web 附件）。
-  publish:
-    name: publish latest build
-    needs: [desktop, tui]
-    if: inputs.publish_latest
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 下载构建产物
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: 更新滚动 latest Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 滚动构建必须标为 prerelease 且不占用 Latest 标记：应用内「检查更新」请求
-          # GitHub `/releases/latest`，若 tag=latest 被当成正式最新版，会因无法解析版本号而失败。
-          if ! gh release view latest >/dev/null 2>&1; then
-            gh release create latest --prerelease --latest=false --title "最新构建（手动触发，滚动更新）" --notes "由 verify 工作流手动触发构建的最新代码（编译档：${{ inputs.profile }}）。
-          滚动更新：只覆盖同名附件，不删除 release；Android APK 与 Web/WASM 请用 release 工作流手动触发。"
-          fi
-          gh release edit latest --prerelease --latest=false
-          gh release upload latest artifacts/* --clobber

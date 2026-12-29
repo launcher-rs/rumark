@@ -290,7 +290,9 @@ mod tests {
         db.set_cursive_family(missing);
         db.set_fantasy_family(missing);
         let db = Arc::new(db);
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><text x="8" y="28" font-family="Noto Sans CJK SC,__rumark_missing_font__,sans-serif" font-size="16" fill="#000000">中文 ABC</text></svg>"##;
+        // 声明的家族名必须确保本机字体库里不存在（CI 装了 fonts-noto-cjk，
+        // 写 "Noto Sans CJK SC" 会命中真实字体，对照组就失去意义）。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><text x="8" y="28" font-family="__rumark_missing_declared__,__rumark_missing_font__,sans-serif" font-size="16" fill="#000000">中文 ABC</text></svg>"##;
 
         // 默认 usvg 选项在家族名全不命中时会丢掉文字，作为对照确认测试有效。
         let default_options = usvg::Options {

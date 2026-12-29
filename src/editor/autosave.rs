@@ -91,27 +91,32 @@ fn pid_is_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE, WAIT_TIMEOUT,
+            CloseHandle, ERROR_ACCESS_DENIED, GetLastError, WAIT_TIMEOUT,
         };
         use windows::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
         };
 
-        // SAFETY: 仅以查询权限打开由 pid 指定的进程句柄，成功后立即关闭。
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        else {
+        // 必须带 SYNCHRONIZE 才能 WaitForSingleObject，否则打开成功后等待会以
+        // WAIT_FAILED 失败，把仍在运行的进程误判为已退出。
+        // SAFETY: 仅打开由 pid 指定的进程句柄，成功后立即关闭。
+        let Ok(handle) = (unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }) else {
             // 受保护进程（如 System 或更高完整性级别的另一实例）会返回拒绝访问，
             // 说明进程确实存在；只有其它错误才视为已退出。
             return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
         };
+        let alive = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
         unsafe {
-            let mut code = 0u32;
-            let ok = GetExitCodeProcess(handle, &mut code).is_ok()
-                && code == STILL_ACTIVE.0 as u32
-                && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
             let _ = CloseHandle(handle);
-            ok
         }
+        alive
     }
     #[cfg(unix)]
     {
