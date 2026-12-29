@@ -5,6 +5,7 @@
 //! 这里注册主题化提示：按窗口宽度自适应卡片、详情按行折行并可滚动、
 //! 按钮跟随主题配色，桌面与 TUI 共用同一套提示体验。
 
+use rgpui::util::FluentBuilder as _;
 use rgpui::*;
 
 /// 注册桌面 / TUI 自定义提示渲染器；须在主题初始化之后调用。
@@ -51,7 +52,14 @@ impl Render for DesktopPrompt {
             PromptLevel::Critical => theme.danger,
         };
         // 详情区留足按钮空间，超长内容在卡片内滚动而不是撑破窗口。
-        let button_area = 56.0;
+        // TUI 按钮按字符格占两行，避免文字基线落到色块外。
+        let tui_button = cfg!(feature = "tui");
+        let (cell_w, cell_h) = crate::theme::tui_cell_size();
+        let button_area = if tui_button {
+            cell_h * 2.0 + 12.0
+        } else {
+            56.0
+        };
         let content_max_height = (max_card_height - 8.0 - button_area - 32.0).max(80.0);
         let default_index = self
             .actions
@@ -139,11 +147,8 @@ impl Render for DesktopPrompt {
                     } else {
                         (theme.button, theme.button_foreground, theme.border)
                     };
-                    div()
-                        .min_w(px(84.0))
-                        .h(px(34.0))
+                    let button = div()
                         .flex()
-                        .items_center()
                         .justify_center()
                         .rounded(px(8.0))
                         .bg(bg)
@@ -153,6 +158,20 @@ impl Render for DesktopPrompt {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
+                        .when(tui_button, |this| {
+                            // 字符格终端下居中文本默认行高会把基线推到按钮底边甚至
+                            // 下一行（「确定」看起来贴在蓝色块外、难以点击）。
+                            // 用整格高宽 + 顶部对齐 + 紧凑行高把文字稳定收进色块内。
+                            this.w(px((cell_w * 10.0).max(84.0)))
+                                .h(px(cell_h * 2.0))
+                                .items_start()
+                                .pt(px(cell_h * 0.25))
+                                .line_height(relative(1.0))
+                        })
+                        .when(!tui_button, |this| {
+                            this.min_w(px(84.0)).h(px(34.0)).items_center()
+                        });
+                    button
                         .child(action.label().clone())
                         .id(ix)
                         .on_click(cx.listener(move |_, _, _, cx| {

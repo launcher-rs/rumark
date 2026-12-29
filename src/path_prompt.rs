@@ -428,7 +428,7 @@ mod tui_impl {
             let cols = (f32::from(viewport.width) / cell_w).floor().max(1.0) as usize;
             let rows = (f32::from(viewport.height) / cell_h).floor().max(1.0) as usize;
             let panel_cols = cols.saturating_sub(4).clamp(1, 64);
-            // 输入区占两行字符格（首行文字 + 次行内边距），总高 8 格。
+            // 输入区占两行字符格（首行文字 + 次行内边距），按钮占两行，总高 8 格。
             let panel_rows = 8usize.min(rows.max(1));
             let left = (cols.saturating_sub(panel_cols) / 2) as f32 * cell_w;
             let top = (rows.saturating_sub(panel_rows) / 2) as f32 * cell_h;
@@ -541,6 +541,7 @@ mod tui_impl {
                         .items_center()
                         .px(px(cell_w))
                         .text_size(px(14.0))
+                        .line_height(relative(1.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(title),
@@ -567,29 +568,38 @@ mod tui_impl {
                         .items_center()
                         .px(px(cell_w))
                         .text_size(px(13.0))
+                        .line_height(relative(1.0))
                         .text_color(status_color)
                         .child(status_text),
                 )
                 .child(row(cell_h))
                 .child(
-                    row(cell_h)
+                    // 按钮占两行字符格：字符格终端下基线会落到声明高度之外，
+                    // 单行按钮的「确定/取消」会掉到按钮下方（深色文字贴深色背景，
+                    // 几乎看不见也点不准）。两行高度 + 顶部对齐 + 紧凑行高确保
+                    // 文字稳定落在色块内，同时把点击热区扩大到 10×2 格。
+                    row(cell_h * 2.0)
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_end()
                         .px(px(cell_w))
                         .gap(px(cell_w))
                         .child(
                             div()
                                 .id("tui-path-cancel")
-                                .w(px(cell_w * 8.0))
-                                .h(px(cell_h))
+                                .w(px(cell_w * 10.0))
+                                .h(px(cell_h * 2.0))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .justify_center()
+                                .pt(px(cell_h * 0.25))
                                 .bg(theme.button_secondary)
+                                .border_1()
+                                .border_color(theme.border)
                                 .text_color(theme.button_secondary_foreground)
                                 .cursor_pointer()
                                 .text_size(px(14.0))
+                                .line_height(relative(1.0))
                                 .child(cancel)
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
@@ -601,15 +611,17 @@ mod tui_impl {
                         .child(
                             div()
                                 .id("tui-path-confirm")
-                                .w(px(cell_w * 8.0))
-                                .h(px(cell_h))
+                                .w(px(cell_w * 10.0))
+                                .h(px(cell_h * 2.0))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .justify_center()
+                                .pt(px(cell_h * 0.25))
                                 .bg(theme.button_primary)
                                 .text_color(theme.button_primary_foreground)
                                 .cursor_pointer()
                                 .text_size(px(14.0))
+                                .line_height(relative(1.0))
                                 .child(confirm)
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
@@ -618,8 +630,7 @@ mod tui_impl {
                                     });
                                 }),
                         ),
-                )
-                .child(row(cell_h));
+                );
 
             Some(
                 div()
