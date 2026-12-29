@@ -1000,19 +1000,28 @@ fn escape_text(text: &str) -> String {
         out.push(' ');
     }
     let mut previous_space = leading;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    let mut previous: Option<char> = None;
+    while let Some(ch) = chars.next() {
         if ch.is_whitespace() {
             if !previous_space {
                 out.push(' ');
                 previous_space = true;
             }
+            previous = Some(ch);
             continue;
         }
         previous_space = false;
-        if matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~') {
+        // 单词内部的 `_`（两侧都是字母数字）在 CommonMark 中不能开启/闭合强调，
+        // 不需要转义；只有位于词边界的 `_` 才可能被解析成斜体/粗体。
+        let intraword_underscore = ch == '_'
+            && previous.is_some_and(char::is_alphanumeric)
+            && chars.peek().is_some_and(|next| next.is_alphanumeric());
+        if !intraword_underscore && matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~') {
             out.push('\\');
         }
         out.push(ch);
+        previous = Some(ch);
     }
     if trailing && !out.ends_with(' ') {
         out.push(' ');
@@ -1211,10 +1220,11 @@ mod tests {
 
     #[test]
     fn escapes_markdown_syntax_in_plain_text() {
-        let html = "<p># 不是标题</p><p>- 不是列表</p><p>1. 不是列表</p><p>a*b_c[d]</p>";
+        let html =
+            "<p># 不是标题</p><p>- 不是列表</p><p>1. 不是列表</p><p>a*b_c[d]</p><p>_word_</p>";
         assert_eq!(
             html_to_markdown(html),
-            "\\# 不是标题\n\n\\- 不是列表\n\n\\1. 不是列表\n\na\\*b\\_c\\[d\\]\n"
+            "\\# 不是标题\n\n\\- 不是列表\n\n\\1. 不是列表\n\na\\*b_c\\[d\\]\n\n\\_word\\_\n"
         );
     }
 

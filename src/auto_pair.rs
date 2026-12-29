@@ -51,6 +51,12 @@ pub(crate) fn decide(
         let close = closing_for(ch)?;
         return Some(PairAction::Wrap { close });
     }
+    // 反引号既可能是起始符也是闭合符：不自动配对/跳过，原样插入。
+    // 否则行首输入 ``` 时第一个补成一对、第二个跳过、第三个又补一对，
+    // 结果只能得到 2 个或 4 个反引号，很难正好打出 3 个围栏。
+    if ch == '`' {
+        return None;
+    }
     if is_closing(ch) && next == Some(ch) {
         return Some(PairAction::SkipOver);
     }
@@ -108,11 +114,24 @@ mod tests {
     #[test]
     fn skips_over_existing_closing_symbol() {
         assert_eq!(decide(")", None, Some(')')), Some(PairAction::SkipOver));
-        assert_eq!(decide("`", None, Some('`')), Some(PairAction::SkipOver));
+        assert_eq!(decide("\"", None, Some('"')), Some(PairAction::SkipOver));
         // 不是闭合符号时照常补全。
         assert_eq!(
             decide("(", None, Some(')')),
             Some(PairAction::InsertPair { close: ')' })
+        );
+    }
+
+    #[test]
+    fn backticks_insert_literally_for_code_fences() {
+        // 连续输入反引号时不做配对/跳过：三次输入都原样插入，结果正好是 ```。
+        assert_eq!(decide("`", None, None), None);
+        assert_eq!(decide("`", None, Some('`')), None);
+        assert_eq!(decide("`", None, Some('a')), None);
+        // 选中文本时仍可用反引号包成行内代码。
+        assert_eq!(
+            decide("`", Some("code"), None),
+            Some(PairAction::Wrap { close: '`' })
         );
     }
 }

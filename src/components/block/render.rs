@@ -1522,7 +1522,7 @@ impl Block {
                 .text_size(px(t.text_size))
                 .line_height(rems(t.text_line_height))
                 .text_color(theme.foreground)
-                .child(SharedString::from(raw.to_string()))
+                .child(SharedString::from(source.body.clone()))
                 .child(
                     div()
                         .text_size(px(t.code_size))
@@ -2959,6 +2959,152 @@ impl Focusable for Block {
     }
 }
 
+/// 代码语言选择器的图标徽标：主题色浅底 + 缩写文字。
+fn code_language_badge(badge: &'static str, tone: usize, theme: &rgpui::Theme) -> Div {
+    let palette = [
+        theme.primary,
+        theme.info,
+        theme.success,
+        theme.warning,
+        theme.danger,
+        theme.link,
+        theme.chart_1,
+        theme.chart_2,
+        theme.chart_3,
+        theme.chart_4,
+        theme.chart_5,
+    ];
+    let color = palette[tone % palette.len()];
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(22.0))
+        .h(px(22.0))
+        .rounded(px(5.0))
+        .bg(color.opacity(0.16))
+        .text_color(color)
+        .font(crate::theme::code_text_font())
+        .text_size(px(9.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(badge)
+}
+
+impl Block {
+    /// 构建代码语言下拉列表浮层（锚定在语言输入框下方，不参与块布局）。
+    fn render_code_language_dropdown(
+        &self,
+        anchor: Anchor,
+        position: Point<Pixels>,
+        width: f32,
+        theme: &rgpui::Theme,
+        i18n: &I18nSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self.code_language_text().to_string();
+        let current = match &self.record.kind {
+            BlockKind::CodeBlock { language } => language
+                .as_ref()
+                .map(|language| language.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let options = crate::components::matching_code_language_options(&query);
+        let highlighted_index = if options.is_empty() {
+            0
+        } else {
+            self.code_language_dropdown_index.min(options.len() - 1)
+        };
+        let block_id = self.record.id;
+        let mut list = div()
+            .id(ElementId::Name(
+                format!("code-language-dropdown-{block_id}").into(),
+            ))
+            .debug_selector(|| "code-language-dropdown".into())
+            .occlude()
+            .w(px(width))
+            .max_h(px(232.0))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .py(px(4.0))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md();
+        if options.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(i18n.t("code_language_no_match", &[])),
+            );
+        } else {
+            let rows = options.into_iter().enumerate().map(|(index, option)| {
+                let selected = option.alias.eq_ignore_ascii_case(&current)
+                    || option
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&current));
+                let highlighted = index == highlighted_index;
+                let alias = option.alias;
+                let mut row = div()
+                    .id(ElementId::Name(
+                        format!("code-language-option-{block_id}-{index}").into(),
+                    ))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .mx(px(4.0))
+                    .px(px(6.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(highlighted, |row| row.bg(theme.accent))
+                    .hover(|row| row.bg(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.on_code_language_pick(alias, window, cx);
+                        }),
+                    )
+                    .child(code_language_badge(option.badge, option.tone, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(option.name),
+                    );
+                if selected {
+                    row = row.child(div().text_color(theme.primary).child("✓"));
+                }
+                row
+            });
+            list = list.children(rows);
+        }
+        deferred(
+            anchored()
+                .anchor(anchor)
+                .position(position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(list),
+        )
+        .with_priority(2)
+        .into_any()
+    }
+}
+
 /// 渲染方法构建块的完整元素树：
 /// - 通用包裹：按键上下文、焦点跟踪、动作处理、鼠标事件。
 /// - 按类型样式：标题取尺寸/字重/边框，列表项取标记加内容的弹性行，其余渲染为纯文本。
@@ -3789,12 +3935,52 @@ impl Render for Block {
                 };
                 let language_placeholder =
                     SharedString::from(i18n.t("code_language_placeholder", &[]));
-                let language_suggestion =
-                    crate::components::suggest_code_language(self.code_language_text())
-                        .filter(|suggestion| {
-                            !suggestion.eq_ignore_ascii_case(self.code_language_text())
-                        })
-                        .map(SharedString::from);
+                let language_dropdown = if code_language_focused && self.code_language_dropdown_open
+                {
+                    self.code_language_last_bounds.map(|bounds| {
+                        let option_count = crate::components::matching_code_language_options(
+                            self.code_language_text(),
+                        )
+                        .len()
+                        .max(1);
+                        let estimated_height = (option_count as f32 * 28.0 + 10.0).min(232.0);
+                        let viewport_height = f32::from(window.viewport_size().height);
+                        let below_y = bounds.bottom() + px(4.0);
+                        let (anchor, position) =
+                            if f32::from(below_y) + estimated_height <= viewport_height - 8.0 {
+                                (Anchor::TopLeft, point(bounds.left(), below_y))
+                            } else {
+                                (
+                                    Anchor::BottomLeft,
+                                    point(bounds.left(), bounds.top() - px(4.0)),
+                                )
+                            };
+                        self.render_code_language_dropdown(
+                            anchor,
+                            position,
+                            f32::from(bounds.size.width),
+                            &theme,
+                            &i18n,
+                            cx,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let mermaid_rendered = if is_mermaid_language {
+                    let source = format!("```mermaid\n{}\n```", self.rendered_text());
+                    Some(self.render_mermaid_source(&source, &theme, &i18n, window))
+                } else {
+                    None
+                };
+                // 未聚焦的 Mermaid 块也必须包在可点击聚焦的外壳里：渲染失败时只显示错误卡片，
+                // 若裸返回错误元素，用户点击后无法重新聚焦进入编辑。
+                let mermaid_rendered = match (show_language_input, mermaid_rendered) {
+                    (false, Some(rendered)) => {
+                        return focused_base.child(rendered).into_any_element();
+                    }
+                    (_, rendered) => rendered,
+                };
                 let code_panel = focused_base
                     .bg(theme.muted)
                     .rounded_sm()
@@ -3816,17 +4002,10 @@ impl Render for Block {
                     let input_height = d.code_language_input_height
                         + d.code_language_input_padding_y * 2.0
                         + d.code_language_input_border_width * 2.0;
-                    let suggestion_height = if language_suggestion.is_some() {
-                        20.0
-                    } else {
-                        0.0
-                    };
                     div()
                         .w_full()
                         .relative()
-                        .pb(px(input_height
-                            + d.code_language_input_gap
-                            + suggestion_height))
+                        .pb(px(input_height + d.code_language_input_gap))
                         .child(code_panel)
                         .child(
                             div()
@@ -3880,43 +4059,22 @@ impl Render for Block {
                                 .child(CodeLanguageBarElement::new(
                                     cx.entity(),
                                     language_placeholder,
-                                ))
-                                .when_some(language_suggestion, |this, suggestion| {
-                                    this.child(
-                                        div().w_full().mt(px(2.0)).child(
-                                            Button::new(format!(
-                                                "code-language-suggestion-{}",
-                                                self.record.id
-                                            ))
-                                            .label(suggestion)
-                                            .ghost()
-                                            .compact()
-                                            .on_click(cx.listener(
-                                                Self::on_code_language_accept_suggestion,
-                                            )),
-                                        ),
-                                    )
-                                }),
+                                )),
                         )
+                        .when_some(language_dropdown, |this, dropdown| this.child(dropdown))
                         .into_any_element()
                 } else {
                     code_panel.into_any_element()
                 };
-                if is_mermaid_language {
-                    let source = format!("```mermaid\n{}\n```", self.rendered_text());
-                    let rendered = self.render_mermaid_source(&source, &theme, &i18n, window);
-                    if show_language_input {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(d.block_padding_y))
-                            .child(code_element)
-                            .child(rendered)
-                            .into_any_element()
-                    } else {
-                        rendered
-                    }
+                if let Some(rendered) = mermaid_rendered {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(d.block_padding_y))
+                        .child(code_element)
+                        .child(rendered)
+                        .into_any_element()
                 } else {
                     code_element
                 }
@@ -5171,5 +5329,118 @@ mod tests {
             "expected language input to sit near the code block right edge; right_gap={right_gap}, text_bounds={text_bounds:?}, language_bounds={language_bounds:?}"
         );
         assert!(language_bounds.size.width <= px(156.0));
+    }
+
+    #[rgpui::test]
+    async fn code_language_dropdown_opens_below_without_moving_input(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::i18n::init_with_language_id(cx, "en-US");
+            rgpui::theme::init(cx);
+        });
+        let (block, cx) = cx.add_window_view(|_window, cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::CodeBlock {
+                        language: Some("rust".into()),
+                    },
+                    InlineTextTree::plain("fn main() {}\n"),
+                ),
+            )
+        });
+
+        cx.update(|window, cx| {
+            block.update(cx, |block, cx| {
+                block.code_language_focus_handle.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        // 首帧绘制记录输入框位置并触发一次通知，下一帧才能按最新位置挂载浮层。
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        let input_before = block.read_with(cx, |block, _cx| {
+            assert!(
+                !block.code_language_dropdown_open,
+                "focusing the language input alone must not open the dropdown"
+            );
+            block
+                .code_language_last_bounds
+                .expect("language input should render")
+        });
+        assert!(
+            cx.debug_bounds("code-language-dropdown").is_none(),
+            "dropdown should stay closed until the user types"
+        );
+
+        // 输入过滤语言时展开下拉列表，输入框位置不能移动。
+        cx.update(|window, cx| {
+            block.update(cx, |block, cx| {
+                let len = block.code_language_text().len();
+                block.replace_code_language_text_in_range(0..len, "py", None, false, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        let dropdown = cx
+            .debug_bounds("code-language-dropdown")
+            .expect("language dropdown should open after typing into the language input");
+        assert_eq!(
+            dropdown.size.width, input_before.size.width,
+            "dropdown width should match language input width"
+        );
+        assert!(
+            dropdown.top() >= input_before.bottom() || dropdown.bottom() <= input_before.top(),
+            "dropdown should not overlap input; dropdown={dropdown:?}, input={input_before:?}"
+        );
+
+        let input_after = block.read_with(cx, |block, _cx| {
+            block
+                .code_language_last_bounds
+                .expect("language input should stay rendered")
+        });
+        assert_eq!(input_before, input_after);
+        let dropdown_after = cx
+            .debug_bounds("code-language-dropdown")
+            .expect("filtered dropdown should stay open");
+        assert!(
+            dropdown_after.top() >= input_after.bottom()
+                || dropdown_after.bottom() <= input_after.top()
+        );
+    }
+
+    #[rgpui::test]
+    async fn failed_mermaid_block_keeps_focusable_shell(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::i18n::init_with_language_id(cx, "en-US");
+            rgpui::theme::init(cx);
+        });
+        let (block, cx) = cx.add_window_view(|_window, cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::CodeBlock {
+                        language: Some("mermaid".into()),
+                    },
+                    InlineTextTree::plain("madalyn_reiciendis\n"),
+                ),
+            )
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        // 渲染失败时未聚焦块也必须由 `render_shell` 包裹（记录外壳边界），
+        // 这样点击错误提示区域才能重新聚焦并继续编辑。
+        assert!(
+            block.read_with(cx, |block, _cx| block.last_shell_bounds.is_some()),
+            "failed mermaid block should render inside a focusable shell"
+        );
     }
 }

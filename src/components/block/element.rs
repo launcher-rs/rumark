@@ -906,9 +906,14 @@ impl Element for CodeLanguageBarElement {
             window.paint_quad(cursor);
         }
 
-        self.input.update(cx, |input, _cx| {
+        self.input.update(cx, |input, cx| {
+            let bounds_changed = input.code_language_last_bounds != Some(bounds);
             input.code_language_last_layout = Some(line);
             input.code_language_last_bounds = Some(bounds);
+            // 首次绘制或位置变化时通知一次，让语言下拉浮层能按最新输入框位置锚定。
+            if bounds_changed {
+                cx.notify();
+            }
         });
     }
 }

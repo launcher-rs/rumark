@@ -422,6 +422,7 @@
   "image_extract_file": "Save as Local File",
   "image_edit_source": "Edit Source",
   "code_language_placeholder": "language",
+  "code_language_no_match": "No matching language",
   "code_mermaid_render_error": "Mermaid render error: {error}",
   "status_files": "Workspace",
   "status_outline": "Outline",

@@ -713,9 +713,12 @@ impl Block {
                 cx.emit(BlockEvent::RequestTableCellMoveVertical { delta: 1 });
                 return;
             }
-            // 在代码块中，从末行内容按 Down 先进入语言栏而非离开块，以便键盘可达；再按 Down 才退出。
+            // 在代码块中，从末行内容按 Down 先进入语言栏而非离开块，以便键盘可达。
+            // 仅聚焦语言栏、不展开下拉列表：否则方向键会被候选列表吞掉，光标卡在代码块里。
             if self.kind().is_code_block() && !self.code_language_focus_handle.is_focused(window) {
                 self.code_language_focus_handle.focus(window, cx);
+                self.code_language_dropdown_open = false;
+                self.reset_code_language_dropdown_index();
                 cx.notify();
                 return;
             }
@@ -998,9 +1001,25 @@ impl Block {
                 return;
             }
 
-            // 优先把 `text/html` 转为 Markdown 片段：从 Rumark 或网页/富文本复制
-            // 的内容粘贴回文档时保留粗体、斜体、链接等格式，而不退化为纯文本。
-            let text = if let Some(html) = item.html() {
+            // 代码块、源码块与表格单元格优先保留纯文本：`text/html` 转 Markdown 会给
+            // 字面 `_`、`*` 等加转义，粘贴进代码块会出现多余的 `\`。
+            let prefer_plain_text = self.uses_raw_text_editing() || self.is_table_cell();
+            let text = if prefer_plain_text {
+                if let Some(text) = item.text() {
+                    text
+                } else if let Some(html) = item.html() {
+                    let converted = crate::import::html_to_markdown(html);
+                    let trimmed = converted.trim_end_matches(['\r', '\n']).to_string();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    trimmed
+                } else {
+                    return;
+                }
+            } else if let Some(html) = item.html() {
+                // 渲染富文本块优先把 `text/html` 转为 Markdown 片段：从 Rumark 或
+                // 网页/富文本复制的内容粘贴回文档时保留粗体、斜体、链接等格式。
                 let converted = crate::import::html_to_markdown(html);
                 let trimmed = converted.trim_end_matches(['\r', '\n']).to_string();
                 if trimmed.is_empty() {
@@ -1077,7 +1096,7 @@ impl Block {
         }
     }
 
-    /// 处理代码语言框回车。
+    /// 处理代码语言框回车：有高亮候选项时选中它并回到正文。
     pub(crate) fn on_code_language_newline(
         &mut self,
         _: &Newline,
@@ -1088,6 +1107,10 @@ impl Block {
             return;
         }
         cx.stop_propagation();
+        if let Some(alias) = self.highlighted_code_language_option() {
+            self.on_code_language_pick(alias, window, cx);
+            return;
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -1104,6 +1127,7 @@ impl Block {
         }
         cx.stop_propagation();
         self.focus_handle.focus(window, cx);
+        self.code_language_dropdown_open = false;
         cx.notify();
     }
 
@@ -1339,7 +1363,7 @@ impl Block {
         }
     }
 
-    /// 把焦点从语言框移回正文。
+    /// 在语言下拉列表中上移高亮；无候选时把焦点移回正文。
     pub(crate) fn on_code_language_focus_content(
         &mut self,
         _: &FocusPrev,
@@ -1350,11 +1374,14 @@ impl Block {
             return;
         }
         cx.stop_propagation();
+        if self.move_code_language_dropdown_selection(-1, cx) {
+            return;
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
-    /// 把焦点从语言框移到下一块。
+    /// 在语言下拉列表中下移高亮；无候选时离开当前代码块。
     pub(crate) fn on_code_language_focus_next(
         &mut self,
         _: &FocusNext,
@@ -1365,7 +1392,9 @@ impl Block {
             return;
         }
         cx.stop_propagation();
-        // 从语言栏按 Down 离开代码块：编辑器聚焦下一块，末尾代码块先补尾段落；回车不退出（见 on_code_language_newline）。
+        if self.move_code_language_dropdown_selection(1, cx) {
+            return;
+        }
         cx.emit(BlockEvent::RequestFocusNext { preferred_x: None });
     }
 
@@ -1382,16 +1411,6 @@ impl Block {
         }
     }
 
-    /// 接受当前匹配的代码语言补全。
-    pub(crate) fn on_code_language_accept_suggestion(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.accept_code_language_suggestion(cx);
-    }
-
     /// 用补全结果替换当前语言字段。
     fn accept_code_language_suggestion(&mut self, cx: &mut Context<Self>) {
         let current = self.code_language_text().to_string();
@@ -1402,6 +1421,25 @@ impl Block {
             return;
         }
         self.replace_code_language_text_in_range(0..current.len(), suggestion, None, false, cx);
+    }
+
+    /// 从语言下拉列表选择一项：写入围栏语言并把焦点收回正文。
+    pub(crate) fn on_code_language_pick(
+        &mut self,
+        alias: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.kind().is_code_block() {
+            return;
+        }
+        let current = self.code_language_text().to_string();
+        if !current.eq_ignore_ascii_case(alias) {
+            self.replace_code_language_text_in_range(0..current.len(), alias, None, false, cx);
+        }
+        self.code_language_dropdown_open = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
     /// 吞掉语言框内的取消缩进键。
@@ -1426,6 +1464,8 @@ impl Block {
         cx.stop_propagation();
         self.code_language_is_selecting = true;
         self.code_language_focus_handle.focus(window, cx);
+        self.code_language_dropdown_open = true;
+        self.reset_code_language_dropdown_index();
         let offset = self.code_language_index_for_mouse_position(event.position);
         if event.modifiers.shift {
             self.select_code_language_to(offset, cx);

@@ -249,6 +249,9 @@ impl Block {
         self.code_language_marked_range = next_marked.map(|range| {
             crate::text_offsets::normalize_utf8_range(self.code_language_text(), range)
         });
+        self.code_language_dropdown_index = 0;
+        // 用户修改了语言文本（输入、删除、粘贴、接受补全等）：展开下拉列表。
+        self.code_language_dropdown_open = true;
         self.cursor_blink_epoch = Instant::now();
         self.sync_code_highlight();
 
@@ -260,6 +263,66 @@ impl Block {
             cx.emit(BlockEvent::Changed);
         }
         cx.notify();
+    }
+
+    /// 按当前语言文本重置下拉列表高亮到匹配项（无匹配时回到第一项）。
+    pub(crate) fn reset_code_language_dropdown_index(&mut self) {
+        let options = crate::components::matching_code_language_options(self.code_language_text());
+        let current = self.code_language_text().trim().to_ascii_lowercase();
+        self.code_language_dropdown_index = options
+            .iter()
+            .position(|option| {
+                option.alias.eq_ignore_ascii_case(&current)
+                    || option
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&current))
+            })
+            .unwrap_or(0);
+    }
+
+    /// 在当前过滤后的语言候选中移动键盘高亮；下拉未展开或无候选时返回 `false`。
+    ///
+    /// 到达首/尾边界时把高亮钳在边界项上并保持 `true`：方向键不离开语言框，
+    /// 否则焦点会移到相邻块、`code_language_focused` 变 false 导致下拉列表
+    /// 突然消失（用户正在列表里选语言时会觉得“失焦”）。离开语言框走 Esc
+    /// 或 Enter 选中；下拉未展开时（仅聚焦语言框），方向键直接用于离开语言框。
+    pub(crate) fn move_code_language_dropdown_selection(
+        &mut self,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.code_language_dropdown_open {
+            return false;
+        }
+        let count =
+            crate::components::matching_code_language_options(self.code_language_text()).len();
+        if count == 0 {
+            return false;
+        }
+        let current = self.code_language_dropdown_index.min(count - 1);
+        let next = if delta < 0 {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(count - 1)
+        };
+        self.code_language_dropdown_index = next;
+        self.cursor_blink_epoch = Instant::now();
+        cx.notify();
+        true
+    }
+
+    /// 当前键盘高亮的语言候选项别名；下拉未展开时返回 `None`。
+    pub(crate) fn highlighted_code_language_option(&self) -> Option<&'static str> {
+        if !self.code_language_dropdown_open {
+            return None;
+        }
+        let options = crate::components::matching_code_language_options(self.code_language_text());
+        if options.is_empty() {
+            return None;
+        }
+        let index = self.code_language_dropdown_index.min(options.len() - 1);
+        Some(options[index].alias)
     }
 
     /// 按鼠标位置计算代码语言偏移。

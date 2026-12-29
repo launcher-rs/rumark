@@ -131,6 +131,11 @@ pub struct Block {
     pub(crate) code_language_last_layout: Option<ShapedLine>,
     pub(crate) code_language_last_bounds: Option<Bounds<Pixels>>,
     pub(crate) code_language_is_selecting: bool,
+    /// 语言下拉列表当前键盘高亮项（按过滤后候选项下标）。
+    pub(crate) code_language_dropdown_index: usize,
+    /// 语言下拉列表是否展开。默认关闭：键盘导航进入语言框时不弹下拉，避免
+    /// 方向键被列表吞掉；点击语言框或输入/删除文字时才展开。
+    pub(crate) code_language_dropdown_open: bool,
     pub selected_range: Range<usize>,
     pub selection_reversed: bool,
     pub(crate) editor_selection_range: Option<Range<usize>>,
@@ -292,6 +297,8 @@ impl Block {
             code_language_last_layout: None,
             code_language_last_bounds: None,
             code_language_is_selecting: false,
+            code_language_dropdown_index: 0,
+            code_language_dropdown_open: false,
             selected_range: 0..0,
             selection_reversed: false,
             editor_selection_range: None,

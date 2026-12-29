@@ -9,7 +9,7 @@ use rgpui::{
 
 use super::{Editor, MountedRow, ViewMode};
 use crate::components::{
-    BlockKind, CloseWindow, FocusNext, HtmlImageAlign, ImageReferenceDefinitions,
+    BlockKind, CloseWindow, FocusNext, FocusPrev, HtmlImageAlign, ImageReferenceDefinitions,
     ImageResolvedSource, InlineTextTree, Newline, QuitApplication, Redo, SaveDocument,
     TableAlignColumnCenter, TableCellInlineImageSegment, TableColumnAlignment, TableDeleteColumn,
     TableDeleteRow, TableInsertColumnRight, TableInsertRowBelow, TableMoveColumnRight,
@@ -4837,13 +4837,15 @@ async fn down_from_code_content_focuses_language_input(cx: &mut TestAppContext) 
             block.read(cx).code_language_focus_handle.is_focused(window),
             "Down from the last code line should focus the language field"
         );
+        assert!(
+            !block.read(cx).code_language_dropdown_open,
+            "keyboard focus alone must not open the language dropdown"
+        );
     });
 }
 
 #[rgpui::test]
-async fn down_from_code_language_at_document_end_creates_trailing_paragraph(
-    cx: &mut TestAppContext,
-) {
+async fn arrow_down_through_code_language_without_dropdown_leaves_block(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
     let (editor, cx) = cx.add_window_view(|_window, cx| {
         Editor::from_markdown(cx, "```rust\nab\n```".to_string(), None)
@@ -4854,6 +4856,7 @@ async fn down_from_code_language_at_document_end_creates_trailing_paragraph(
         editor.focus_block(block.entity_id());
         block.update(cx, |block, block_cx| {
             block.code_language_focus_handle.focus(window, block_cx);
+            block.code_language_dropdown_open = false;
             block.on_code_language_focus_next(&FocusNext, window, block_cx);
         });
     });
@@ -4861,10 +4864,91 @@ async fn down_from_code_language_at_document_end_creates_trailing_paragraph(
 
     editor.update(cx, |editor, cx| {
         let roots = editor.document.root_blocks();
-        assert_eq!(roots.len(), 2, "a trailing paragraph should be created");
+        assert_eq!(
+            roots.len(),
+            2,
+            "Down in the language field without an open dropdown must leave the code block"
+        );
         assert_eq!(roots[1].read(cx).kind(), BlockKind::Paragraph);
         assert_eq!(roots[1].read(cx).rendered_text(), "");
     });
+}
+
+#[rgpui::test]
+async fn down_past_last_code_language_option_keeps_focus_and_dropdown(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx
+        .add_window_view(|_window, cx| Editor::from_markdown(cx, "```\nab\n```".to_string(), None));
+
+    editor.update_in(cx, |editor, window, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.code_language_focus_handle.focus(window, block_cx);
+            block.code_language_dropdown_open = true;
+            block.reset_code_language_dropdown_index();
+            let count =
+                crate::components::matching_code_language_options(block.code_language_text()).len();
+            assert!(count > 1, "empty filter should expose all languages");
+
+            // 连按 Down 选到最后一项后继续按 Down：高亮钳在末项，焦点仍在语言框，
+            // 不触发 RequestFocusNext（否则下拉列表会随失焦消失）。
+            for _ in 0..count + 2 {
+                block.on_code_language_focus_next(&FocusNext, window, block_cx);
+            }
+            assert!(
+                block.code_language_focus_handle.is_focused(window),
+                "Down past the last option must keep focus on the language input"
+            );
+            assert_eq!(block.code_language_dropdown_index, count - 1);
+
+            // 首项再按 Up 同样钳住。
+            block.reset_code_language_dropdown_index();
+            block.on_code_language_focus_content(&FocusPrev, window, block_cx);
+            assert!(block.code_language_focus_handle.is_focused(window));
+            assert_eq!(block.code_language_dropdown_index, 0);
+        });
+    });
+    redraw(cx);
+
+    editor.update(cx, |editor, _cx| {
+        assert_eq!(editor.document.root_count(), 1);
+    });
+}
+
+#[rgpui::test]
+async fn arrow_keys_navigate_code_language_dropdown_without_losing_focus(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx
+        .add_window_view(|_window, cx| Editor::from_markdown(cx, "```\nab\n```".to_string(), None));
+
+    editor.update_in(cx, |editor, window, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.code_language_focus_handle.focus(window, block_cx);
+            block.code_language_dropdown_open = true;
+            block.reset_code_language_dropdown_index();
+
+            block.on_code_language_focus_next(&FocusNext, window, block_cx);
+            assert!(
+                block.code_language_focus_handle.is_focused(window),
+                "Down should keep focus on the language input"
+            );
+            assert_eq!(block.code_language_dropdown_index, 1);
+
+            block.on_code_language_focus_content(&FocusPrev, window, block_cx);
+            assert!(block.code_language_focus_handle.is_focused(window));
+            assert_eq!(block.code_language_dropdown_index, 0);
+
+            // Enter 选中高亮项（第二项 Python）并把焦点收回正文。
+            block.on_code_language_focus_next(&FocusNext, window, block_cx);
+            block.on_code_language_newline(&Newline, window, block_cx);
+            assert!(block.focus_handle.is_focused(window));
+            assert_eq!(block.code_language_text(), "python");
+        });
+    });
+    redraw(cx);
 }
 
 #[rgpui::test]

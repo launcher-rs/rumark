@@ -1637,6 +1637,7 @@ impl Editor {
                 "> ".repeat(block.quote_depth)
             );
             return match block.kind() {
+                BlockKind::CodeBlock { .. } => block.rendered_text().to_string(),
                 BlockKind::Table => block
                     .record
                     .table
@@ -1656,6 +1657,12 @@ impl Editor {
             };
         }
 
+        // 纯文本块（代码块、源码模式/回退块）按展示文本原样切片，避免序列化转义。
+        if block.uses_raw_text_editing() {
+            let text = block.rendered_text();
+            let range = crate::text_offsets::normalize_utf8_range(text, range);
+            return text.get(range).unwrap_or_default().to_string();
+        }
         let markdown = block.record.title.serialize_markdown();
         let markdown_range = block.current_range_to_markdown_range(range);
         markdown
@@ -1750,6 +1757,17 @@ impl Editor {
         for visible in self.document.visible_blocks() {
             let block = visible.entity.read(cx);
             if block.selected_range.is_empty() {
+                continue;
+            }
+            // 代码块与源码纯文本块的内容就是原文，直接按展示文本切片，
+            // 不能走 `serialize_markdown()`（会给字面 `_` 等加 Markdown 转义）。
+            if block.uses_raw_text_editing() {
+                let text = block.rendered_text();
+                let range =
+                    crate::text_offsets::normalize_utf8_range(text, block.selected_range.clone());
+                if let Some(chunk) = text.get(range) {
+                    return Some(chunk.to_string());
+                }
                 continue;
             }
             let markdown_range =
@@ -1993,6 +2011,36 @@ mod tests {
                 "复制文本不应带冗余转义：{copied:?}"
             );
             assert_eq!(copied, source);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn single_code_block_copy_keeps_literal_underscores() {
+        // 回归：代码块内选中带下划线的文本复制时曾走 `serialize_markdown()`，
+        // 把 `_` 转义成 `\_`；代码块内容应原样复制。
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let source = "```rust\nlet foo_bar_baz = 1;\n```";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, source.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 1);
+            let entity = visible[0].entity.clone();
+            entity.update(cx, |block, cx| {
+                let text = block.rendered_text().to_string();
+                let start = text.find("foo_bar_baz").expect("代码块应包含目标文本");
+                let end = start + "foo_bar_baz".len();
+                block.selected_range = start..end;
+                cx.notify();
+            });
+
+            let copied = editor
+                .selected_markdown_text(cx)
+                .expect("应生成单块复制文本");
+            assert_eq!(copied, "foo_bar_baz");
+            assert!(!copied.contains("\\_"), "复制文本不应带转义：{copied:?}");
         });
         cx.quit();
     }

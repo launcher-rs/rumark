@@ -1,0 +1,317 @@
+# 手动验证（仅 workflow_dispatch）：发布前对最新代码做全量编译与单测验证。
+#
+# 单独成文件，避免和 ci.yml（push / PR 检查 + Pages 部署）以及 release.yml
+# （tag 正式发版 / 手动滚动 latest）的手动入口混在一起，点错就发版。
+#
+# job 划分：
+#   lint    —— Linux 上跑 fmt 检查 + 桌面/TUI 两套 clippy（-D warnings）；
+#   desktop —— Windows / Linux / macOS 三平台编译 → --version/--help 冒烟 → 单测 → 打包；
+#   tui     —— Linux 构建 TUI（cargo tui，独立 target/tui）→ 打包；
+#   wasm    —— Web/WASM 编译检查（dev 档，只验证能编过；正式 size 档 fat LTO 约 20 分钟）；
+#   android —— Android arm64-v8a 的 Rust 侧交叉编译检查（不打包 APK）；
+#   publish —— desktop + tui 全部通过后，把产物上传为 Actions artifact，并按需更新
+#              滚动 `latest` Release（与 rupix 的「最新构建」一致；只 --clobber 同名附件，
+#              不删除 release，也不碰 Android APK / Web 等其他附件）。
+#
+# 只做验证与最新构建，不创建正式 Release、不部署 Pages。
+name: verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '桌面/TUI 编译档（release 更快；size 与正式安装包一致但 fat LTO 更慢）'
+        required: false
+        default: 'release'
+        type: choice
+        options: [release, size]
+      publish_latest:
+        description: '验证通过后把构建产物更新到滚动 latest Release'
+        required: false
+        default: true
+        type: boolean
+
+# 同一分支的新提交会取消进行中的旧跑，省 runner 时长。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 静态检查：格式 + 桌面/TUI 两套 lint。放在 Linux 单跑，最快拿到结论。
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 系统依赖与桌面构建一致；Linux 故意钉 22.04（glibc 基线只升不降）。
+      - name: 安装系统依赖（Linux）
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libudev-dev
+
+      - name: 格式检查（cargo fmt --check）
+        shell: bash
+        run: cargo fmt --check
+
+      - name: 桌面静态检查（cargo clippy --all-targets -- -D warnings）
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: TUI 静态检查（cargo clippy --all-targets -- -D warnings）
+        shell: bash
+        run: cargo clippy --all-targets --no-default-features --features tui,export-pdf,export-docx,export-epub --target-dir target/tui -- -D warnings
+
+  # 三平台桌面构建 + 冒烟 + 单测：与 release.yml 的桌面矩阵保持一致。
+  desktop:
+    name: build (${{ matrix.name }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x86_64
+          - os: ubuntu-22.04
+            name: linux-x86_64
+          - os: macos-latest
+            name: macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # rgpui Linux 后端要 Wayland/X11 开发库；字体用于导出 PDF/Mermaid 的回归测试
+      # （WSL 候选表里没有 /mnt/c，Linux 需要系统自带 Noto CJK）。
+      - name: 安装系统依赖（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libudev-dev fonts-noto-cjk
+
+      - name: 编译（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build -p rumark --profile ${{ inputs.profile }}
+
+      - name: 编译（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo build -p rumark --profile "${{ inputs.profile }}"
+
+      # 冒烟：--version/--help 必须立刻正常退出。
+      # Windows 注意：release/size 档带 windows_subsystem="windows"，是 GUI 子系统程序，
+      # pwsh 里 `& exe` 不等待退出也不写 $LASTEXITCODE，必须 Start-Process -Wait -PassThru
+      # 拿真实退出码。
+      - name: 冒烟（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          $exe = (Resolve-Path -LiteralPath ".\target\$prof\rumark.exe").Path
+          foreach ($flag in '--version', '--help') {
+            $proc = Start-Process -FilePath $exe -ArgumentList $flag -NoNewWindow -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "冒烟失败：$flag（退出码 $($proc.ExitCode)）" }
+          }
+
+      - name: 冒烟（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          "./target/$prof/rumark" --version
+          "./target/$prof/rumark" --help >/dev/null
+
+      # 单测走默认 test 档，与本地 `cargo test -p rumark --bin rumark` 完全一致。
+      - name: 单元测试（cargo test -p rumark --bin rumark）
+        shell: bash
+        run: cargo test -p rumark --bin rumark
+
+      # 打包与 release.yml 保持同名同结构，便于直接覆盖 latest 里的同名附件。
+      - name: 打包（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prof = '${{ inputs.profile }}'
+          $stage = 'stage'
+          New-Item -ItemType Directory -Force -Path 'dist', $stage | Out-Null
+          Copy-Item -Path "target/$prof/rumark.exe", 'README.md', 'CHANGELOG.md', 'LICENSE-APACHE', 'NOTICE' -Destination $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/rumark-${{ matrix.name }}.zip"
+
+      - name: 打包（Linux/macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          prof='${{ inputs.profile }}'
+          mkdir -p dist stage
+          cp "target/$prof/rumark" stage/
+          cp README.md CHANGELOG.md LICENSE-APACHE NOTICE stage/
+          tar -czf "dist/rumark-${{ matrix.name }}.tar.gz" -C stage .
+
+      - name: 上传构建产物（Actions artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumark-${{ matrix.name }}
+          path: dist/*
+          retention-days: 7
+
+  # TUI：用项目别名构建纯文本终端版，验证 no-default-features + tui feature 的依赖裁剪。
+  tui:
+    name: tui build
+    needs: lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-tui
+
+      - name: 构建纯文本 TUI（cargo tui）
+        shell: bash
+        run: cargo tui --profile '${{ inputs.profile }}'
+
+      - name: 冒烟（--version）
+        shell: bash
+        run: |
+          "./target/tui/${{ inputs.profile }}/rumark" --version
+
+      - name: 打包 TUI
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/tui/${{ inputs.profile }}/rumark" stage/
+          cp README.md CHANGELOG.md LICENSE-APACHE NOTICE stage/
+          tar -czf "rumark-tui-linux-x86_64-latest.tar.gz" -C stage .
+
+      - name: 上传构建产物（Actions artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumark-tui-linux-x86_64
+          path: rumark-tui-linux-x86_64-latest.tar.gz
+          retention-days: 7
+
+  # Web/WASM：验证浏览器端也能编译通过。故意用 dev 档（快），
+  # 正式 size 档（fat LTO + wasm-opt -Oz）约 20 分钟，发版时由 release.yml 覆盖。
+  wasm:
+    name: wasm build
+    needs: lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 wasm target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-wasm
+
+      - name: 安装 trunk
+        uses: jetli/trunk-action@v0.5.0
+        with:
+          version: latest
+
+      - name: 构建 Web/WASM（dev 档）
+        shell: bash
+        run: trunk build --no-default-features --public-url "./"
+
+  # Android：只检查 Rust 侧能否交叉编译到 arm64（不跑 Gradle / 真机）。
+  # 完整 APK 由本地 `rgpui android build` 或 release.yml 生成。
+  android:
+    name: android check (arm64-v8a)
+    needs: lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（含 Android target）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-android
+
+      # setup-android 下载的新版 sdkmanager 要求 JDK 17+，runner 默认是 11。
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 默认 packages 含已废弃的 'tools' 包，新版 sdkmanager 找不到会退出码 1。
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: 安装 NDK 与 cargo-ndk
+        shell: bash
+        run: |
+          sdkmanager "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: 检查 Android 库（cargo ndk check --lib）
+        shell: bash
+        run: cargo ndk -t arm64-v8a check --lib
+
+  # 发布滚动最新构建：desktop 三平台与 tui 全部通过才执行；只上传桌面与 TUI 产物，
+  # 不删除 latest release（避免误删 release.yml 手动构建的 Android APK / Web 附件）。
+  publish:
+    name: publish latest build
+    needs: [desktop, tui]
+    if: inputs.publish_latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: 更新滚动 latest Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --title "最新构建（手动触发，滚动更新）" --notes "由 verify 工作流手动触发构建的最新代码（编译档：${{ inputs.profile }}）。
+          滚动更新：只覆盖同名附件，不删除 release；Android APK 与 Web/WASM 请用 release 工作流手动触发。"
+          fi
+          gh release upload latest artifacts/* --clobber

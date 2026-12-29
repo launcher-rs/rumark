@@ -214,6 +214,194 @@ pub(crate) fn suggest_code_language(prefix: &str) -> Option<&'static str> {
         .find(|alias| alias.starts_with(&prefix))
 }
 
+/// 代码块语言选择器的候选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodeLanguageOption {
+    /// 展示名称（如 `Rust`）。
+    pub(crate) name: &'static str,
+    /// 选中后写入围栏信息串的主别名。
+    pub(crate) alias: &'static str,
+    /// 图标徽标（1–2 个字符）。
+    pub(crate) badge: &'static str,
+    /// 图标配色槽位（映射到主题强调色）。
+    pub(crate) tone: usize,
+    /// 可用于匹配与高亮的全部别名。
+    pub(crate) aliases: &'static [&'static str],
+}
+
+/// 语言选择器候选项表（按常用程度排序）。
+const CODE_LANGUAGE_OPTIONS: &[CodeLanguageOption] = &[
+    CodeLanguageOption {
+        name: "Rust",
+        alias: "rust",
+        badge: "Rs",
+        tone: 0,
+        aliases: &["rust", "rs"],
+    },
+    CodeLanguageOption {
+        name: "Python",
+        alias: "python",
+        badge: "Py",
+        tone: 1,
+        aliases: &["python", "py"],
+    },
+    CodeLanguageOption {
+        name: "JavaScript",
+        alias: "javascript",
+        badge: "JS",
+        tone: 2,
+        aliases: &["javascript", "js"],
+    },
+    CodeLanguageOption {
+        name: "TypeScript",
+        alias: "typescript",
+        badge: "TS",
+        tone: 3,
+        aliases: &["typescript", "ts"],
+    },
+    CodeLanguageOption {
+        name: "Go",
+        alias: "go",
+        badge: "Go",
+        tone: 4,
+        aliases: &["go", "golang"],
+    },
+    CodeLanguageOption {
+        name: "Java",
+        alias: "java",
+        badge: "Ja",
+        tone: 5,
+        aliases: &["java"],
+    },
+    CodeLanguageOption {
+        name: "C",
+        alias: "c",
+        badge: "C",
+        tone: 6,
+        aliases: &["c", "h"],
+    },
+    CodeLanguageOption {
+        name: "C++",
+        alias: "cpp",
+        badge: "C+",
+        tone: 7,
+        aliases: &["cpp", "cxx", "cc", "hpp", "hxx"],
+    },
+    CodeLanguageOption {
+        name: "C#",
+        alias: "csharp",
+        badge: "C#",
+        tone: 8,
+        aliases: &["csharp", "cs", "c#"],
+    },
+    CodeLanguageOption {
+        name: "HTML",
+        alias: "html",
+        badge: "H",
+        tone: 9,
+        aliases: &["html"],
+    },
+    CodeLanguageOption {
+        name: "CSS",
+        alias: "css",
+        badge: "Cs",
+        tone: 10,
+        aliases: &["css"],
+    },
+    CodeLanguageOption {
+        name: "JSON",
+        alias: "json",
+        badge: "{}",
+        tone: 11,
+        aliases: &["json"],
+    },
+    CodeLanguageOption {
+        name: "YAML",
+        alias: "yaml",
+        badge: "Y",
+        tone: 12,
+        aliases: &["yaml", "yml"],
+    },
+    CodeLanguageOption {
+        name: "TOML",
+        alias: "toml",
+        badge: "T",
+        tone: 13,
+        aliases: &["toml"],
+    },
+    CodeLanguageOption {
+        name: "Bash",
+        alias: "bash",
+        badge: "Sh",
+        tone: 14,
+        aliases: &["bash", "sh", "shell", "zsh"],
+    },
+    CodeLanguageOption {
+        name: "Markdown",
+        alias: "markdown",
+        badge: "Md",
+        tone: 15,
+        aliases: &["markdown", "md"],
+    },
+    CodeLanguageOption {
+        name: "JSX",
+        alias: "jsx",
+        badge: "Jx",
+        tone: 16,
+        aliases: &["jsx"],
+    },
+    CodeLanguageOption {
+        name: "TSX",
+        alias: "tsx",
+        badge: "Tx",
+        tone: 17,
+        aliases: &["tsx"],
+    },
+    CodeLanguageOption {
+        name: "PHP",
+        alias: "php",
+        badge: "Ph",
+        tone: 18,
+        aliases: &["php"],
+    },
+    CodeLanguageOption {
+        name: "Ruby",
+        alias: "ruby",
+        badge: "Rb",
+        tone: 19,
+        aliases: &["ruby", "rb"],
+    },
+    CodeLanguageOption {
+        name: "Mermaid",
+        alias: "mermaid",
+        badge: "Mm",
+        tone: 20,
+        aliases: &["mermaid", "mmd"],
+    },
+    CodeLanguageOption {
+        name: "Plain Text",
+        alias: "text",
+        badge: "P",
+        tone: 21,
+        aliases: &["text", "txt", "plain"],
+    },
+];
+
+/// 按当前输入过滤代码块语言候选项（空输入返回全部）。
+pub(crate) fn matching_code_language_options(query: &str) -> Vec<&'static CodeLanguageOption> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return CODE_LANGUAGE_OPTIONS.iter().collect();
+    }
+    CODE_LANGUAGE_OPTIONS
+        .iter()
+        .filter(|option| {
+            option.name.to_ascii_lowercase().contains(&query)
+                || option.aliases.iter().any(|alias| alias.contains(&query))
+        })
+        .collect()
+}
+
 /// tree-sitter 标签名表，顺序与官方 highlightr 的 tags.json 一致。
 #[cfg(feature = "code-highlight-core")]
 const HIGHLIGHT_TAG_NAMES: &[&str] = &[
@@ -925,5 +1113,36 @@ mod tests {
         )
         .expect("toml should produce a result");
         assert!(!toml.spans.is_empty());
+    }
+
+    #[test]
+    fn code_language_options_cover_highlight_aliases_and_filter_by_query() {
+        use super::{CODE_LANGUAGE_OPTIONS, HIGHLIGHT_LANGUAGES, matching_code_language_options};
+
+        // 每个高亮语言都应有对应的选择器候选项，避免选择器里选不到可高亮的语言。
+        for spec in HIGHLIGHT_LANGUAGES {
+            let alias = spec.aliases[0];
+            assert!(
+                CODE_LANGUAGE_OPTIONS
+                    .iter()
+                    .any(|option| option.alias == alias),
+                "缺少语言候选项：{alias}"
+            );
+        }
+
+        let all = matching_code_language_options("");
+        assert_eq!(all.len(), CODE_LANGUAGE_OPTIONS.len());
+
+        let python = matching_code_language_options("py");
+        assert_eq!(python.len(), 1);
+        assert_eq!(python[0].alias, "python");
+        assert_eq!(python[0].badge, "Py");
+
+        // 支持按展示名或别名包含匹配，大小写不敏感。
+        let typescript = matching_code_language_options("TypeScript");
+        assert!(typescript.iter().any(|option| option.alias == "typescript"));
+        let cpp = matching_code_language_options("c++");
+        assert!(cpp.iter().any(|option| option.alias == "cpp"));
+        assert!(matching_code_language_options("no-such-lang").is_empty());
     }
 }

@@ -398,6 +398,7 @@
   "image_edit_source": "编辑源码",
   "image_loading_alt": "正在加载 {alt}",
   "code_language_placeholder": "语言",
+  "code_language_no_match": "没有匹配的语言",
   "code_mermaid_render_error": "Mermaid 渲染失败：{error}",
   "status_files": "工作区",
   "status_outline": "大纲",
