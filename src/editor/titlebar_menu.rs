@@ -87,7 +87,13 @@ impl Editor {
                     anchored()
                         .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(px(8.0))
-                        .child(div().size_full().occlude().top_1().child(popup)),
+                        .child(
+                            div()
+                                .size_full()
+                                .occlude()
+                                .top(px(if cfg!(feature = "tui") { 0.0 } else { 1.0 }))
+                                .child(popup),
+                        ),
                 ))
                 .into_any_element(),
             None => trigger.into_any_element(),
