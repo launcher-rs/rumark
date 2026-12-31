@@ -825,34 +825,124 @@ impl Editor {
             self.prompt_toutiao_mobile_unsupported(window, cx);
             return;
         }
-        let _ = window;
         let markdown = self.serialized_document_text(cx);
+        let base_dir = self.image_paste_root_dir().ok();
+        // 不静默压缩图片，也不无条件弹窗：只有预估复制后总大小达到告警值
+        // （RICH_COPY_WARN_BYTES）且有图片时才询问是否压缩；未达到直接原样复制。
+        use crate::export::rich_text::{RICH_COPY_WARN_BYTES, estimate_rich_copy, format_size};
+        let estimate = estimate_rich_copy(&markdown, base_dir.as_deref());
+        if estimate.total_bytes > RICH_COPY_WARN_BYTES && estimate.image_count > 0 {
+            let i18n = cx.global::<I18nManager>().snapshot();
+            let title = i18n.t("copy_rich_compress_prompt_title", &[]);
+            let size = format_size(estimate.total_bytes);
+            let detail = i18n.t("copy_rich_compress_prompt_detail", &[("size", &size)]);
+            let compress = i18n.t("copy_rich_compress_action", &[]);
+            let original = i18n.t("copy_rich_original_action", &[]);
+            let cancel = i18n.t("dialog_cancel", &[]);
+            let buttons = [compress.as_str(), original.as_str(), cancel.as_str()];
+            let prompt = window.prompt(PromptLevel::Info, &title, Some(&detail), &buttons, cx);
+            cx.notify();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let Ok(choice) = prompt.await else {
+                    return;
+                };
+                if choice > 1 {
+                    return;
+                }
+                let _ = this.update(cx, |editor, cx| {
+                    editor.start_rich_copy(platform, markdown, base_dir, choice == 0, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        self.start_rich_copy(platform, markdown, base_dir, false, cx);
+    }
+
+    /// 在后台线程渲染富文本并写入剪贴板。
+    ///
+    /// `compress_images` 由复制前的用户确认决定；提示与告警只做反馈，不再隐式改图。
+    fn start_rich_copy(
+        &mut self,
+        platform: crate::export::rich_text::RichPlatform,
+        markdown: String,
+        base_dir: Option<PathBuf>,
+        compress_images: bool,
+        cx: &mut Context<Self>,
+    ) {
         // 纯文本降级副本：原 markdown 要移进后台任务，剪贴板回填时还要用一次。
         let plain_text = markdown.clone();
-        let base_dir = self.image_paste_root_dir().ok();
         let executor = cx.background_executor().clone();
         let editor = cx.entity().downgrade();
         self.begin_busy(BusyOperation::Exporting, cx);
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let html = executor
+            let output = executor
                 .spawn(async move {
-                    crate::export::rich_text::render_rich_html(
+                    crate::export::rich_text::render_rich_html_report(
                         &markdown,
                         platform,
                         base_dir.as_deref(),
+                        compress_images,
                     )
                 })
                 .await;
             let _ = editor.update(cx, move |this, cx| {
                 this.end_busy(BusyOperation::Exporting, cx);
+                let stats = output.stats;
+                let warning = stats.total_bytes > crate::export::rich_text::RICH_COPY_WARN_BYTES
+                    || stats.oversized_images > 0;
+                let notice = Editor::copy_rich_notice_text(
+                    &cx.global::<I18nManager>().snapshot(),
+                    &stats,
+                    warning,
+                );
                 #[cfg(target_os = "android")]
-                if write_android_html_clipboard(&html, &plain_text) {
+                if write_android_html_clipboard(&output.html, &plain_text) {
+                    this.show_transient_notice(notice, warning, cx);
                     return;
                 }
-                cx.write_to_clipboard(ClipboardItem::new_html(html, Some(plain_text)));
+                cx.write_to_clipboard(ClipboardItem::new_html(output.html, Some(plain_text)));
+                this.show_transient_notice(notice, warning, cx);
             });
         })
         .detach();
+    }
+
+    /// 拼接复制排版的体积反馈文案：总量、图片占比、压缩效果与过大告警。
+    pub(crate) fn copy_rich_notice_text(
+        i18n: &I18nSnapshot,
+        stats: &crate::export::rich_text::RichHtmlStats,
+        warning: bool,
+    ) -> String {
+        use crate::export::rich_text::format_size;
+
+        let total = format_size(stats.total_bytes);
+        let mut parts = vec![i18n.t("copy_rich_done", &[("size", &total)])];
+        if stats.image_count > 0 {
+            let image_size = format_size(stats.image_bytes);
+            let count = stats.image_count.to_string();
+            parts.push(i18n.t(
+                "copy_rich_images",
+                &[("count", &count), ("size", &image_size)],
+            ));
+        }
+        if stats.optimized_images > 0 {
+            let count = stats.optimized_images.to_string();
+            let before = format_size(stats.original_image_bytes);
+            let after = format_size(stats.image_bytes);
+            parts.push(i18n.t(
+                "copy_rich_optimized",
+                &[("count", &count), ("before", &before), ("after", &after)],
+            ));
+        }
+        if stats.oversized_images > 0 {
+            let count = stats.oversized_images.to_string();
+            parts.push(i18n.t("copy_rich_oversized_images", &[("count", &count)]));
+        }
+        if warning {
+            parts.push(i18n.t("copy_rich_too_large", &[]));
+        }
+        parts.join("；")
     }
 
     /// 今日头条手机端粘贴只接受纯文本：提示改用网页版或复制纯文本 Markdown。

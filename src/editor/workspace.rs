@@ -1833,11 +1833,13 @@ impl Editor {
     ) -> AnyElement {
         let markdown = self.serialized_document_text(cx);
         let base_dir = self.image_base_dir();
+        let d = &ThemeDimensions::DEFAULT;
         let entries = super::attachments::collect_attachments(&markdown, base_dir.as_deref());
         if entries.is_empty() {
             let message = i18n.t("attachments_empty", &[]);
             return self.render_workspace_empty_state("", message.as_str(), theme);
         }
+        let (summary, summary_warning) = super::attachments::attachments_summary(i18n, &entries);
         let rows = entries.into_iter().enumerate().map(|(index, entry)| {
             let name = entry
                 .path
@@ -1852,6 +1854,8 @@ impl Editor {
             } else {
                 i18n.t("attachments_missing", &[])
             };
+            let severity = super::attachments::attachment_size_severity(entry.size);
+            let menu_path = entry.path.clone();
             div()
                 .id(("workspace-attachment", index))
                 .w_full()
@@ -1879,27 +1883,71 @@ impl Editor {
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(if entry.exists {
-                            theme.muted_foreground
-                        } else {
+                        .text_color(if !entry.exists || severity >= 2 {
                             theme.danger
+                        } else {
+                            theme.muted_foreground
                         })
                         .child(SharedString::from(status)),
                 )
+                .context_menu(move |menu, _window, cx| {
+                    let i18n = cx.global::<I18nManager>().snapshot();
+                    let reveal_path = menu_path.clone();
+                    let copy_path = menu_path.to_string_lossy().to_string();
+                    menu.item(
+                        PopupMenuItem::new(i18n.t("attachments_reveal", &[])).on_click(
+                            move |_, _, _cx| {
+                                reveal_in_file_manager(&reveal_path);
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(i18n.t("attachments_copy_path", &[])).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            },
+                        ),
+                    )
+                })
                 .into_any_element()
         });
         div()
-            .id("workspace-attachments-list")
+            .id("workspace-attachments-view")
             .w_full()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .px(px(8.0))
-            .py(px(10.0))
-            .children(rows)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b(px(d.dialog_border_width))
+                    .border_color(theme.border)
+                    .text_size(px(11.0))
+                    .line_height(relative(1.45))
+                    .text_color(if summary_warning {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(SharedString::from(summary)),
+            )
+            .child(
+                div()
+                    .id("workspace-attachments-list")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -2648,7 +2696,13 @@ fn render_workspace_file_row(
 }
 
 /// 在系统文件管理器中定位文件（失败静默：只是便捷操作）。
-fn reveal_in_file_manager(path: &Path) {
+pub(super) fn reveal_in_file_manager(path: &Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent().filter(|parent| parent.exists()) {
+            open_directory_in_file_manager(parent);
+        }
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("explorer")
@@ -2667,6 +2721,26 @@ fn reveal_in_file_manager(path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
         }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+    }
+}
+
+/// 在系统文件管理器中打开目录（失败静默）。
+pub(super) fn open_directory_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
     #[cfg(target_os = "android")]
     {

@@ -12,7 +12,7 @@ use rgpui::title_bar::TitleBar;
 use rgpui::*;
 
 use super::Editor;
-use crate::i18n::I18nManager;
+use crate::i18n::{I18nManager, I18nSnapshot};
 use crate::theme::{ThemeDimensions, ThemeTypography};
 
 /// 文档中的一处本地图片引用。
@@ -289,6 +289,58 @@ impl AttachmentsWindow {
     }
 }
 
+/// 单张附件偏大阈值。
+pub(crate) const ATTACHMENT_LARGE_BYTES: u64 = 1024 * 1024;
+/// 单张附件过大阈值（粘贴到内容平台极易上传失败）。
+pub(crate) const ATTACHMENT_HUGE_BYTES: u64 = 3 * 1024 * 1024;
+/// 附件总体积告警阈值。
+pub(crate) const ATTACHMENT_TOTAL_WARN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 附件大小的告警等级：0 正常、1 偏大、2 过大。
+pub(crate) fn attachment_size_severity(size: Option<u64>) -> u8 {
+    match size {
+        Some(bytes) if bytes >= ATTACHMENT_HUGE_BYTES => 2,
+        Some(bytes) if bytes >= ATTACHMENT_LARGE_BYTES => 1,
+        _ => 0,
+    }
+}
+
+/// 所有存在附件的字节数合计。
+pub(crate) fn total_attachment_size(entries: &[AttachmentEntry]) -> u64 {
+    entries.iter().filter_map(|entry| entry.size).sum()
+}
+
+/// 附件汇总文案与是否需要告警：`共 N 个附件，合计 X MB`。
+pub(crate) fn attachments_summary(
+    i18n: &I18nSnapshot,
+    entries: &[AttachmentEntry],
+) -> (String, bool) {
+    let count = entries.len().to_string();
+    let total = format_file_size(total_attachment_size(entries));
+    let missing = entries.iter().filter(|entry| !entry.exists).count();
+    let mut warning = total_attachment_size(entries) >= ATTACHMENT_TOTAL_WARN_BYTES;
+    let mut text = if missing > 0 {
+        let missing = missing.to_string();
+        i18n.t(
+            "attachments_total_missing",
+            &[("count", &count), ("size", &total), ("missing", &missing)],
+        )
+    } else {
+        i18n.t("attachments_total", &[("count", &count), ("size", &total)])
+    };
+    if entries
+        .iter()
+        .any(|entry| attachment_size_severity(entry.size) == 2)
+    {
+        warning = true;
+    }
+    if warning {
+        text.push('\n');
+        text.push_str(&i18n.t("attachments_large_hint", &[]));
+    }
+    (text, warning)
+}
+
 /// 把字节数格式化成易读大小。
 pub(super) fn format_file_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -315,6 +367,11 @@ impl Render for AttachmentsWindow {
         );
         window.set_window_title(&window_title);
 
+        let (summary, summary_warning) = if self.entries.is_empty() {
+            (String::new(), false)
+        } else {
+            attachments_summary(&i18n, &self.entries)
+        };
         let rows: Vec<AnyElement> = if self.entries.is_empty() {
             vec![
                 div()
@@ -344,6 +401,7 @@ impl Render for AttachmentsWindow {
                     } else {
                         i18n.t("attachments_missing", &[])
                     };
+                    let severity = attachment_size_severity(entry.size);
                     let row = div()
                         .w_full()
                         .px(px(8.0))
@@ -356,6 +414,7 @@ impl Render for AttachmentsWindow {
                         .justify_between()
                         .gap(px(8.0));
                     let row = if selected { row.bg(theme.muted) } else { row };
+                    let menu_path = entry.path.clone();
                     row.id(("attachment-entry", index))
                         .child(
                             div()
@@ -383,16 +442,37 @@ impl Render for AttachmentsWindow {
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(11.0))
-                                .text_color(if entry.exists {
-                                    theme.muted_foreground
-                                } else {
+                                .text_color(if !entry.exists || severity >= 2 {
                                     theme.danger
+                                } else {
+                                    theme.muted_foreground
                                 })
                                 .child(SharedString::from(status)),
                         )
                         .on_click(
                             cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
                         )
+                        .context_menu(move |menu, _window, cx| {
+                            let i18n = cx.global::<I18nManager>().snapshot();
+                            let reveal_path = menu_path.clone();
+                            let copy_path = menu_path.to_string_lossy().to_string();
+                            menu.item(
+                                PopupMenuItem::new(i18n.t("attachments_reveal", &[])).on_click(
+                                    move |_, _, _cx| {
+                                        super::workspace::reveal_in_file_manager(&reveal_path);
+                                    },
+                                ),
+                            )
+                            .item(
+                                PopupMenuItem::new(i18n.t("attachments_copy_path", &[])).on_click(
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_path.clone(),
+                                        ));
+                                    },
+                                ),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect()
@@ -411,6 +491,20 @@ impl Render for AttachmentsWindow {
             .text_color(theme.foreground)
             .p(px(d.dialog_padding))
             .gap(px(d.dialog_gap))
+            .when(!summary.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .line_height(relative(1.5))
+                        .text_color(if summary_warning {
+                            theme.danger
+                        } else {
+                            theme.foreground
+                        })
+                        .child(SharedString::from(summary)),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -589,5 +683,34 @@ mod tests {
         assert_eq!(super::format_file_size(512), "512 B");
         assert_eq!(super::format_file_size(2048), "2.0 KB");
         assert_eq!(super::format_file_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn totals_cover_all_existing_attachments_and_flag_large_files() {
+        let entries = vec![
+            super::AttachmentEntry {
+                source: "a.png".into(),
+                path: "a.png".into(),
+                exists: true,
+                size: Some(2 * 1024 * 1024),
+            },
+            super::AttachmentEntry {
+                source: "b.png".into(),
+                path: "b.png".into(),
+                exists: true,
+                size: Some(5 * 1024 * 1024),
+            },
+            super::AttachmentEntry {
+                source: "missing.png".into(),
+                path: "missing.png".into(),
+                exists: false,
+                size: None,
+            },
+        ];
+        assert_eq!(super::total_attachment_size(&entries), 7 * 1024 * 1024);
+        assert_eq!(super::attachment_size_severity(Some(100)), 0);
+        assert_eq!(super::attachment_size_severity(Some(2 * 1024 * 1024)), 1);
+        assert_eq!(super::attachment_size_severity(Some(5 * 1024 * 1024)), 2);
+        assert_eq!(super::attachment_size_severity(None), 0);
     }
 }

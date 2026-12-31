@@ -170,6 +170,10 @@ pub struct Editor {
     document_loading: bool,
     /// 后台保存/导出操作列表：非空时界面显示进度提示。
     busy_operations: Vec<BusyOperation>,
+    /// 顶部临时提示（如复制排版的大小反馈）：(代数, 文案, 是否告警)。
+    transient_notice: Option<(u64, String, bool)>,
+    /// 临时提示代数：新提示覆盖旧提示后让旧定时器失效。
+    notice_generation: u64,
     pending_window_edited: bool,
     pending_window_title_refresh: bool,
     document_dirty: bool,
@@ -565,6 +569,8 @@ impl Editor {
             pending_document_load: None,
             document_loading: false,
             busy_operations: Vec::new(),
+            transient_notice: None,
+            notice_generation: 0,
             pending_window_edited: false,
             pending_window_title_refresh: false,
             document_dirty: false,
@@ -693,6 +699,31 @@ impl Editor {
     pub(super) fn begin_busy(&mut self, operation: BusyOperation, cx: &mut Context<Self>) {
         self.busy_operations.push(operation);
         cx.notify();
+    }
+
+    /// 弹出一条自动消失的顶部临时提示（几秒后清除，不阻塞交互）。
+    pub(super) fn show_transient_notice(
+        &mut self,
+        text: String,
+        warning: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice_generation = self.notice_generation.wrapping_add(1);
+        let generation = self.notice_generation;
+        self.transient_notice = Some((generation, text, warning));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(4500))
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor.notice_generation == generation {
+                    editor.transient_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 结束后台耗时操作并刷新进度提示。

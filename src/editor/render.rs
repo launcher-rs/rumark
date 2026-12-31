@@ -1460,6 +1460,41 @@ impl Editor {
             )
     }
 
+    /// 复制排版等操作的临时提示：与忙碌条同位的顶部浮动小条，自动消失。
+    fn render_transient_notice(&self, theme: &Theme) -> Option<AnyElement> {
+        let (_, text, warning) = self.transient_notice.as_ref()?;
+        Some(
+            div()
+                .id("transient-notice")
+                .absolute()
+                .top(px(72.0))
+                .right(px(16.0))
+                .max_w(px(380.0))
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.popover)
+                .border_1()
+                .border_color(if *warning { theme.danger } else { theme.border })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(relative(1.45))
+                        .text_color(if *warning {
+                            theme.danger
+                        } else {
+                            theme.foreground
+                        })
+                        .child(SharedString::from(text.clone())),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 后台保存/导出进行中的进度提示：右上角浮动小条（旋转指示器 + 文案）。
     fn render_busy_indicator(&self, theme: &Theme, i18n: &I18nSnapshot) -> Option<AnyElement> {
         let operation = self.busy_operations.first()?;
@@ -2525,6 +2560,9 @@ impl Render for Editor {
             self.render_busy_indicator(&theme, &i18n),
             |this, indicator| this.child(indicator),
         );
+        let base = base.when_some(self.render_transient_notice(&theme), |this, notice| {
+            this.child(notice)
+        });
         // 专注模式不绘制标题栏与状态栏，右上角保留一个轻量「退出专注模式」按钮，
         // 与 Esc / 快捷键一起提供回到正常模式的显式入口。
         #[cfg(not(target_os = "android"))]

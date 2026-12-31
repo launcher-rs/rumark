@@ -154,5 +154,10 @@
   "web_find_word": "Whole word",
   "web_find_readonly": "Preview is read-only; switch to Live or Source to replace",
   "web_status_image_inserted": "Image inserted",
+  "web_status_copied_rich": "Copied rich text, {size} total",
+  "web_status_copied_rich_large": "Copied rich text, {size} total (large; some platforms may fail to upload)",
+  "web_copy_rich_compress_prompt": "The formatted copy is about {size} (images are embedded as base64, about 1/3 larger). Click OK to compress images before copying, or Cancel to copy as-is.",
+  "web_status_copied_rich_optimized": "Copied rich text, {size} total ({optimized} images compressed)",
+  "web_status_copied_rich_optimized_large": "Copied rich text, {size} total ({optimized} images compressed; content still large, some platforms may fail to upload)",
   "web_insert_image": "Insert image"
 }

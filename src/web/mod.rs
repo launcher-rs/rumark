@@ -1660,6 +1660,18 @@ impl WebApp {
         if let Some(body) = document().body() {
             body.set_attribute("data-theme", theme).ok();
         }
+        // 同步移动端浏览器地址栏/状态栏底色，冷启动与切主题时都不突兀。
+        let chrome_color = match theme {
+            "dark" => "#1e1e1e",
+            "sepia" => "#fbf4e6",
+            "nord" => "#2e3440",
+            _ => "#ffffff",
+        };
+        if let Ok(Some(meta)) = document().query_selector("meta[name=\"theme-color\"]")
+            && let Ok(meta) = meta.dyn_into::<web_sys::HtmlElement>()
+        {
+            meta.set_attribute("content", chrome_color).ok();
+        }
         // 菜单项标记当前主题（勾选由 CSS 的 [data-active] 呈现）。
         if let Ok(nodes) = self.theme_popup.query_selector_all("[data-theme-value]") {
             for index in 0..nodes.length() {
@@ -2011,8 +2023,43 @@ impl WebApp {
     fn copy_rich_html(&mut self, platform_id: &str) {
         let platform = crate::export::rich_text::RichPlatform::parse(platform_id);
         let markdown = self.current_markdown();
-        let html = crate::export::rich_text::render_rich_html(&markdown, platform, None);
-        clipboard_write_rich(&html, &markdown);
+        use crate::export::rich_text::{format_size, render_rich_html_report};
+        // 默认原样内嵌；只有渲染后总大小达到告警值且有图片时才弹确认框，
+        // 未达到告警值不打断用户。
+        #[allow(unused_mut)]
+        let mut output = render_rich_html_report(&markdown, platform, None, false);
+        #[cfg(feature = "web-image-optimize")]
+        if output.stats.total_bytes > crate::export::rich_text::RICH_COPY_WARN_BYTES
+            && output.stats.image_count > 0
+        {
+            let size = format_size(output.stats.total_bytes);
+            let prompt = self.t_args("web_copy_rich_compress_prompt", &[("size", &size)]);
+            let compress = web_sys::window()
+                .and_then(|window| window.confirm_with_message(&prompt).ok())
+                .unwrap_or(false);
+            if compress {
+                output = render_rich_html_report(&markdown, platform, None, true);
+            }
+        }
+        let stats = &output.stats;
+        clipboard_write_rich(&output.html, &markdown);
+        let size = format_size(stats.total_bytes);
+        let warning = stats.total_bytes > crate::export::rich_text::RICH_COPY_WARN_BYTES
+            || stats.oversized_images > 0;
+        let optimized = stats.optimized_images.to_string();
+        let message = match (stats.optimized_images > 0, warning) {
+            (true, true) => self.t_args(
+                "web_status_copied_rich_optimized_large",
+                &[("size", &size), ("optimized", &optimized)],
+            ),
+            (true, false) => self.t_args(
+                "web_status_copied_rich_optimized",
+                &[("size", &size), ("optimized", &optimized)],
+            ),
+            (false, true) => self.t_args("web_status_copied_rich_large", &[("size", &size)]),
+            (false, false) => self.t_args("web_status_copied_rich", &[("size", &size)]),
+        };
+        self.set_status_message(&message);
         self.hide_copy_menu();
     }
 
@@ -2472,6 +2519,11 @@ impl WebApp {
     fn set_status(&mut self, key: &str) {
         let value = self.t(key);
         self.status.set_text_content(Some(&value));
+    }
+
+    /// 直接写入状态栏文案（带动态参数或体积统计的临时提示）。
+    fn set_status_message(&mut self, message: &str) {
+        self.status.set_text_content(Some(message));
     }
 
     /// 把当前视图内容写回所属 tab，并同步源码、状态与大纲。

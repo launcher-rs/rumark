@@ -7,13 +7,17 @@
 //!
 //! 平台差异集中在 [`RichPlatform`]：通用输出标准内联样式；公众号额外处理
 //! 代码块空白、列表 section 包裹与嵌套列表扁平化（否则微信会多加项目符号）；
-//! 知乎把公式转成 `data-eeimg` 图片；今日头条把公式转成 SVG 图片（头条服务端
-//! 渲染不认公式源码，只接受图片，与文颜 toutiao 平台一致）。图片沿用现有 data
-//! URI 内嵌，Mermaid 在启用 `mermaid-render` 时转 SVG 图片，否则回退等宽源码。
+//! 知乎把公式转成 `data-eeimg` 图片；今日头条把公式转成位图（头条服务端
+//! 渲染不认公式源码，也不接受 SVG 图片，只接受位图）。
+//!
+//! 图片统一以 PNG / JPEG 位图 data URI 内嵌：本地文件与文档里已内嵌的 `data:`
+//! 图片都会先自动缩放到平台正文尺寸并重编码（桌面与启用 `web-image-optimize`
+//! 的 Web 构建），SVG（含 Mermaid、公式）在原生端栅格化为 PNG，避免平台编辑器
+//! 无法上传矢量图或超大 base64 导致「网络异常」。Mermaid 在未启用栅格化时回退
+//! 等宽源码。
 
 use std::path::Path;
 
-#[cfg(not(target_family = "wasm"))]
 use base64::Engine as _;
 #[cfg(not(target_family = "wasm"))]
 use rgpui::rgba;
@@ -41,6 +45,49 @@ fn escape_html_text(text: &str) -> String {
 /// 各不相同，保守转义比放行标签更安全，也不会把脚本带进目标平台。
 fn sanitize_html_fragment(raw: &str) -> String {
     escape_html_text(raw)
+}
+
+/// 富文本排版结果统计：用于复制后提示内容总大小与图片压缩效果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RichHtmlStats {
+    /// 生成的 HTML 片段总字节数（含内嵌图片的 base64）。
+    pub(crate) total_bytes: usize,
+    /// 内嵌的本地图片张数。
+    pub(crate) image_count: usize,
+    /// 内嵌图片压缩后的原始字节合计（未计 base64 膨胀）。
+    pub(crate) image_bytes: usize,
+    /// 内嵌图片压缩前的原始字节合计。
+    pub(crate) original_image_bytes: usize,
+    /// 实际触发自动压缩的图片张数。
+    pub(crate) optimized_images: usize,
+    /// 压缩后单张仍超过 [`RICH_IMAGE_OVERSIZE_BYTES`] 的图片张数（平台可能拒收）。
+    pub(crate) oversized_images: usize,
+}
+
+/// 富文本排版输出：HTML 片段与体积统计。
+#[derive(Clone, Debug)]
+pub(crate) struct RichHtmlOutput {
+    pub(crate) html: String,
+    pub(crate) stats: RichHtmlStats,
+}
+
+/// 复制排版体积告警阈值：HTML 片段超过该值后粘贴到内容平台容易上传失败，
+/// 同时作为复制前弹窗询问是否压缩图片的触发值。
+pub(crate) const RICH_COPY_WARN_BYTES: usize = 5 * 1024 * 1024;
+/// 单张内嵌图片的体积上限告警：超过 5MB 时提示风险（与总大小告警值保持一致）。
+pub(crate) const RICH_IMAGE_OVERSIZE_BYTES: usize = 5 * 1024 * 1024;
+
+/// 把字节数格式化成易读大小（桌面 / Web 提示文案共用）。
+pub(crate) fn format_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < KB * KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{:.1} MB", value / (KB * KB))
+    }
 }
 
 /// 一键复制的目标平台。
@@ -114,21 +161,38 @@ const ZHIHU_MATH: &str = "margin:0 auto;width:auto;max-width:100%;display:block;
 /// 头条公式图片：行内垂直居中，跟随文字行高。
 const TOUTIAO_MATH: &str = "vertical-align:middle;max-width:100%;height:auto;";
 
-/// 把 Markdown 渲染为可直接写入剪贴板 `text/html` 的片段。
-///
-/// 返回的是**片段**而非完整文档：外层包 `<section>` 承载根样式，调用方不需要
-/// 再补 `<html>/<head>`，粘贴到平台编辑器时也不会带进页面级标签。
+/// 把 Markdown 渲染为可直接写入剪贴板 `text/html` 的片段（不含统计）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_rich_html(
     markdown: &str,
     platform: RichPlatform,
-    #[cfg_attr(target_family = "wasm", allow(unused_variables))] base_dir: Option<&Path>,
+    base_dir: Option<&Path>,
 ) -> String {
+    render_rich_html_report(markdown, platform, base_dir, false).html
+}
+
+/// 把 Markdown 渲染为可直接写入剪贴板 `text/html` 的片段，并返回体积统计。
+///
+/// 返回的是**片段**而非完整文档：外层包 `<section>` 承载根样式，调用方不需要
+/// 再补 `<html>/<head>`，粘贴到平台编辑器时也不会带进页面级标签。
+///
+/// `compress_images` 为 `true` 时才把大图缩放到平台正文宽度并重编码；为 `false`
+/// 时按原始字节内嵌（由调用方在复制前询问用户，不静默压缩）。无论是否压缩，
+/// 统计都会记录图片原始大小，供复制后提示与超限告警使用。
+pub(crate) fn render_rich_html_report(
+    markdown: &str,
+    platform: RichPlatform,
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))] base_dir: Option<&Path>,
+    compress_images: bool,
+) -> RichHtmlOutput {
     let blocks = parse_blocks(markdown);
     let mut ctx = RenderCtx {
         platform,
         base_dir,
         list_depth: 0,
         out: String::new(),
+        stats: RichHtmlStats::default(),
+        compress_images,
     };
     let color = if platform == RichPlatform::Wechat {
         "#000"
@@ -139,7 +203,12 @@ pub(crate) fn render_rich_html(
         .push_str(&format!("<section style=\"{ROOT_STYLE}color:{color};\">"));
     ctx.render_blocks(&blocks);
     ctx.out.push_str("</section>");
-    ctx.out
+    let mut stats = ctx.stats;
+    stats.total_bytes = ctx.out.len();
+    RichHtmlOutput {
+        html: ctx.out,
+        stats,
+    }
 }
 
 struct RenderCtx<'a> {
@@ -149,6 +218,9 @@ struct RenderCtx<'a> {
     /// 列表嵌套深度；公众号在深度大于 1 时把嵌套列表扁平化为 section。
     list_depth: usize,
     out: String,
+    stats: RichHtmlStats,
+    /// 是否对图片做自动缩放 / 重编码（由复制前的用户确认决定）。
+    compress_images: bool,
 }
 
 impl RenderCtx<'_> {
@@ -262,6 +334,17 @@ impl RenderCtx<'_> {
     fn render_mermaid(&mut self, code: &str) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(svg) = super::mermaid::render_svg(code) {
+            // 公众号 / 知乎 / 头条都以位图上传图片，SVG data URI 会被拒绝导致上传失败；
+            // 原生端先栅格化成 PNG 再内嵌。
+            #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+            if let Some(png) = super::mermaid::svg_to_png_bytes(&svg, 2.0) {
+                let uri = data_uri("image/png", &png);
+                self.out.push_str(&format!(
+                    "<img src=\"{}\" alt=\"Mermaid\" style=\"{IMG}\">",
+                    escape_html_text(&uri)
+                ));
+                return;
+            }
             let uri = super::mermaid::svg_data_uri(&svg);
             self.out.push_str(&format!(
                 "<img src=\"{}\" alt=\"Mermaid\" style=\"{IMG}\">",
@@ -318,16 +401,22 @@ impl RenderCtx<'_> {
         ));
     }
 
-    /// 本地图片转成 data URI；远程与已经是 data URI 的原样保留。
-    fn resolve_image_src(&self, url: &str) -> String {
-        // Web 目标没有本地文件系统与 base64 依赖，data URI / 远程地址原样透传。
+    /// 本地图片 / 文档内嵌 `data:` 图片统一转成压缩后的 data URI；远程地址原样保留。
+    ///
+    /// 内嵌图片同样必须走压缩：以 `data:` 形式粘贴进文档的原图若原样透传，剪贴板
+    /// 里的 HTML 会被 base64 再放大三分之一，粘贴到头条等平台时直接上传失败。
+    fn resolve_image_src(&mut self, url: &str) -> String {
+        if url.starts_with("data:") {
+            return self.resolve_embedded_data_uri(url);
+        }
+        // Web 目标读不到本地文件，远程 / 本地路径原样透传。
         #[cfg(target_family = "wasm")]
         {
             url.to_string()
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            if url.starts_with("data:") || crate::net::is_remote_image_source(url) {
+            if crate::net::is_remote_image_source(url) {
                 return url.to_string();
             }
             let Some(bytes) = super::image::load_local_image_bytes(url, self.base_dir) else {
@@ -338,10 +427,83 @@ impl RenderCtx<'_> {
             if mime == "application/octet-stream" {
                 return url.to_string();
             }
-            format!(
-                "data:{mime};base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(&bytes)
-            )
+            self.embed_image_bytes(&bytes, mime)
+        }
+    }
+
+    /// 处理文档里已经内嵌的 `data:` 图片：启用图片优化的构建先解码再缩放重编码，
+    /// 其余构建保持原样透传。
+    fn resolve_embedded_data_uri(&mut self, url: &str) -> String {
+        #[cfg(any(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "web-image-optimize"
+        ))]
+        {
+            let Some((mime, bytes)) = parse_embedded_image_data_uri(url) else {
+                return url.to_string();
+            };
+            self.embed_image_bytes(&bytes, mime)
+        }
+        #[cfg(not(any(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "web-image-optimize"
+        )))]
+        {
+            url.to_string()
+        }
+    }
+
+    /// 把图片字节编码成 data URI 并记入体积统计（必要时自动压缩 / 栅格化 SVG）。
+    fn embed_image_bytes(&mut self, bytes: &[u8], mime: &'static str) -> String {
+        #[cfg(any(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "web-image-optimize"
+        ))]
+        {
+            let original_len = bytes.len();
+            let mut final_bytes: Vec<u8> = bytes.to_vec();
+            let mut final_mime = mime;
+            let mut optimized = false;
+            if mime == "image/svg+xml" {
+                if let Some(png) = rasterize_svg_for_rich_text(bytes) {
+                    final_bytes = png;
+                    final_mime = "image/png";
+                    optimized = true;
+                }
+            } else if self.compress_images
+                && let Some(result) = optimize_image_for_rich_text(bytes, mime)
+            {
+                final_bytes = result.bytes;
+                final_mime = result.mime;
+                optimized = true;
+            }
+            self.stats.image_count += 1;
+            self.stats.original_image_bytes += original_len;
+            self.stats.image_bytes += final_bytes.len();
+            if optimized {
+                self.stats.optimized_images += 1;
+            }
+            if final_bytes.len() > RICH_IMAGE_OVERSIZE_BYTES {
+                self.stats.oversized_images += 1;
+            }
+            data_uri(final_mime, &final_bytes)
+        }
+        #[cfg(not(any(
+            feature = "export-pdf",
+            feature = "export-docx",
+            feature = "web-image-optimize"
+        )))]
+        {
+            self.stats.image_count += 1;
+            self.stats.original_image_bytes += bytes.len();
+            self.stats.image_bytes += bytes.len();
+            if bytes.len() > RICH_IMAGE_OVERSIZE_BYTES {
+                self.stats.oversized_images += 1;
+            }
+            data_uri(mime, bytes)
         }
     }
 
@@ -440,7 +602,392 @@ fn toutiao_math_data_uri(code: &str) -> Option<String> {
     if !svg.contains("<svg") {
         return None;
     }
+    // 头条只接受位图公式图片：SVG 会被编辑器当成非法文件导致发布失败。
+    #[cfg(any(feature = "export-pdf", feature = "export-docx"))]
+    if let Some(png) = super::mermaid::svg_to_png_bytes(&svg, 2.0) {
+        return Some(data_uri("image/png", &png));
+    }
     Some(super::mermaid::svg_data_uri(&svg))
+}
+
+/// 复制排版体积估算结果（用于复制前判断是否达到告警值）。
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RichCopyEstimate {
+    /// 复制后剪贴板 HTML 片段的大致总字节数（正文 + base64 图片）。
+    pub(crate) total_bytes: usize,
+    /// 需要内嵌的图片张数。
+    pub(crate) image_count: usize,
+}
+
+/// 估算复制排版后的剪贴板总大小：正文按 Markdown 源长度估算，图片按内嵌 data URI
+/// 计算（本地文件 base64 后约膨胀 1/3，已内嵌的 data URI 按原长度计）。
+///
+/// 仅用于复制前判断「是否达到告警值才弹窗」；未达到告警值时直接原样复制、不打断用户。
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn estimate_rich_copy(markdown: &str, base_dir: Option<&Path>) -> RichCopyEstimate {
+    use super::{Block, Inline};
+
+    fn walk_inline(
+        inline: &[Inline],
+        base_dir: Option<&Path>,
+        raw_urls: &mut usize,
+        encoded: &mut usize,
+        image_count: &mut usize,
+    ) {
+        for node in inline {
+            match node {
+                Inline::Image { url, .. } => {
+                    *raw_urls += url.len();
+                    let bytes = image_encoded_bytes(url, base_dir);
+                    if bytes > 0 {
+                        *image_count += 1;
+                        *encoded += bytes;
+                    }
+                }
+                Inline::Strong(inner) | Inline::Emphasis(inner) | Inline::Strike(inner) => {
+                    walk_inline(inner, base_dir, raw_urls, encoded, image_count);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_blocks(
+        blocks: &[Block],
+        base_dir: Option<&Path>,
+        raw_urls: &mut usize,
+        encoded: &mut usize,
+        image_count: &mut usize,
+    ) {
+        for block in blocks {
+            match block {
+                Block::Heading { inline, .. } | Block::Paragraph(inline) => {
+                    walk_inline(inline, base_dir, raw_urls, encoded, image_count);
+                }
+                Block::Quote(inner) => walk_blocks(inner, base_dir, raw_urls, encoded, image_count),
+                Block::List { items, .. } => {
+                    for item in items {
+                        walk_blocks(&item.blocks, base_dir, raw_urls, encoded, image_count);
+                    }
+                }
+                Block::Table { headers, rows, .. } => {
+                    for cell in headers {
+                        walk_inline(cell, base_dir, raw_urls, encoded, image_count);
+                    }
+                    for row in rows {
+                        for cell in row {
+                            walk_inline(cell, base_dir, raw_urls, encoded, image_count);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn image_encoded_bytes(url: &str, base_dir: Option<&Path>) -> usize {
+        if url.starts_with("data:") || crate::net::is_remote_image_source(url) {
+            // 内嵌 data URI 与远程地址原样保留，按原长度计。
+            return url.len();
+        }
+        let path = super::image::resolve_local_path(url, base_dir);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return 0;
+        };
+        let mime = mime_for_path(&path);
+        if mime == "application/octet-stream" {
+            return url.len();
+        }
+        // base64 每 3 字节输出 4 字符，外加 `data:<mime>;base64,` 前缀。
+        let raw = metadata.len() as usize;
+        format!("data:{mime};base64,").len() + raw.div_ceil(3) * 4
+    }
+
+    let (mut raw_urls, mut encoded, mut image_count) = (0, 0, 0);
+    walk_blocks(
+        &super::parse_blocks(markdown),
+        base_dir,
+        &mut raw_urls,
+        &mut encoded,
+        &mut image_count,
+    );
+    RichCopyEstimate {
+        total_bytes: markdown
+            .len()
+            .saturating_sub(raw_urls)
+            .saturating_add(encoded),
+        image_count,
+    }
+}
+
+/// 把字节编码成图片 data URI。
+#[allow(dead_code)]
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// 解析文档内嵌的图片 data URI（只接受 base64 编码的常见图片 MIME）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn parse_embedded_image_data_uri(source: &str) -> Option<(&'static str, Vec<u8>)> {
+    let payload = source.strip_prefix("data:")?;
+    let (meta, data) = payload.split_once(',')?;
+    let (mime, encoding) = meta.split_once(';')?;
+    if !encoding.trim().eq_ignore_ascii_case("base64") || data.is_empty() {
+        return None;
+    }
+    let mime = match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        "image/tiff" => "image/tiff",
+        "image/svg+xml" => "image/svg+xml",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "image/x-icon",
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((mime, bytes))
+}
+
+/// 原生端把 SVG 图片栅格化为 PNG（Web 端没有 resvg / 字体库，保持原样）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn rasterize_svg_for_rich_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(feature = "export-pdf", feature = "export-docx")
+    ))]
+    {
+        let svg = std::str::from_utf8(bytes).ok()?;
+        super::mermaid::svg_to_png_bytes(svg, 2.0)
+    }
+    #[cfg(not(all(
+        not(target_family = "wasm"),
+        any(feature = "export-pdf", feature = "export-docx")
+    )))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// 嵌入富文本前自动压缩后的图片结果。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+struct OptimizedImage {
+    bytes: Vec<u8>,
+    mime: &'static str,
+}
+
+/// 富文本嵌图的最大宽度：内容平台正文宽度约 750–1080px，1280 已足够清晰且体积可控。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_MAX_WIDTH: u32 = 1280;
+/// 超长截图的高度上限，避免把整页长图按原尺寸塞进剪贴板。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_MAX_HEIGHT: u32 = 4096;
+/// 重编码 JPEG 质量：82 兼顾文字/照片观感与体积。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_JPEG_QUALITY: u8 = 82;
+/// 小于该体积的 PNG/JPEG 不做重编码，避免无意义的画质损失与 CPU 开销。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_MIN_OPTIMIZE_BYTES: usize = 160 * 1024;
+/// PNG 截图保留 PNG 的体积上限（超过后改压白底 JPEG，优先保证能上传）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_PNG_KEEP_MAX: usize = 1_200_000;
+/// 单张嵌图目标上限：超过后继续等比缩小，避免平台单图上传失败。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_TARGET_MAX: usize = 1_500_000;
+
+/// 自动优化富文本内嵌图片：等比缩到平台正文适用的尺寸并重新编码。
+///
+/// 策略：动图（GIF）原样保留；小体积 PNG/JPEG 不重编码；WebP / BMP / TIFF /
+/// ICO 等平台兼容性差的格式无论大小都转成 PNG / JPEG；不透明图片优先 JPEG；
+/// PNG 截图在压缩后仍不超过 1.2MB 时保留 PNG 以维持文字锐利，透明 PNG 过大时
+/// 改压白底 JPEG；结果仍超过目标体积时继续等比缩小。任何情况下只有结果确实
+/// 比原图更小时才采用，否则返回 `None` 继续内嵌原图。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn optimize_image_for_rich_text(bytes: &[u8], mime: &str) -> Option<OptimizedImage> {
+    if mime == "image/gif" {
+        return None;
+    }
+    let native = matches!(mime, "image/png" | "image/jpeg");
+    if native && bytes.len() < RICH_IMAGE_MIN_OPTIMIZE_BYTES {
+        return None;
+    }
+    let mut image = image::load_from_memory(bytes).ok()?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut scale = 1.0_f64;
+    if width > RICH_IMAGE_MAX_WIDTH {
+        scale = RICH_IMAGE_MAX_WIDTH as f64 / width as f64;
+    }
+    if height as f64 * scale > RICH_IMAGE_MAX_HEIGHT as f64 {
+        scale = RICH_IMAGE_MAX_HEIGHT as f64 / height as f64;
+    }
+    if scale < 1.0 {
+        let target_w = ((width as f64 * scale).round() as u32).max(1);
+        let target_h = ((height as f64 * scale).round() as u32).max(1);
+        image = image.resize(target_w, target_h, image::imageops::FilterType::CatmullRom);
+    }
+
+    let mut candidate = encode_rich_image_candidate(&image, mime)?;
+    // 仍然过大时继续等比缩小（最多两轮），避免超大噪点图把单图撑过平台限制。
+    for _ in 0..2 {
+        if candidate.0.len() <= RICH_IMAGE_TARGET_MAX {
+            break;
+        }
+        let next_w = ((image.width() as f64 * 0.75).round() as u32).max(1);
+        let next_h = ((image.height() as f64 * 0.75).round() as u32).max(1);
+        if next_w >= image.width() || next_h >= image.height() {
+            break;
+        }
+        image = image.resize(next_w, next_h, image::imageops::FilterType::CatmullRom);
+        match encode_rich_image_candidate(&image, mime) {
+            Some(next) => candidate = next,
+            None => break,
+        }
+    }
+
+    let (output, output_mime) = candidate;
+    if output.is_empty() || output.len() >= bytes.len() {
+        return None;
+    }
+    Some(OptimizedImage {
+        bytes: output,
+        mime: output_mime,
+    })
+}
+
+/// 把解码后的图片编码为候选输出（PNG / JPEG 择优）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn encode_rich_image_candidate(
+    image: &image::DynamicImage,
+    mime: &str,
+) -> Option<(Vec<u8>, &'static str)> {
+    let has_alpha =
+        image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel.0[3] < 255);
+
+    let mut jpeg = Vec::new();
+    let jpeg_ok = {
+        let rgb = if has_alpha {
+            flatten_alpha_on_white(image)
+        } else {
+            image.to_rgb8()
+        };
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, RICH_IMAGE_JPEG_QUALITY);
+        encoder.encode_image(&rgb).is_ok()
+    };
+    let mut png = Vec::new();
+    let png_ok = if has_alpha || mime == "image/png" {
+        image
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_ok()
+    } else {
+        false
+    };
+
+    if has_alpha {
+        if png_ok && png.len() <= RICH_IMAGE_PNG_KEEP_MAX {
+            if jpeg_ok && jpeg.len() * 4 < png.len() * 3 {
+                Some((jpeg, "image/jpeg"))
+            } else {
+                Some((png, "image/png"))
+            }
+        } else if jpeg_ok {
+            // 透明 PNG 过大时压白底 JPEG：体积可控优先于保留透明通道。
+            Some((jpeg, "image/jpeg"))
+        } else if png_ok {
+            Some((png, "image/png"))
+        } else {
+            None
+        }
+    } else if png_ok && png.len() <= RICH_IMAGE_PNG_KEEP_MAX {
+        // 截图类 PNG 保留文字锐利；仅在 JPEG 明显更小或 PNG 超限时换 JPEG。
+        if jpeg_ok && jpeg.len() * 4 < png.len() * 3 {
+            Some((jpeg, "image/jpeg"))
+        } else {
+            Some((png, "image/png"))
+        }
+    } else if jpeg_ok {
+        Some((jpeg, "image/jpeg"))
+    } else if png_ok {
+        Some((png, "image/png"))
+    } else {
+        None
+    }
+}
+
+/// 把带透明通道的图片压到白底，供 JPEG 编码使用。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn flatten_alpha_on_white(image: &image::DynamicImage) -> image::RgbImage {
+    let rgba = image.to_rgba8();
+    let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+    for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
+        let alpha = src.0[3] as u32;
+        let blend =
+            |channel: u8| -> u8 { ((channel as u32 * alpha + 255 * (255 - alpha)) / 255) as u8 };
+        *dst = image::Rgb([blend(src.0[0]), blend(src.0[1]), blend(src.0[2])]);
+    }
+    rgb
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -514,11 +1061,11 @@ mod tests {
     #[test]
     fn toutiao_math_renders_as_image_or_source_fallback() {
         let html = render_rich_html("$x^2$", RichPlatform::Toutiao, None);
-        // 桌面端 ratex 可用时为 SVG 图片，Web 端回退等宽源码；两种都保留公式内容。
+        // 桌面端 ratex 可用时栅格化为 PNG 图片，Web 端回退等宽源码；两种都保留公式内容。
         #[cfg(not(target_family = "wasm"))]
         assert!(
-            html.contains("data:image/svg+xml"),
-            "桌面端头条公式应转 SVG 图片: {html}"
+            html.contains("data:image/png;base64,"),
+            "桌面端头条公式应转 PNG 图片: {html}"
         );
         #[cfg(target_family = "wasm")]
         assert!(html.contains("x^2"), "Web 端回退源码: {html}");
@@ -537,6 +1084,170 @@ mod tests {
         }
         assert_eq!(RichPlatform::parse("unknown"), RichPlatform::Generic);
         assert_eq!(RichPlatform::parse("toutiao"), RichPlatform::Toutiao);
+    }
+
+    #[test]
+    fn report_counts_total_bytes_without_images() {
+        let output =
+            render_rich_html_report("# 标题\n\n正文\n", RichPlatform::Generic, None, false);
+        assert_eq!(output.stats.total_bytes, output.html.len());
+        assert_eq!(output.stats.image_count, 0);
+        assert_eq!(output.stats.optimized_images, 0);
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(2048), "2.0 KB");
+        assert_eq!(format_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[cfg(any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "web-image-optimize"
+    ))]
+    #[test]
+    fn large_local_image_is_downscaled_and_compressed_before_embedding() {
+        let root = std::env::temp_dir().join(format!("rumark-rich-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        // 1600x1200 伪随机像素 PNG：原始体积数 MB，远超自动优化阈值。
+        let mut img = image::RgbImage::new(1600, 1200);
+        let mut state: u32 = 0x1234_5678;
+        for pixel in img.pixels_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 24) as u8;
+            let g = (state >> 16) as u8;
+            let b = (state >> 8) as u8;
+            *pixel = image::Rgb([r, g, b]);
+        }
+        let path = root.join("big.png");
+        img.save(&path).expect("write png");
+        let original_size = std::fs::metadata(&path).expect("metadata").len() as usize;
+        assert!(
+            original_size > 200 * 1024,
+            "测试图应足够大: {original_size}"
+        );
+
+        let markdown = "![大图](big.png)\n";
+        let output = render_rich_html_report(markdown, RichPlatform::Toutiao, Some(&root), true);
+        assert_eq!(output.stats.image_count, 1);
+        assert_eq!(output.stats.optimized_images, 1);
+        assert_eq!(output.stats.original_image_bytes, original_size);
+        assert!(
+            output.stats.image_bytes < original_size / 2,
+            "压缩后应明显变小: {} vs {original_size}",
+            output.stats.image_bytes
+        );
+        assert!(
+            output.html.contains("data:image/jpeg;base64,")
+                || output.html.contains("data:image/png;base64,"),
+            "应内嵌压缩后的位图"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(
+        feature = "export-pdf",
+        feature = "export-docx",
+        feature = "web-image-optimize"
+    ))]
+    #[test]
+    fn embedded_data_uri_image_is_optimized_and_counted() {
+        fn noisy_png(width: u32, height: u32) -> Vec<u8> {
+            let mut img = image::RgbImage::new(width, height);
+            let mut state: u32 = 0x9e37_79b9;
+            for pixel in img.pixels_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *pixel = image::Rgb([(state >> 24) as u8, (state >> 16) as u8, (state >> 8) as u8]);
+            }
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .expect("encode png");
+            png
+        }
+        let original = noisy_png(1600, 1200);
+        assert!(
+            original.len() > 200 * 1024,
+            "测试图应足够大: {}",
+            original.len()
+        );
+        let uri = data_uri("image/png", &original);
+        let markdown = format!("![内嵌大图]({uri})\n");
+        let output = render_rich_html_report(&markdown, RichPlatform::Toutiao, None, true);
+        assert_eq!(output.stats.image_count, 1, "内嵌图片应计入统计");
+        assert_eq!(output.stats.optimized_images, 1, "内嵌图片应被自动压缩");
+        assert_eq!(output.stats.original_image_bytes, original.len());
+        assert!(
+            output.stats.image_bytes < original.len() / 2,
+            "压缩后应明显变小: {} vs {}",
+            output.stats.image_bytes,
+            original.len()
+        );
+        assert!(!output.html.contains(&uri), "不应原样透传未压缩的 data URI");
+        assert_eq!(output.stats.oversized_images, 0);
+
+        // 未确认压缩时应按原样内嵌，但仍计入统计（供提示与体积告警使用）。
+        let raw = render_rich_html_report(&markdown, RichPlatform::Toutiao, None, false);
+        assert_eq!(raw.stats.image_count, 1);
+        assert_eq!(raw.stats.optimized_images, 0);
+        assert!(raw.html.contains(&uri), "不压缩时应原样内嵌 data URI");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn estimate_counts_copy_size_with_base64_expansion() {
+        let root = std::env::temp_dir().join(format!("rumark-est-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::write(root.join("a.png"), vec![0_u8; 4096]).expect("write");
+        let payload = "A".repeat(400);
+        let embedded = format!("data:image/png;base64,{payload}");
+        let markdown = format!("![本地](a.png)\n\n![内嵌]({embedded})\n");
+        let estimate = estimate_rich_copy(&markdown, Some(&root));
+        assert_eq!(estimate.image_count, 2);
+        // 本地 4096 字节 PNG → base64 5464 字符 + 前缀 22；内嵌 data URI 按原长。
+        let local_encoded = "data:image/png;base64,".len() + 4096_usize.div_ceil(3) * 4;
+        let expected =
+            markdown.len() - "a.png".len() - embedded.len() + local_encoded + embedded.len();
+        assert_eq!(estimate.total_bytes, expected);
+        let _ = std::fs::remove_dir_all(root);
+        // 纯文本小文档远低于告警值。
+        let small = estimate_rich_copy("# 标题\n\n正文\n", None);
+        assert_eq!(small.image_count, 0);
+        assert!(small.total_bytes < RICH_COPY_WARN_BYTES);
+    }
+
+    #[test]
+    fn mermaid_embeds_bitmap_on_desktop() {
+        let html = render_rich_html(
+            "```mermaid\nflowchart TD\n  A --> B\n```\n",
+            RichPlatform::Toutiao,
+            None,
+        );
+        // 桌面端应栅格化为 PNG 位图；Web 端仍回退等宽源码。
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(feature = "export-pdf", feature = "export-docx")
+        ))]
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "Mermaid 应转 PNG 位图: {html}"
+        );
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(feature = "export-pdf", feature = "export-docx")
+        ))]
+        assert!(!html.contains("data:image/svg+xml"), "不应内嵌 SVG: {html}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn toutiao_math_embeds_png_bitmap() {
+        let html = render_rich_html("$x^2$", RichPlatform::Toutiao, None);
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "公式应为 PNG 位图: {html}"
+        );
+        assert!(
+            !html.contains("data:image/svg+xml"),
+            "公式不应是 SVG: {html}"
+        );
     }
 
     #[test]
