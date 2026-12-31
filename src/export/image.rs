@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 /// 单张图片字节上限（与远程图片加载同限，防止异常文件撑爆内存）。
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// 把图片目标解析为本地文件路径（与编辑器共用 WSL 盘符 / `file://` / 百分号解码规则）。
 pub(crate) fn resolve_local_path(url: &str, base_dir: Option<&Path>) -> PathBuf {
@@ -15,11 +15,23 @@ pub(crate) fn resolve_local_path(url: &str, base_dir: Option<&Path>) -> PathBuf 
 }
 
 /// 读取本地图片字节（远程与 `data:` 来源返回 `None`，超限同样拒绝）。
+///
+/// 先读元数据判断文件类型与大小，再决定是否读入内存：Markdown 里
+/// `![视频](clip.mp4)` 这类指向本地音视频/超大文件的图片语法会走到这里，
+/// 若先 `fs::read` 再判断体积，几百 MB 的视频会在复制排版时直接撑爆内存。
 pub(crate) fn load_local_image_bytes(url: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
     if url.starts_with("data:") || crate::net::is_remote_image_source(url) {
         return None;
     }
     let path = resolve_local_path(url, base_dir);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let size = usize::try_from(metadata.len()).ok()?;
+    if size == 0 || size > MAX_IMAGE_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(&path).ok()?;
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
@@ -100,6 +112,22 @@ mod tests {
         assert!(load_local_image_bytes("https://example.com/a.png", None).is_none());
         assert!(load_local_image_bytes("data:image/png;base64,AAAA", None).is_none());
         assert!(load_local_image_bytes("Z:/definitely-missing.png", None).is_none());
+    }
+
+    #[test]
+    fn local_loader_rejects_oversized_file_before_reading() {
+        let root = std::env::temp_dir().join(format!("rumark-export-big-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let path = root.join("huge.png");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len((super::MAX_IMAGE_BYTES + 1) as u64)
+            .expect("set len");
+        drop(file);
+        assert!(
+            load_local_image_bytes("huge.png", Some(&root)).is_none(),
+            "超过上限的文件不应读入内存"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

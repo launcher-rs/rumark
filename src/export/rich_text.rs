@@ -76,6 +76,30 @@ pub(crate) struct RichHtmlOutput {
 pub(crate) const RICH_COPY_WARN_BYTES: usize = 5 * 1024 * 1024;
 /// 单张内嵌图片的体积上限告警：超过 5MB 时提示风险（与总大小告警值保持一致）。
 pub(crate) const RICH_IMAGE_OVERSIZE_BYTES: usize = 5 * 1024 * 1024;
+/// 内嵌图片 data URI 解码前的 base64 文本长度上限（解码后约 33MB）。
+/// 超过上限不主动解码做压缩，直接原样透传，避免复制超大内嵌图片时额外
+/// 分配数十 MB 内存；真正的超限告警仍由 HTML 总体积提示兜底。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_DATA_URI_MAX_BASE64_BYTES: usize = 44 * 1024 * 1024;
+/// 单张图片解码分配上限：Android 等移动端内存紧张，避免超大像素图在
+/// 压缩时触发 512MB 级解码分配导致闪退。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_DECODE_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+/// 单张图片像素宽/高上限（与长截图目标上限同量级，超出视为异常或超大原图）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+const RICH_IMAGE_DECODE_MAX_DIMENSION: u32 = 16384;
 
 /// 把字节数格式化成易读大小（桌面 / Web 提示文案共用）。
 pub(crate) fn format_size(bytes: usize) -> String {
@@ -419,14 +443,16 @@ impl RenderCtx<'_> {
             if crate::net::is_remote_image_source(url) {
                 return url.to_string();
             }
-            let Some(bytes) = super::image::load_local_image_bytes(url, self.base_dir) else {
-                return url.to_string();
-            };
+            // 先按扩展名判定是否图片，再决定读盘：`![视频](clip.mp4)` 这类
+            // 指向本地音视频/大文件的图片语法不能把整个文件读进内存。
             let path = super::image::resolve_local_path(url, self.base_dir);
             let mime = mime_for_path(&path);
             if mime == "application/octet-stream" {
                 return url.to_string();
             }
+            let Some(bytes) = super::image::load_local_image_bytes(url, self.base_dir) else {
+                return url.to_string();
+            };
             self.embed_image_bytes(&bytes, mime)
         }
     }
@@ -440,10 +466,29 @@ impl RenderCtx<'_> {
             feature = "web-image-optimize"
         ))]
         {
-            let Some((mime, bytes)) = parse_embedded_image_data_uri(url) else {
+            let Some((mime, data)) = parse_embedded_image_meta(url) else {
                 return url.to_string();
             };
-            self.embed_image_bytes(&bytes, mime)
+            let decoded_len = estimate_base64_decoded_len(data);
+            // 只有需要压缩或需要栅格化 SVG 时才 base64 解码；普通原样复制直接
+            // 透传原 data URI，仅按文本长度估算记录统计，避免复制大图时额外
+            // 分配数倍内存（内嵌大图在移动端尤其容易吃紧）。
+            let decoded = if self.compress_images || mime == "image/svg+xml" {
+                decode_embedded_image_payload(data)
+            } else {
+                None
+            };
+            if let Some(bytes) = decoded {
+                return self.embed_image_bytes(&bytes, mime);
+            }
+            // 未解码或超过解码上限（原样透传）：按估算字节记录统计供提示使用。
+            self.stats.image_count += 1;
+            self.stats.original_image_bytes += decoded_len;
+            self.stats.image_bytes += decoded_len;
+            if decoded_len > RICH_IMAGE_OVERSIZE_BYTES {
+                self.stats.oversized_images += 1;
+            }
+            url.to_string()
         }
         #[cfg(not(any(
             feature = "export-pdf",
@@ -638,9 +683,11 @@ pub(crate) fn estimate_rich_copy(markdown: &str, base_dir: Option<&Path>) -> Ric
         for node in inline {
             match node {
                 Inline::Image { url, .. } => {
-                    *raw_urls += url.len();
-                    let bytes = image_encoded_bytes(url, base_dir);
-                    if bytes > 0 {
+                    // 只有实际会内嵌的图片（data URI 或可读的本地图片文件）才
+                    // 替换 URL 文本并按 base64 膨胀计入；音视频等非图片目标与
+                    // 缺失/超限文件按原 URL 文本保留，不参与内嵌体积估算。
+                    if let Some(bytes) = image_encoded_bytes(url, base_dir) {
+                        *raw_urls += url.len();
                         *image_count += 1;
                         *encoded += bytes;
                     }
@@ -686,22 +733,38 @@ pub(crate) fn estimate_rich_copy(markdown: &str, base_dir: Option<&Path>) -> Ric
         }
     }
 
-    fn image_encoded_bytes(url: &str, base_dir: Option<&Path>) -> usize {
-        if url.starts_with("data:") || crate::net::is_remote_image_source(url) {
-            // 内嵌 data URI 与远程地址原样保留，按原长度计。
-            return url.len();
+    fn image_encoded_bytes(url: &str, base_dir: Option<&Path>) -> Option<usize> {
+        if url.starts_with("data:") {
+            // 只有图片 data URI 才会按图片统计；data:video / data:audio 等
+            // 渲染时同样原样透传，不参与图片数量与压缩提示。
+            let is_image = url
+                .as_bytes()
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"));
+            return is_image.then_some(url.len());
+        }
+        if crate::net::is_remote_image_source(url) {
+            // 远程图片不内嵌，保持远程地址原文。
+            return None;
         }
         let path = super::image::resolve_local_path(url, base_dir);
         let Ok(metadata) = std::fs::metadata(&path) else {
-            return 0;
+            return None;
         };
+        if !metadata.is_file() {
+            return None;
+        }
         let mime = mime_for_path(&path);
         if mime == "application/octet-stream" {
-            return url.len();
+            return None;
+        }
+        // 超过内嵌上限的文件渲染时不会读入，这里同样不按内嵌计入。
+        if metadata.len() > super::image::MAX_IMAGE_BYTES as u64 {
+            return None;
         }
         // base64 每 3 字节输出 4 字符，外加 `data:<mime>;base64,` 前缀。
         let raw = metadata.len() as usize;
-        format!("data:{mime};base64,").len() + raw.div_ceil(3) * 4
+        Some(format!("data:{mime};base64,").len() + raw.div_ceil(3) * 4)
     }
 
     let (mut raw_urls, mut encoded, mut image_count) = (0, 0, 0);
@@ -730,13 +793,14 @@ fn data_uri(mime: &str, bytes: &[u8]) -> String {
     )
 }
 
-/// 解析文档内嵌的图片 data URI（只接受 base64 编码的常见图片 MIME）。
+/// 解析内嵌图片 data URI 的 MIME 与 base64 正文（只接受常见图片 MIME）。
+/// 不在这里解码，便于未压缩复制时仅估算体积、不做 base64 解码与重编码。
 #[cfg(any(
     feature = "export-pdf",
     feature = "export-docx",
     feature = "web-image-optimize"
 ))]
-fn parse_embedded_image_data_uri(source: &str) -> Option<(&'static str, Vec<u8>)> {
+fn parse_embedded_image_meta(source: &str) -> Option<(&'static str, &str)> {
     let payload = source.strip_prefix("data:")?;
     let (meta, data) = payload.split_once(',')?;
     let (mime, encoding) = meta.split_once(';')?;
@@ -754,13 +818,44 @@ fn parse_embedded_image_data_uri(source: &str) -> Option<(&'static str, Vec<u8>)
         "image/x-icon" | "image/vnd.microsoft.icon" => "image/x-icon",
         _ => return None,
     };
+    Some((mime, data))
+}
+
+/// 按 base64 文本长度估算解码后的字节数（四舍五入到字节，用于体积统计）。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn estimate_base64_decoded_len(data: &str) -> usize {
+    let trimmed = data.trim();
+    let padding = trimmed
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    (trimmed.len().saturating_mul(3) / 4).saturating_sub(padding.min(2))
+}
+
+/// 解码 base64 图片正文；超过上限直接放弃，避免超大 data URI 复制时
+/// 一次性分配出几十 MB 的二进制数据。
+#[cfg(any(
+    feature = "export-pdf",
+    feature = "export-docx",
+    feature = "web-image-optimize"
+))]
+fn decode_embedded_image_payload(data: &str) -> Option<Vec<u8>> {
+    let trimmed = data.trim();
+    if trimmed.len() > RICH_DATA_URI_MAX_BASE64_BYTES {
+        return None;
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
+        .decode(trimmed)
         .ok()?;
     if bytes.is_empty() {
         return None;
     }
-    Some((mime, bytes))
+    Some(bytes)
 }
 
 /// 原生端把 SVG 图片栅格化为 PNG（Web 端没有 resvg / 字体库，保持原样）。
@@ -862,7 +957,17 @@ fn optimize_image_for_rich_text(bytes: &[u8], mime: &str) -> Option<OptimizedIma
     if native && bytes.len() < RICH_IMAGE_MIN_OPTIMIZE_BYTES {
         return None;
     }
-    let mut image = image::load_from_memory(bytes).ok()?;
+    // 显式收紧解码上限：默认 512MB 分配上限在移动端可能直接 OOM，
+    // 同时拒绝尺寸异常的超大原图。
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(RICH_IMAGE_DECODE_MAX_ALLOC);
+    limits.max_image_width = Some(RICH_IMAGE_DECODE_MAX_DIMENSION);
+    limits.max_image_height = Some(RICH_IMAGE_DECODE_MAX_DIMENSION);
+    reader.limits(limits);
+    let mut image = reader.decode().ok()?;
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return None;
@@ -1211,6 +1316,54 @@ mod tests {
         let small = estimate_rich_copy("# 标题\n\n正文\n", None);
         assert_eq!(small.image_count, 0);
         assert!(small.total_bytes < RICH_COPY_WARN_BYTES);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn local_video_or_audio_reference_is_not_read_or_embedded() {
+        let root = std::env::temp_dir().join(format!("rumark-media-ref-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::write(root.join("clip.mp4"), b"fake mp4 payload").expect("write");
+        let markdown = "![视频](clip.mp4)\n\n[音频](voice.mp3)\n";
+        let output = render_rich_html_report(markdown, RichPlatform::Generic, Some(&root), true);
+        assert_eq!(output.stats.image_count, 0, "音视频不应计入内嵌图片");
+        assert_eq!(output.stats.original_image_bytes, 0);
+        assert!(
+            output.html.contains("src=\"clip.mp4\""),
+            "本地视频路径应原样保留而不是内嵌: {}",
+            output.html
+        );
+        assert!(!output.html.contains("data:"), "不应产生 data URI");
+        assert!(output.html.contains("href=\"voice.mp3\""));
+        let estimate = estimate_rich_copy(markdown, Some(&root));
+        assert_eq!(estimate.image_count, 0);
+        assert!(
+            estimate.total_bytes < RICH_COPY_WARN_BYTES,
+            "纯文本音视频链接不应触发大内容告警"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn oversized_local_image_is_skipped_without_loading() {
+        let root = std::env::temp_dir().join(format!("rumark-huge-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let path = root.join("huge.png");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(33 * 1024 * 1024).expect("set len");
+        drop(file);
+        let markdown = "![大图](huge.png)\n";
+        let output = render_rich_html_report(markdown, RichPlatform::Generic, Some(&root), true);
+        assert_eq!(output.stats.image_count, 0, "超大图片不应读入内存内嵌");
+        assert!(output.html.contains("src=\"huge.png\""));
+        assert!(!output.html.contains("data:image/png"));
+        let estimate = estimate_rich_copy(markdown, Some(&root));
+        assert!(
+            estimate.total_bytes < RICH_COPY_WARN_BYTES,
+            "未内嵌的超大文件不应触发大内容告警"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
