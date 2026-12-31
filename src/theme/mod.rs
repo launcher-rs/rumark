@@ -121,6 +121,10 @@ pub fn set_theme_by_id(cx: &mut App, theme_id: &str) -> bool {
     }
     // 同步滚动条外观，与组件初始化保持一致。
     Theme::sync_scrollbar_appearance(cx);
+    // Android 端把当前背景色落盘，原生启动层据此在 Rust 首帧前铺同色窗口底，
+    // 避免深色主题冷启动/切后台返回时闪白。
+    #[cfg(target_os = "android")]
+    crate::android_paths::record_launch_theme(Theme::global(cx).background);
     true
 }
 

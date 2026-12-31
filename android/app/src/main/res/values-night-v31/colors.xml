@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ 深色应用模式的系统启动画面底色，与深色窗口背景保持一致。 -->
+    <color name="rumark_launch_background">#0A0A0A</color>
+</resources>

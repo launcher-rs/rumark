@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 深色主题启动窗口底色（Android 12+ 且应用明暗模式为深色时启用）：
+     与 Rumark 深色主题背景 #0A0A0A 一致，避免深色模式冷启动先闪白再变黑。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#0A0A0A" />
+</shape>

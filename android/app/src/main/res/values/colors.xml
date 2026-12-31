@@ -2,4 +2,6 @@
 <resources>
     <color name="ic_launcher_background">#153C46</color>
     <color name="splash_background">#FFFFFF</color>
+    <!-- 启动窗口/系统启动画面底色（浅色）；Android 12+ 深色应用模式在 values-night-v31 覆盖。 -->
+    <color name="rumark_launch_background">#FFFFFF</color>
 </resources>

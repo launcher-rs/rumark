@@ -41,6 +41,28 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         .or_else(|| home_fallback().map(|home| home.join("cache")))
 }
 
+/// 记录应用当前主题的背景色到 `files/launch-theme`。
+///
+/// Android 原生 `RumarkApp` 在 Rust 首帧绘制前读取该颜色，立即把窗口背景与
+/// 系统栏设成同色，并按明暗同步 `UiModeManager.setApplicationNightMode`，
+/// 使系统启动画面/窗口底与 Rumark 主题一致，消除冷启动与切后台返回时的白闪。
+pub(crate) fn record_launch_theme(background: rgpui::Hsla) {
+    let Some(root) = config_root() else {
+        return;
+    };
+    let rgb = background.to_rgb();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let hex = format!(
+        "#{:02x}{:02x}{:02x}\n",
+        channel(rgb.r),
+        channel(rgb.g),
+        channel(rgb.b)
+    );
+    if let Err(err) = crate::atomic_file::write_text(&root.join("launch-theme"), &hex) {
+        log::warn!("rumark: 写入启动主题颜色失败: {err:#}");
+    }
+}
+
 /// 未登记时用应用沙箱的 `HOME` 推导私有目录。
 fn home_fallback() -> Option<PathBuf> {
     std::env::var_os("HOME")

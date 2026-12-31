@@ -9,6 +9,7 @@
     <!-- 相机委托系统相机拍摄，不声明 CAMERA 权限（见 RgpuiImagePicker）。 -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
+        android:name="launcher.rgpui.RumarkApp"
         android:label="${appLabel}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
