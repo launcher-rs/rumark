@@ -84,6 +84,25 @@ impl rgpui::AssetSource for AndroidSvgFontAssetSource {
     }
 }
 
+/// Java `RumarkSplash.show()` 调：启动页开始显示，重置框架的首帧标记。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_launcher_rgpui_RumarkSplash_nativeSplashShown(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+) {
+    rgpui_android::bridge::FIRST_FRAME_PRESENTED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Java `RumarkSplash` 轮询：首帧是否已真正 present（与 `RgpuiSplash` 复用同一标志）。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_launcher_rgpui_RumarkSplash_nativeFirstFramePresented(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jobject,
+) -> jni::sys::jboolean {
+    rgpui_android::bridge::FIRST_FRAME_PRESENTED.load(std::sync::atomic::Ordering::Acquire)
+        as jni::sys::jboolean
+}
+
 /// Android NativeActivity 入口：初始化平台后复用桌面的全局注册与首窗口。
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {

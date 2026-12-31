@@ -52,6 +52,10 @@ public final class RumarkApp extends Application {
                         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                             applyLaunchTheme(activity);
                         }
+                        // 冷启动启动页：盖住系统启动窗撤下到首帧 present 之间的黑面。
+                        if (savedInstanceState == null) {
+                            RumarkSplash.show(activity);
+                        }
                     }
 
                     @Override
@@ -68,13 +72,18 @@ public final class RumarkApp extends Application {
                     }
 
                     @Override
-                    public void onActivityStopped(Activity activity) {}
+                    public void onActivityStopped(Activity activity) {
+                        // 用户中途切走时撤掉启动页，避免浮层停留在别的界面之上。
+                        RumarkSplash.hideFor(activity);
+                    }
 
                     @Override
                     public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
 
                     @Override
-                    public void onActivityDestroyed(Activity activity) {}
+                    public void onActivityDestroyed(Activity activity) {
+                        RumarkSplash.hideFor(activity);
+                    }
                 });
     }
 
@@ -93,7 +102,7 @@ public final class RumarkApp extends Application {
     }
 
     /** 读取 Rust 侧写入的启动背景色；文件缺失或内容非法时回退默认浅色。 */
-    private static int readLaunchBackground(Context context) {
+    static int readLaunchBackground(Context context) {
         File file = new File(context.getFilesDir(), THEME_FILE);
         if (!file.isFile()) {
             return DEFAULT_BACKGROUND;
@@ -180,7 +189,7 @@ public final class RumarkApp extends Application {
         }
     }
 
-    private static boolean isLightColor(int color) {
+    static boolean isLightColor(int color) {
         double luminance = (0.299 * Color.red(color)
                 + 0.587 * Color.green(color)
                 + 0.114 * Color.blue(color)) / 255.0;
